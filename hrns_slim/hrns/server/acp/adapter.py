@@ -127,7 +127,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         runtime = session._runtime
         try:
             config_options = runtime._config_options(runtime.state)
-            meta = await runtime._skills_meta() or {}
+            meta = await runtime._session_meta()
             await self._attach(session, mcp_servers)
             return schema.NewSessionResponse(
                 session_id=session.session_id,
@@ -163,7 +163,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             raise acp.RequestError.invalid_params({"reason": "session cwd does not match"})
         runtime = session._runtime
         config_options = runtime._config_options(runtime.state)
-        meta = await runtime._skills_meta() or {}
+        meta = await runtime._session_meta()
         await self._attach(session, mcp_servers)
         return schema.LoadSessionResponse(
             config_options=config_options,

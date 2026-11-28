@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Sequence
 from decimal import Decimal
 from inspect import isawaitable
 from typing import Generic
@@ -68,8 +68,10 @@ from hrns.server.capabilities import (
     TodoStore,
     TodoUpdated,
     bind_invoked_skills,
+    bind_subagent_event_handler,
     find_skills,
     find_slash_commands,
+    find_subagents,
     parse_slash_command,
 )
 from hrns.server.capabilities.commands import run_command_handler
@@ -99,6 +101,7 @@ from .runtime_config import _SessionConfigMixin
 from .runtime_types import (
     _MODEL_CONFIG_ID,
     SKILLS_META_KEY,
+    SUBAGENTS_META_KEY,
     ConfigOptions,
     RunObserver,
     SteeringPrompt,
@@ -137,6 +140,7 @@ __all__ = [
     "ConfigOptions",
     "RunObserver",
     "SKILLS_META_KEY",
+    "SUBAGENTS_META_KEY",
     "SessionRuntime",
     "SteeringPrompt",
 ]
@@ -197,6 +201,7 @@ class SessionRuntime(
             usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
         )
         self._skills = find_skills(agent)
+        self._subagents = find_subagents(agent)
         self._client_capabilities: schema.ClientCapabilities | None = None
         self._conn: Client | None = None
         self._mcp_caller: McpOverAcpCaller | None = None
@@ -650,9 +655,11 @@ class SessionRuntime(
                 return node
             for pending in self.take_steering():
                 invoked = await self._resolve_skills(pending.prompt)
+                requested_subagents = self._resolve_subagents(pending.prompt)
                 content = await self._with_skill_instructions(
                     state, prompt_blocks_to_user_content(pending.prompt), invoked
                 )
+                content = self._with_subagent_requests(content, requested_subagents)
                 ctx.enqueue(*content)
                 for block in pending.prompt:
                     update = updates.update_user_message(block)
@@ -666,6 +673,7 @@ class SessionRuntime(
         steering = Hooks[AgentDepsT](before_node_run=inject_steering)
         try:
             skills = await self._resolve_skills(prompt)
+            requested_subagents = self._resolve_subagents(prompt)
             await self._record_user_blocks(turn, prompt)
             matched_command = self._find_slash_command(prompt)
             if matched_command is not None and matched_command[0].handler is not None:
@@ -678,7 +686,17 @@ class SessionRuntime(
                 if rewritten_text is not None:
                     user_content = [rewritten_text]
             run_input = await self._with_skill_instructions(state, user_content, skills)
+            run_input = self._with_subagent_requests(run_input, requested_subagents)
             await self._announce_skills(turn, skills)
+
+            async def handle_subagent_stream(
+                parent_call_id: str | None,
+                agent_name: str,
+                _child_ctx: RunContext[object],
+                events: AsyncIterable[AgentStreamEvent],
+            ) -> None:
+                await self._stream_subagent_events(turn, parent_call_id, agent_name, events)
+
             while True:
                 result = None
                 native_run_id = uuid4().hex
@@ -686,6 +704,7 @@ class SessionRuntime(
                 with (
                     _bind_todo_store(state.todos),
                     bind_invoked_skills(state.invoked_skills),
+                    bind_subagent_event_handler(handle_subagent_stream),
                     capture_run_messages() as captured,
                 ):
                     async with self._agent.run_stream_events(
@@ -968,6 +987,86 @@ class SessionRuntime(
             locations=list(presentation.locations) or None,
         )
 
+    @staticmethod
+    def _subagent_step_label(call: ToolCallPart) -> str:
+        args = call.args_as_dict()
+        for key in ("path", "pattern", "command", "agent_name", "skill_name", "query"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                preview = " ".join(value.split())
+                if len(preview) > 80:
+                    preview = preview[:77] + "..."
+                return f"{call.tool_name}({preview})"
+        return call.tool_name
+
+    async def _stream_subagent_events(
+        self,
+        turn: _TurnState,
+        parent_call_id: str | None,
+        agent_name: str,
+        events: AsyncIterable[AgentStreamEvent],
+    ) -> None:
+        """Stream a child subagent's steps into the parent tool call via standard ACP updates."""
+        if parent_call_id is None:
+            async for _ in events:
+                pass
+            return
+        log = turn.subagent_logs.setdefault(parent_call_id, [])
+        step_index = turn.subagent_step_index.setdefault(parent_call_id, {})
+        active_text: list[str] = []
+
+        async def publish() -> None:
+            lines = list(log[-40:])
+            tail = "".join(active_text).strip()
+            if tail:
+                preview = tail if len(tail) <= 2000 else f"...{tail[-1997:]}"
+                lines.append(preview)
+            if not lines:
+                return
+            header = f"Subagent: {agent_name}" if agent_name else "Subagent"
+            body = f"{header}\n" + "\n".join(lines)
+            if len(body) > 12_000:
+                body = f"{header}\n...\n{body[-11_500:]}"
+            await self._send_update(
+                turn,
+                updates.update_tool_call(
+                    tool_call_id=parent_call_id,
+                    status="in_progress",
+                    content=[updates.tool_text_content(body)],
+                ),
+            )
+
+        async for event in events:
+            if isinstance(event, FunctionToolCallEvent):
+                call = event.part
+                label = self._subagent_step_label(call)
+                idx = step_index.get(call.tool_call_id)
+                if idx is not None and idx < len(log):
+                    log[idx] = f"◐ {label}"
+                else:
+                    step_index[call.tool_call_id] = len(log)
+                    log.append(f"◐ {label}")
+                await publish()
+            elif isinstance(event, FunctionToolResultEvent):
+                part = event.part
+                idx = step_index.get(part.tool_call_id)
+                failed = isinstance(part, RetryPromptPart)
+                mark = "✕" if failed else "✓"
+                if idx is not None and idx < len(log):
+                    label = log[idx][2:] if len(log[idx]) > 2 else part.tool_name or "tool"
+                    log[idx] = f"{mark} {label}"
+                else:
+                    log.append(f"{mark} {part.tool_name or 'tool'}")
+                await publish()
+            elif isinstance(event, PartStartEvent):
+                if isinstance(event.part, TextPart) and event.part.content:
+                    active_text.append(event.part.content)
+            elif isinstance(event, PartDeltaEvent):
+                if isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
+                    active_text.append(event.delta.content_delta)
+        if active_text:
+            await publish()
+
     async def _emit_event(self, turn: _TurnState, event: AgentStreamEvent) -> None:
         if isinstance(event, CompactionStarted):
             await self._send_update(
@@ -1072,11 +1171,26 @@ class SessionRuntime(
             else:
                 status, raw_output = "completed", part.content
             turn.resulted.add(part.tool_call_id)
+            content: list[updates.ToolCallContent] | None = None
+            steps = turn.subagent_logs.get(part.tool_call_id)
+            if steps:
+                summary_lines = list(steps[-40:])
+                if isinstance(raw_output, str) and raw_output.strip():
+                    result_text = raw_output.strip()
+                    if len(result_text) > 10_000:
+                        result_text = result_text[:9_997] + "..."
+                    summary_lines.append("")
+                    summary_lines.append(result_text)
+                body = "\n".join(summary_lines)
+                if len(body) > 14_000:
+                    body = f"...\n{body[-13_990:]}"
+                content = [updates.tool_text_content(body)]
             await self._send_update(
                 turn,
                 updates.update_tool_call(
                     tool_call_id=part.tool_call_id,
                     status=status,
+                    content=content,
                     raw_output=(
                         bounded_shell_output(raw_output)
                         if part.tool_name == "shell" and isinstance(raw_output, str)

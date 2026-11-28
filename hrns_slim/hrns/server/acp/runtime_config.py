@@ -12,7 +12,7 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from hrns.server.capabilities import SkillInfo, Skills
+from hrns.server.capabilities import SkillInfo, Skills, SubAgentInfo, SubAgents
 from hrns.shared.config import PermissionMode
 
 from . import updates
@@ -24,8 +24,10 @@ from .runtime_types import (
     _PERMISSIONS_CONFIG_ID,
     _SKILL_TOOL_PREFIX,
     SKILLS_META_KEY,
+    SUBAGENTS_META_KEY,
     ConfigOptions,
     _skill_references,
+    _subagent_references,
     _TurnState,
 )
 from .session import (
@@ -52,6 +54,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
     _permission_modes: tuple[PermissionMode, ...]
     _state: SessionState[AgentDepsT] | None
     _skills: Skills[AgentDepsT] | None
+    _subagents: SubAgents | None
     _remember_model: Callable[[str], Awaitable[None]] | None
 
     @property
@@ -67,6 +70,66 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         """The models advertised in the ``model`` config option, in priority order."""
         resolver = self._model_resolver
         return resolver.list_models() if resolver is not None else ()
+
+    async def _session_meta(self) -> dict[str, object]:
+        """The ``session/new``/``session/load`` ``_meta`` carrying skill and subagent catalogs."""
+        meta: dict[str, object] = {}
+        skills_meta = await self._skills_meta()
+        if skills_meta:
+            meta.update(skills_meta)
+        subagents_meta = self._subagents_meta()
+        if subagents_meta:
+            meta.update(subagents_meta)
+        return meta
+
+    def _subagents_meta(self) -> dict[str, object] | None:
+        """The ``session/new``/``session/load`` ``_meta`` carrying the subagent catalog."""
+        subagents = self._subagents
+        if subagents is None:
+            return None
+        entries = [info.to_meta() for info in subagents.metadata()]
+        return {SUBAGENTS_META_KEY: entries} if entries else None
+
+    def _resolve_subagents(self, prompt: Sequence[PromptContentBlock]) -> tuple[SubAgentInfo, ...]:
+        """Validate ``#agent`` references a prompt carries, or reject unknown ids."""
+        ids = _subagent_references(prompt)
+        if not ids:
+            return ()
+        subagents = self._subagents
+        if subagents is None:
+            raise acp.RequestError.invalid_params(
+                {"reason": "this deployment exposes no subagents"}
+            )
+        by_id = {info.id: info for info in subagents.metadata()}
+        resolved: list[SubAgentInfo] = []
+        for agent_id in ids:
+            info = by_id.get(agent_id)
+            if info is None:
+                available = ", ".join(by_id) or "none"
+                raise acp.RequestError.invalid_params(
+                    {
+                        "subagent": agent_id,
+                        "reason": f"unknown subagent; available: {available}",
+                    }
+                )
+            resolved.append(info)
+        return tuple(resolved)
+
+    def _with_subagent_requests(
+        self,
+        content: list[UserContent],
+        subagents: Sequence[SubAgentInfo],
+    ) -> list[UserContent]:
+        """Translate user ``#agent`` mentions into an explicit delegation request."""
+        if not subagents or self._subagents is None:
+            return content
+        tool_name = self._subagents.tool_name
+        names = ", ".join(f"`{info.id}`" for info in subagents)
+        cue = (
+            f"The user explicitly requested delegating this request to sub-agent(s) {names} "
+            f"using `{tool_name}`."
+        )
+        return [cue, *content]
 
     async def _skills_meta(self) -> dict[str, object] | None:
         """The ``session/new``/``session/load`` ``_meta`` carrying the skill catalog."""

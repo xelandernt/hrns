@@ -34,6 +34,10 @@ _ASK_USER_TOOL = "ask_user_question"
 #: The ``session/new`` and ``session/load`` response ``_meta`` key carrying the skill catalog.
 SKILLS_META_KEY = "hrns/skills"
 
+#: The ``session/new`` and ``session/load`` response ``_meta`` key carrying the subagent catalog,
+#: and the prompt text-block ``_meta`` key carrying user ``#agent`` references.
+SUBAGENTS_META_KEY = "hrns/subagents"
+
 #: Tool-call id prefix for the transcript marker of a skill the person invoked.
 _SKILL_TOOL_PREFIX = "hrns-skill:"
 
@@ -41,6 +45,25 @@ _SKILL_TOOL_PREFIX = "hrns-skill:"
 ConfigOptions: TypeAlias = list[
     schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
 ]
+
+
+def _meta_references(prompt: Sequence[PromptContentBlock], key: str) -> tuple[str, ...]:
+    """Reference ids a client attached to prompt text blocks under ``_meta[key]``."""
+    ids: list[str] = []
+    for block in prompt:
+        meta = block.field_meta
+        if not meta:
+            continue
+        payload = meta.get(key)
+        if not isinstance(payload, list):
+            continue
+        for entry in payload:
+            if not isinstance(entry, dict):
+                continue
+            item_id = entry.get("id")
+            if isinstance(item_id, str) and item_id and item_id not in ids:
+                ids.append(item_id)
+    return tuple(ids)
 
 
 def _skill_references(prompt: Sequence[PromptContentBlock]) -> tuple[str, ...]:
@@ -51,21 +74,12 @@ def _skill_references(prompt: Sequence[PromptContentBlock]) -> tuple[str, ...]:
     mention is display information for the client; the server acts on the id and does
     not read the prompt text.
     """
-    ids: list[str] = []
-    for block in prompt:
-        meta = block.field_meta
-        if not meta:
-            continue
-        payload = meta.get(SKILLS_META_KEY)
-        if not isinstance(payload, list):
-            continue
-        for entry in payload:
-            if not isinstance(entry, dict):
-                continue
-            skill_id = entry.get("id")
-            if isinstance(skill_id, str) and skill_id and skill_id not in ids:
-                ids.append(skill_id)
-    return tuple(ids)
+    return _meta_references(prompt, SKILLS_META_KEY)
+
+
+def _subagent_references(prompt: Sequence[PromptContentBlock]) -> tuple[str, ...]:
+    """Subagent ids a client attached to prompt blocks under :data:`SUBAGENTS_META_KEY`."""
+    return _meta_references(prompt, SUBAGENTS_META_KEY)
 
 
 def _finish_reason_to_stop_reason(finish_reason: FinishReason | None) -> schema.StopReason:
@@ -197,6 +211,10 @@ class _TurnState:
     resulted: set[str] = field(default_factory=set[str])
     announced_status: dict[str, schema.ToolCallStatus] = field(
         default_factory=dict[str, schema.ToolCallStatus]
+    )
+    subagent_logs: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
+    subagent_step_index: dict[str, dict[str, int]] = field(
+        default_factory=dict[str, dict[str, int]]
     )
     updates: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
 

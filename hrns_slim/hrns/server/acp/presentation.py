@@ -99,19 +99,30 @@ def _present_command_ref(args: Mapping[str, object]) -> ToolCallPresentation | N
     return ToolCallPresentation(kind="execute")
 
 
+def _present_delegate(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    agent = _nonempty_str(args, "agent_name")
+    if agent is None:
+        return None
+    return ToolCallPresentation(kind="other")
+
+
 _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | None]] = {
     "read_file": _present_read,
     "file_info": _present_read,
     "edit_file": _present_edit,
     "write_file": _present_write,
     "create_directory": _present_create_directory,
+    "list_files": _present_list,
     "list_directory": _present_list,
+    "grep": _present_grep,
     "search_files": _present_grep,
     "find_files": _present_grep,
+    "shell": _present_run,
     "run_command": _present_run,
     "start_command": _present_run,
     "check_command": _present_command_ref,
     "stop_command": _present_command_ref,
+    "delegate_task": _present_delegate,
 }
 
 

@@ -90,6 +90,10 @@ def update_tool_call(
     )
 
 
+def tool_text_content(text: str) -> schema.ContentToolCallContent:
+    return schema.ContentToolCallContent(type="content", content=text_block(text))
+
+
 def tool_diff_content(
     path: str, new_text: str, old_text: str | None = None
 ) -> schema.FileEditToolCallContent:

@@ -19,6 +19,7 @@ from pydantic_ai.toolsets import (
     FunctionToolset,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest as HarnessAskUserRequest
+from pydantic_ai_harness.sub_agents import delegated_requests, delegated_results
 
 from . import updates
 from .elicitation import (
@@ -82,13 +83,27 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             return fields.kind in READ_ONLY_TOOL_KINDS
         return False
 
+    def _delegate_tool_names(self) -> tuple[str, ...]:
+        subagents = getattr(self, "_subagents", None)
+        if subagents is not None:
+            return (subagents.tool_name,)
+        return ("delegate_task",)
+
     async def _resolve_approvals(
         self, turn: _TurnState, state: SessionState[AgentDepsT], requests: DeferredToolRequests
     ) -> DeferredToolResults:
+        tool_names = self._delegate_tool_names()
+        flat_requests = delegated_requests(requests, tool_names=tool_names)
         results = DeferredToolResults()
-        if requests.calls:
-            results.calls.update(await self._resolve_calls(turn, requests.calls))
-        for call in requests.approvals:
+        if flat_requests.calls:
+            results.calls.update(await self._resolve_calls(turn, flat_requests.calls))
+        for call in flat_requests.approvals:
+            call_meta = flat_requests.metadata.get(call.tool_call_id)
+            agent_path = (
+                call_meta.get("agent_path")
+                if isinstance(call_meta, dict) and isinstance(call_meta.get("agent_path"), list)
+                else None
+            )
             scope = self._permission_policy(
                 ToolCallPermission(
                     tool_name=call.tool_name,
@@ -98,7 +113,10 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             )
             if scope in state.always_allow:
                 results.approvals[call.tool_call_id] = True
-                if turn.announced_status.get(call.tool_call_id) != "in_progress":
+                if (
+                    call.tool_call_id in turn.started
+                    and turn.announced_status.get(call.tool_call_id) != "in_progress"
+                ):
                     await self._update_status(turn, call.tool_call_id, "in_progress")
                 continue
             if scope in state.always_reject:
@@ -106,13 +124,25 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 turn.denied.add(call.tool_call_id)
                 continue
             fields = self._tool_call_fields(call, turn.cwd, default_kind="execute")
+            if agent_path:
+                prefix = " > ".join(str(part) for part in agent_path)
+                fields = _ToolCallFields(
+                    title=f"[{prefix}] {fields.title}",
+                    kind=fields.kind,
+                    content=fields.content,
+                    locations=fields.locations,
+                )
             if self._auto_approved_by_mode(state, fields):
                 results.approvals[call.tool_call_id] = True
-                if turn.announced_status.get(call.tool_call_id) != "in_progress":
+                if (
+                    call.tool_call_id in turn.started
+                    and turn.announced_status.get(call.tool_call_id) != "in_progress"
+                ):
                     await self._update_status(turn, call.tool_call_id, "in_progress")
                 continue
             if (
-                turn.announced_status.get(call.tool_call_id) == "in_progress"
+                call.tool_call_id in turn.started
+                and turn.announced_status.get(call.tool_call_id) == "in_progress"
                 and call.tool_name not in turn.known_non_approval_names
             ):
                 await self._update_status(turn, call.tool_call_id, "pending")
@@ -120,9 +150,9 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             results.approvals[call.tool_call_id] = decision
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
-            else:
+            elif call.tool_call_id in turn.started:
                 await self._update_status(turn, call.tool_call_id, "in_progress")
-        return results
+        return delegated_results(requests, results, tool_names=tool_names)
 
     async def _update_status(
         self, turn: _TurnState, tool_call_id: str, status: schema.ToolCallStatus
