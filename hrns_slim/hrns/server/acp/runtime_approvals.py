@@ -96,7 +96,9 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         flat_requests = delegated_requests(requests, tool_names=tool_names)
         results = DeferredToolResults()
         if flat_requests.calls:
-            results.calls.update(await self._resolve_calls(turn, flat_requests.calls))
+            results.calls.update(
+                await self._resolve_calls(turn, flat_requests.calls, flat_requests.metadata)
+            )
         for call in flat_requests.approvals:
             call_meta = flat_requests.metadata.get(call.tool_call_id)
             agent_path = (
@@ -196,7 +198,10 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         return elicitation is not None and elicitation.form is not None
 
     async def _resolve_calls(
-        self, turn: _TurnState, calls: Sequence[ToolCallPart]
+        self,
+        turn: _TurnState,
+        calls: Sequence[ToolCallPart],
+        metadata: dict[str, dict[str, object]] | None = None,
     ) -> dict[str, object]:
         """Answer deferred tool calls the adapter knows how to service."""
         resolved: dict[str, object] = {}
@@ -208,24 +213,47 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                         "tools": sorted({call.tool_name for call in calls}),
                     }
                 )
-            resolved[call.tool_call_id] = await self._ask_user(turn, call)
+            call_meta = metadata.get(call.tool_call_id) if metadata else None
+            agent_path = (
+                call_meta.get("agent_path")
+                if isinstance(call_meta, dict) and isinstance(call_meta.get("agent_path"), list)
+                else None
+            )
+            resolved[call.tool_call_id] = await self._ask_user(turn, call, agent_path=agent_path)
         return resolved
 
-    async def _ask_user(self, turn: _TurnState, call: ToolCallPart) -> object:
+    async def _ask_user(
+        self,
+        turn: _TurnState,
+        call: ToolCallPart,
+        *,
+        agent_path: list[object] | None = None,
+    ) -> object:
         """Put one ``ask_user_question`` call to the client as a form elicitation."""
         request = HarnessAskUserRequest.from_tool_call(call)
+        announced = call.tool_call_id in turn.started
+        elicitation_tool_call_id: str | None = call.tool_call_id if announced else None
+        if not announced and ":" in call.tool_call_id:
+            root_id = call.tool_call_id.partition(":")[0]
+            if root_id in turn.started:
+                elicitation_tool_call_id = root_id
+        message = ask_user_message(request.questions)
+        if agent_path:
+            prefix = " > ".join(str(part) for part in agent_path)
+            message = f"[{prefix}] {message}"
 
-        await self._update_status(turn, call.tool_call_id, "pending")
+        if announced:
+            await self._update_status(turn, call.tool_call_id, "pending")
         try:
 
             async def ask(conn: Client) -> schema.CreateElicitationResponse:
                 if not self._supports_form_elicitation():
                     raise acp.RequestError.method_not_found("elicitation/create")
                 return await conn.create_elicitation(
-                    message=ask_user_message(request.questions),
+                    message=message,
                     mode=schema.ElicitationFormSessionMode(
                         session_id=turn.session_id,
-                        tool_call_id=call.tool_call_id,
+                        tool_call_id=elicitation_tool_call_id,
                         requested_schema=build_ask_user_schema(request.questions),
                     ),
                 )
@@ -233,7 +261,8 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             response = await self._await_interaction(ask)
         except acp.RequestError as exc:
             _logger.info("client rejected an ask-user elicitation: %s", exc)
-            await self._update_status(turn, call.tool_call_id, "in_progress")
+            if announced:
+                await self._update_status(turn, call.tool_call_id, "in_progress")
             return ASK_USER_UNAVAILABLE
         return ask_user_tool_result(request, ask_user_response(response, request))
 

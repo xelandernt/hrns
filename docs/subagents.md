@@ -20,6 +20,8 @@ and user home directory, highest precedence first:
 
 When the same role name appears in more than one directory, the first directory wins.
 Missing default directories are ignored; explicit `[subagents] paths` must exist.
+The catalog is cached on the session's agent — open a new session (or reload after a
+server restart) to pick up newly added or edited role definitions.
 
 Both Markdown (`.md`) and standalone Codex TOML (`.toml`) definitions are supported.
 

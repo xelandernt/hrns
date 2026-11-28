@@ -38,7 +38,6 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, MAX_IMAGE_SIDE
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.shell import MAX_FOREGROUND_WAIT, Shell
@@ -105,14 +104,14 @@ _TOML_SUPPORTED_KEYS = frozenset(
 _TOML_IGNORED_KEYS = frozenset({"model", "effort", "model_reasoning_effort", "color"})
 
 SubAgentEventHandler = Callable[
-    [str | None, str, RunContext[object], AsyncIterable[AgentStreamEvent]],
+    [str | None, tuple[str, ...], RunContext[object], AsyncIterable[AgentStreamEvent]],
     Awaitable[None],
 ]
 
 _event_handler: ContextVar[SubAgentEventHandler | None] = ContextVar(
     "hrns_subagent_event_handler", default=None
 )
-_active_delegation: ContextVar[tuple[str | None, str] | None] = ContextVar(
+_active_delegation: ContextVar[tuple[str | None, tuple[str, ...]] | None] = ContextVar(
     "hrns_active_delegation", default=None
 )
 
@@ -272,7 +271,6 @@ def _discover_roles(folders: Sequence[Path]) -> tuple[_LoadedRole, ...]:
 def _build_role_agent(
     role: _LoadedRole,
     *,
-    cwd: Path,
     approval: bool,
 ) -> SubAgent[None]:
     """Build one local subagent from a disk definition."""
@@ -313,17 +311,14 @@ def _build_role_agent(
     if approval:
         capabilities.append(require_approval())
 
-    toolsets: list[AbstractToolset[None]] = []
-    instructions = role.instructions or None
     agent = Agent[None, str | DeferredToolRequests](
         None,
         deps_type=type(None),
         output_type=[str, DeferredToolRequests],
         name=role.name,
         description=role.description or None,
-        instructions=instructions,
+        instructions=role.instructions or None,
         capabilities=capabilities,
-        toolsets=toolsets or None,
     )
     return SubAgent[None](
         agent,
@@ -344,12 +339,12 @@ async def _dispatch_child_stream(
             pass
         return
     active = _active_delegation.get()
-    parent_call_id, agent_name = active if active is not None else (None, "")
-    await handler(parent_call_id, agent_name, child_ctx, events)
+    root_call_id, agent_path = active if active is not None else (None, ())
+    await handler(root_call_id, agent_path, child_ctx, events)
 
 
 class _DelegationContextTracker(AbstractCapability[AgentDepsT]):
-    """Bind the active ``delegate_task`` call id and target agent name around execution."""
+    """Bind the root ``delegate_task`` call id and nested agent path around execution."""
 
     def __init__(self, owner: SubAgents, tool_name: str = "delegate_task") -> None:
         self.owner = owner
@@ -367,8 +362,17 @@ class _DelegationContextTracker(AbstractCapability[AgentDepsT]):
         if call.tool_name != self._tool_name:
             return await handler(args)
         raw_agent = args.get("agent_name")
-        agent_name = raw_agent if isinstance(raw_agent, str) else ""
-        token = _active_delegation.set((call.tool_call_id, agent_name))
+        agent_name = raw_agent if isinstance(raw_agent, str) and raw_agent else ""
+        current = _active_delegation.get()
+        if current is None:
+            next_state: tuple[str | None, tuple[str, ...]] = (
+                call.tool_call_id,
+                (agent_name,) if agent_name else (),
+            )
+        else:
+            root_call_id, path = current
+            next_state = (root_call_id, (*path, agent_name) if agent_name else path)
+        token = _active_delegation.set(next_state)
         try:
             return await handler(args)
         finally:
@@ -398,13 +402,12 @@ class SubAgents(CombinedCapability[None]):
         self.folders = tuple(Path(folder) for folder in folders)
         self.include_self = include_self
         self.max_depth = max_depth
-        self._approval = approval
         self._tool_name = tool_name
         self._roles = _discover_roles(self.folders)
 
         explicit_names = {name for item in agents if (name := item.resolved_name) is not None}
         disk_agents = [
-            _build_role_agent(role, cwd=self.cwd, approval=approval)
+            _build_role_agent(role, approval=approval)
             for role in self._roles
             if role.name not in explicit_names
         ]
