@@ -235,6 +235,47 @@ class SkillsSettings(BaseModel):
         return self
 
 
+class SubAgentsSettings(BaseModel):
+    """Subagent delegation and disk-defined role discovery.
+
+    The defaults need no configuration: ``delegate_task`` is enabled with the running
+    agent (``self``) plus definitions discovered from ``.agents/agents``,
+    ``.claude/agents``, and ``.codex/agents`` under the session workspace and ``~``.
+    ``paths`` adds directories that win over the defaults; a configured path that does
+    not exist is an error rather than a silent omission.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=True,
+        description="Enable subagent delegation (`delegate_task`) and disk role discovery.",
+    )
+    paths: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Subagent definition directories to read before the default ones. Relative paths "
+            "resolve against the session working directory; `~` is expanded."
+        ),
+    )
+    max_depth: int = Field(
+        default=3,
+        ge=1,
+        description="Maximum delegation depth, counting the top-level session as 1.",
+    )
+
+    @field_validator("paths")
+    @classmethod
+    def validate_paths(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            path = item.strip()
+            if not path:
+                raise ValueError("A subagent directory path cannot be empty.")
+            cleaned.append(path)
+        return list(dict.fromkeys(cleaned))
+
+
 class ProviderEntry(BaseModel):
     """One configured provider: how to reach it and which models it offers."""
 
@@ -356,6 +397,10 @@ class HrnsConfig(BaseSettings):
     skills: SkillsSettings = Field(
         default_factory=SkillsSettings,
         description="Agent Skills: discovery libraries and selection.",
+    )
+    subagents: SubAgentsSettings = Field(
+        default_factory=SubAgentsSettings,
+        description="Subagent delegation and disk-defined custom roles.",
     )
     store: Path = Field(default_factory=lambda: user_data_path("hrns") / "local-sessions.db")
 

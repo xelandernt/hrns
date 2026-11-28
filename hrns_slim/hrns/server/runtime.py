@@ -109,11 +109,12 @@ def run(
     if not models and env_only and not setup:
         raise SystemExit("No models are configured. Add a provider and model first.")
 
-    def factory(session: SessionContext) -> AbstractAgent[None, str]:
+    def factory(session: SessionContext) -> AbstractAgent[None, object]:
         # Resolve the selected catalog entry at prompt time, including after local setup.
         return build_agent(
             cwd=session.cwd if local_daemon or cwd == "." else cwd,
             skills=settings.skills,
+            subagents=settings.subagents,
             model_settings=ModelSettings(
                 **{
                     key: value

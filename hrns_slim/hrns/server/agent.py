@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.capabilities import LocalWorkspace, RetryOnModelErrors
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.models import Model
@@ -13,8 +13,8 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
 
-from hrns.server.capabilities import AskUser, Coder, Compaction, Skills, Todo
-from hrns.shared.config.settings import SkillsSettings
+from hrns.server.capabilities import AskUser, Coder, Compaction, Skills, SubAgents, Todo
+from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings
 
 from .approvals import require_approval
 
@@ -27,10 +27,11 @@ def build_agent(
     cwd: str | Path = ".",
     coder: Coder | None = None,
     skills: SkillsSettings | None = None,
+    subagents: SubAgentsSettings | None = None,
     model_settings: ModelSettings | None = None,
     approval: bool = True,
     _allow_unconfigured: bool = False,
-) -> Agent[None, str]:
+) -> Agent[None, str | DeferredToolRequests]:
     """Build the default coding agent.
 
     The model is explicit unless ``HRNS_MODEL`` is set. Everything else is a
@@ -42,6 +43,12 @@ def build_agent(
     picked up when they exist, and no capability is added when neither does. Pass
     :class:`~hrns.shared.config.SkillsSettings` to add libraries, narrow the selection,
     or turn the capability off.
+
+    Subagents are on by default: ``delegate_task`` delegates to ``self`` or to roles
+    discovered under ``.agents/agents``, ``.claude/agents``, and ``.codex/agents`` in
+    the session working directory and ``~``. Pass
+    :class:`~hrns.shared.config.SubAgentsSettings` to add directories, change
+    ``max_depth``, or disable delegation.
 
     Large tool results are saved to the workspace for bounded retrieval. Context is
     managed by :class:`~hrns.server.capabilities.Compaction` (automatic tiered compaction
@@ -55,10 +62,14 @@ def build_agent(
         raise ValueError("Pass model= or set HRNS_MODEL to a Pydantic AI model id.")
 
     resolved_skills = Skills.from_settings(skills or SkillsSettings(), cwd=cwd)
+    resolved_subagents = SubAgents.from_settings(
+        subagents or SubAgentsSettings(), cwd=cwd, approval=approval
+    )
     workspace = LocalWorkspace[None](cwd)
-    return Agent[None, str](
+    return Agent[None, str | DeferredToolRequests](
         selected,
         deps_type=type(None),
+        output_type=[str, DeferredToolRequests],
         name="hrns",
         model_settings=model_settings,
         capabilities=[
@@ -74,6 +85,7 @@ def build_agent(
             Compaction(),
             Todo(),
             AskUser(),
+            *([resolved_subagents] if resolved_subagents is not None else []),
             *([resolved_skills] if resolved_skills is not None else []),
             *([require_approval()] if approval else []),
         ],

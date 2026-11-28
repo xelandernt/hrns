@@ -25,6 +25,13 @@ from .compaction import (
     default_file_read_key,
 )
 from .skills import SkillInfo, Skills, bind_invoked_skills, find_skills
+from .subagents import (
+    SubAgentEventHandler,
+    SubAgentInfo,
+    SubAgents,
+    bind_subagent_event_handler,
+    find_subagents,
+)
 from .todo import Todo, TodoItem, TodoStore, TodoUpdated
 
 __all__ = [
@@ -46,14 +53,19 @@ __all__ = [
     "Skills",
     "SlashCommand",
     "SlashCommands",
+    "SubAgentEventHandler",
+    "SubAgentInfo",
+    "SubAgents",
     "SupportsSlashCommands",
     "Todo",
     "TodoItem",
     "TodoStore",
     "TodoUpdated",
     "bind_invoked_skills",
+    "bind_subagent_event_handler",
     "default_file_read_key",
     "find_skills",
     "find_slash_commands",
+    "find_subagents",
     "parse_slash_command",
 ]

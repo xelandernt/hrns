@@ -21,7 +21,8 @@ from .store import SessionStore
 
 def run_acp_stdio(
     factory: Callable[
-        [SessionContext], AbstractAgent[None, str] | Awaitable[AbstractAgent[None, str]]
+        [SessionContext],
+        AbstractAgent[None, object] | Awaitable[AbstractAgent[None, object]],
     ],
     *,
     principal: PrincipalT | None = None,
