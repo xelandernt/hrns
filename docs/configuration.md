@@ -289,6 +289,25 @@ Libraries are read in this order, highest precedence first: `paths` as written,
 library's skill and bundled files. `enabled = false` removes the capability and the ACP
 catalog entirely.
 
+### `[subagents]`
+
+Subagent delegation and disk-defined roles, described in full on the
+[Subagents](subagents.md) page. By default, delegation is enabled with `self` plus
+Markdown (`.md`) and standalone TOML (`.toml`) role files discovered per session from
+`.agents/agents`, `.claude/agents`, and `.codex/agents` under `<workspace>` and `~`.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Enable `delegate_task`, role discovery, and `#name` invocation |
+| `paths` | list of paths | `[]` | Extra role directories read ahead of the defaults. Relative paths resolve against the session working directory; `~` is expanded. Each explicit path must exist |
+| `max_depth` | int | `3` | Maximum delegation depth, counting the top-level session as 1 |
+
+```toml
+[subagents]
+paths = ["~/shared/agents"]
+max_depth = 3
+```
+
 ## Local provider setup
 
 1. Open `/providers` and press **a** to add an entry. `/provider add` opens the same form.

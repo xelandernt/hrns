@@ -1030,6 +1030,38 @@ session state and saved for restoration. Model invocation uses `load_capability`
 The default approval policy permits resource reads and requests permission for script
 execution. The adapter locates the capability through `Agent.root_capability`.
 
+## Subagents
+
+`hrns.server.capabilities.SubAgents` wraps `pydantic_ai_harness.sub_agents.SubAgents`
+with per-session project and user discovery, standard local tool resolution, and a
+host-facing catalog. Because the local daemon constructs an agent per session via
+`factory(session)` with `cwd=session.cwd`, each session independently discovers
+Markdown (`.md`) and standalone TOML (`.toml`) role definitions in precedence order:
+configured `[subagents] paths`, project `.agents/agents`, `.claude/agents`,
+`.codex/agents`, user `~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents`, plus
+the built-in `self` delegate.
+
+Subagent execution stays strictly on standard ACP primitives so third-party ACP clients
+and servers interoperate cleanly:
+
+- `delegate_task` runs as a normal ACP `tool_call` (and is in `READ_ONLY_TOOLS` so the
+  delegation itself does not prompt; only the child's own mutating tools prompt).
+- Child events stream through a context-bound handler (`bind_subagent_event_handler`)
+  tracked per parent `tool_call_id` (`_DelegationContextTracker`) and publish live
+  `tool_call_update` progress content on the parent `tool_call_id`.
+- `forward_deferred_calls=True` is enabled on the harness capability and `build_agent`
+  sets `output_type=[str, DeferredToolRequests]` on both parent and disk-role agents.
+  `SessionRuntime._resolve_approvals` flattens nested approvals with
+  `delegated_requests()` / `delegated_results()`, prefixing `[agent_path]` onto
+  `session/request_permission` titles without emitting stray child `tool_call_update`
+  events.
+- A minimal, optional `_meta["hrns/subagents"]` payload (modeled on `hrns/skills`)
+  advertises the session's subagent catalog on `session/new` / `session/load` and
+  carries `#name` user mentions on `session/prompt`. The Rust TUI uses it for `#name`
+  completion/highlighting and the `/subagents` picker, while also rendering standard
+  ACP subagent tool calls (`delegate_task`, `Task`, `task`, `spawn_agent`) from
+  third-party ACP servers without any `hrns/*` metadata.
+
 ## Ask user
 
 `hrns.server.capabilities.AskUser` wraps the harness capability and adds one default: the

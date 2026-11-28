@@ -168,13 +168,21 @@ unconditional `SummarizingCompaction`. When the client advertises
 `compaction_summary_chunk` updates and updates the `UsageUpdate` context gauge; clients
 without `session.compaction` receive a plain-text agent message fallback.
 
-## Skills in `_meta`
+## Skills and subagents in `_meta`
 
 When the agent has a
 [`Skills`](skills.md) capability, `session/new` and `session/load` return its catalog in
 the response `_meta` under `hrns/skills`, and `session/prompt` accepts a reference in a
 text block's `_meta` under the same key. Clients use these payloads to offer `$name`
 completion. The full payload shapes are on the [Skills](skills.md) page.
+
+When the agent has a [`SubAgents`](subagents.md) capability, `session/new` and
+`session/load` similarly return its catalog in `_meta` under `hrns/subagents`, and
+`session/prompt` accepts `#name` references under the same key. Subagent execution
+itself uses only standard ACP primitives (`tool_call`, streaming `tool_call_update`
+progress content, and forwarded `session/request_permission` requests), so third-party
+clients and servers interoperate without reading `_meta["hrns/subagents"]`. See the
+[Subagents](subagents.md) page for full payload shapes.
 
 
 ## Errors

@@ -12,6 +12,7 @@ nav = [
     { "Configuration" = "configuration.md" },
     { "Capabilities" = "capabilities.md" },
     { "Skills" = "skills.md" },
+    { "Subagents" = "subagents.md" },
     { "ACP support" = "acp.md" },
     { "MCP over ACP" = "mcp.md" },
     { "Agent servers" = "mount-acp.md" },
@@ -52,5 +53,5 @@ full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
 "Getting started" = ["index.md", "configuration.md"]
-"Agent capabilities" = ["capabilities.md", "skills.md"]
+"Agent capabilities" = ["capabilities.md", "skills.md", "subagents.md"]
 "Servers and protocols" = ["acp.md", "mcp.md", "mount-acp.md", "authentication.md", "ag_ui.md", "release.md"]
