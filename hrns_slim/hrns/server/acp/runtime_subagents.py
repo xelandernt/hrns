@@ -46,31 +46,27 @@ def _step_label(call: ToolCallPart, agent_path: tuple[str, ...]) -> str:
     return label
 
 
-def _is_denied_child_call(root_call_id: str, child_call_id: str, denied: set[str]) -> bool:
-    direct = f"{root_call_id}:{child_call_id}"
-    if direct in denied:
-        return True
-    prefix = f"{root_call_id}:"
-    suffix = f":{child_call_id}"
-    return any(entry.startswith(prefix) and entry.endswith(suffix) for entry in denied)
+def _child_call_key(call_id_path: tuple[str, ...], child_call_id: str) -> str:
+    """Exact flattened call id matching ``delegated_requests`` (``root:...:child``)."""
+    return ":".join((*call_id_path, child_call_id))
 
 
 async def stream_subagent_events(
     turn: _TurnState,
-    root_call_id: str | None,
+    call_id_path: tuple[str, ...],
     agent_path: tuple[str, ...],
     events: AsyncIterable[AgentStreamEvent],
     send_update: SendUpdate,
 ) -> None:
     """Stream child subagent tool calls and text onto the root ACP ``tool_call_id``."""
-    if root_call_id is None:
+    if not call_id_path:
         async for _ in events:
             pass
         return
+    root_call_id = call_id_path[0]
     log = turn.subagent_logs.setdefault(root_call_id, [])
     step_index = turn.subagent_step_index.setdefault(root_call_id, {})
     active_text: list[str] = []
-    path_key = "/".join(agent_path)
     header = f"Subagent: {agent_path[0]}" if agent_path else "Subagent"
 
     async def publish() -> None:
@@ -97,7 +93,7 @@ async def stream_subagent_events(
         if isinstance(event, FunctionToolCallEvent):
             call = event.part
             label = _step_label(call, agent_path)
-            key = f"{path_key}:{call.tool_call_id}"
+            key = _child_call_key(call_id_path, call.tool_call_id)
             idx = step_index.get(key)
             if idx is not None and idx < len(log):
                 log[idx] = f"◐ {label}"
@@ -107,11 +103,9 @@ async def stream_subagent_events(
             await publish()
         elif isinstance(event, FunctionToolResultEvent):
             part = event.part
-            key = f"{path_key}:{part.tool_call_id}"
+            key = _child_call_key(call_id_path, part.tool_call_id)
             idx = step_index.get(key)
-            failed = isinstance(part, RetryPromptPart) or _is_denied_child_call(
-                root_call_id, part.tool_call_id, turn.denied
-            )
+            failed = isinstance(part, RetryPromptPart) or key in turn.denied
             mark = "✕" if failed else "✓"
             if idx is not None and idx < len(log):
                 label = log[idx][2:] if len(log[idx]) > 2 else part.tool_name or "tool"
@@ -132,17 +126,25 @@ async def stream_subagent_events(
 def final_subagent_content(
     turn: _TurnState, tool_call_id: str, raw_output: object
 ) -> list[updates.ToolCallContent] | None:
-    """Build the final ACP tool-call content combining subagent steps and output."""
+    """Build the final ACP tool-call content combining subagent steps and output.
+
+    Returns a content list whenever ``tool_call_id`` ran a subagent stream (including
+    text-only subagents with no child tool calls), so the final update replaces any
+    in-progress streaming preview.
+    """
     steps = turn.subagent_logs.get(tool_call_id)
-    if not steps:
+    if steps is None:
         return None
     summary_lines = list(steps[-_MAX_LOG_STEPS:])
     if isinstance(raw_output, str) and raw_output.strip():
         result_text = raw_output.strip()
         if len(result_text) > _MAX_RESULT_CHARS:
             result_text = result_text[: _MAX_RESULT_CHARS - 3] + "..."
-        summary_lines.append("")
+        if summary_lines:
+            summary_lines.append("")
         summary_lines.append(result_text)
+    if not summary_lines:
+        return []
     body = "\n".join(summary_lines)
     if len(body) > _MAX_FINAL_BODY_CHARS:
         body = f"...\n{body[-(_MAX_FINAL_BODY_CHARS - 10) :]}"

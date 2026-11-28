@@ -1044,11 +1044,20 @@ the built-in `self` delegate.
 Subagent execution stays strictly on standard ACP primitives so third-party ACP clients
 and servers interoperate cleanly:
 
-- `delegate_task` runs as a normal ACP `tool_call` (and is in `READ_ONLY_TOOLS` so the
-  delegation itself does not prompt; only the child's own mutating tools prompt).
+- `delegate_task` runs as a normal ACP `tool_call` (and is in `READ_ONLY_TOOLS` along
+  with `list_models` so delegation and model inspection do not prompt; only the child's
+  own mutating tools prompt).
 - Child events stream through a context-bound handler (`bind_subagent_event_handler`)
-  tracked per parent `tool_call_id` (`_DelegationContextTracker`) and publish live
-  `tool_call_update` progress content on the parent `tool_call_id`.
+  tracked per delegation call-id stack (`_DelegationController`) and publish live
+  `tool_call_update` progress content on the root `tool_call_id` (and exact flattened
+  call-id matching against `turn.denied`).
+- Dynamic model and reasoning effort routing binds the session's `ModelResolver` and
+  current selection via `bind_subagent_model_context`. `_DelegationController` exposes
+  read-only `list_models`, extends `delegate_task` with optional `model` and `effort`,
+  validates against the resolver with precedence `delegate_task args > role file >
+  parent session` (defaulting effort to `"default"` when switching models without an
+  explicit effort), and applies the resolved child model/settings via
+  `_ChildModelRoutingCapability` (`shared_capabilities`).
 - `forward_deferred_calls=True` is enabled on the harness capability and `build_agent`
   sets `output_type=[str, DeferredToolRequests]` on both parent and disk-role agents.
   `SessionRuntime._resolve_approvals` flattens nested approvals with

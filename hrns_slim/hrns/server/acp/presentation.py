@@ -106,6 +106,10 @@ def _present_delegate(args: Mapping[str, object]) -> ToolCallPresentation | None
     return ToolCallPresentation(kind="other")
 
 
+def _present_list_models(_args: Mapping[str, object]) -> ToolCallPresentation:
+    return ToolCallPresentation(kind="read")
+
+
 _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | None]] = {
     "read_file": _present_read,
     "file_info": _present_read,
@@ -123,6 +127,7 @@ _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | Non
     "check_command": _present_command_ref,
     "stop_command": _present_command_ref,
     "delegate_task": _present_delegate,
+    "list_models": _present_list_models,
 }
 
 

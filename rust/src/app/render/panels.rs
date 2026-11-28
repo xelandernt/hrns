@@ -198,19 +198,6 @@ impl App {
     }
 
     fn draw_skill_details(&self, frame: &mut Frame, area: Rect, row: &Row, palette: &Palette) {
-        let divider = Block::new()
-            .borders(if area.height >= 3 {
-                Borders::TOP
-            } else {
-                Borders::NONE
-            })
-            .border_style(Style::default().fg(palette.border));
-        let detail = divider.inner(area).inner(Margin::new(2, 0));
-        frame.render_widget(divider, area);
-        if detail.is_empty() {
-            return;
-        }
-
         let source = if self.remote {
             "Remote"
         } else {
@@ -220,24 +207,49 @@ impl App {
                 .and_then(crate::skills::Skill::directory)
                 .unwrap_or("Unavailable")
         };
-        let source = format!("Source  {source}");
-        let limit = usize::from(detail.height).saturating_sub(1).max(1);
-        let lines = wrap_up_to(&source, usize::from(detail.width), limit);
-        let source_height = u16::try_from(lines.len()).unwrap_or(detail.height);
-        let [origin, description] =
-            Layout::vertical([Constraint::Length(source_height), Constraint::Min(0)]).areas(detail);
-        let lines: Vec<_> = lines
-            .into_iter()
-            .map(|range| Line::from(&source[range]).fg(palette.muted))
-            .collect();
-        frame.render_widget(Paragraph::new(lines), origin);
-        frame.render_widget(
-            Paragraph::new(row.detail.trim()).wrap(Wrap { trim: true }),
-            description,
-        );
+        let header = format!("Source  {source}");
+        self.draw_catalog_details(frame, area, &header, row.detail.trim(), palette);
     }
 
     fn draw_subagent_details(&self, frame: &mut Frame, area: Rect, row: &Row, palette: &Palette) {
+        let subagent = self.subagents.iter().find(|agent| agent.id == row.value);
+        let source = if self.remote {
+            "Remote"
+        } else {
+            subagent
+                .and_then(crate::subagents::SubAgent::directory)
+                .unwrap_or("Built-in")
+        };
+        let mut header = format!("Source  {source}");
+        if let Some(agent) = subagent {
+            if let Some(model) = agent.model.as_deref().filter(|value| !value.is_empty()) {
+                header.push_str("\nModel   ");
+                header.push_str(model);
+                if let Some(effort) = agent.effort.as_deref().filter(|value| !value.is_empty()) {
+                    header.push_str(" (");
+                    header.push_str(effort);
+                    header.push(')');
+                }
+            } else if let Some(effort) = agent.effort.as_deref().filter(|value| !value.is_empty()) {
+                header.push_str("\nEffort  ");
+                header.push_str(effort);
+            }
+            if !agent.tools.is_empty() {
+                header.push_str("\nTools   ");
+                header.push_str(&agent.tools.join(", "));
+            }
+        }
+        self.draw_catalog_details(frame, area, &header, row.detail.trim(), palette);
+    }
+
+    fn draw_catalog_details(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        header: &str,
+        description: &str,
+        palette: &Palette,
+    ) {
         let divider = Block::new()
             .borders(if area.height >= 3 {
                 Borders::TOP
@@ -251,32 +263,17 @@ impl App {
             return;
         }
 
-        let subagent = self.subagents.iter().find(|agent| agent.id == row.value);
-        let source = if self.remote {
-            "Remote".to_owned()
-        } else if let Some(directory) = subagent.and_then(crate::subagents::SubAgent::directory) {
-            directory.to_owned()
-        } else {
-            "Built-in".to_owned()
-        };
-        let mut header = format!("Source  {source}");
-        if let Some(tools) = subagent.map(|agent| &agent.tools).filter(|t| !t.is_empty()) {
-            header.push_str(&format!("\nTools   {}", tools.join(", ")));
-        }
         let limit = usize::from(detail.height).saturating_sub(1).max(1);
-        let lines = wrap_up_to(&header, usize::from(detail.width), limit);
+        let lines = wrap_up_to(header, usize::from(detail.width), limit);
         let header_height = u16::try_from(lines.len()).unwrap_or(detail.height);
-        let [origin, description] =
+        let [origin, body] =
             Layout::vertical([Constraint::Length(header_height), Constraint::Min(0)]).areas(detail);
         let lines: Vec<_> = lines
             .into_iter()
             .map(|range| Line::from(&header[range]).fg(palette.muted))
             .collect();
         frame.render_widget(Paragraph::new(lines), origin);
-        frame.render_widget(
-            Paragraph::new(row.detail.trim()).wrap(Wrap { trim: true }),
-            description,
-        );
+        frame.render_widget(Paragraph::new(description).wrap(Wrap { trim: true }), body);
     }
 
     pub(super) fn draw_status(

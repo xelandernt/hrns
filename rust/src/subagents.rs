@@ -20,6 +20,8 @@ pub struct SubAgent {
     pub path: Option<String>,
     #[serde(default)]
     pub tools: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 impl SubAgent {

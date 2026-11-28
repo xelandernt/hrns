@@ -32,6 +32,8 @@ Both Markdown (`.md`) and standalone Codex TOML (`.toml`) definitions are suppor
 name: explorer
 description: Explore the codebase and summarize findings without editing files
 tools: Read, Grep, Glob
+model: anthropic:claude-haiku-4-5
+effort: low
 ---
 You inspect the repository and return concise findings with file paths and line numbers.
 ```
@@ -45,6 +47,10 @@ You inspect the repository and return concise findings with file paths and line 
   `Glob`/`list_files`, `Edit`/`edit_file`, `Write`/`write_file`, `MultiEdit`/`apply_changes`,
   and `Bash`/`shell`. Read-only tool lists automatically run the child in a
   `ReadOnlyWorkspace`.
+- `model` is an optional configured `provider:model` id (use `inherit` or omit to inherit the
+  parent session's model).
+- `effort` (or `model_reasoning_effort`) is an optional reasoning effort level validated
+  against the target model (e.g. `default`, `low`, `medium`, `high`).
 
 ### Standalone TOML definition
 
@@ -53,11 +59,31 @@ name = "reviewer"
 description = "Review diffs for correctness and regressions"
 developer_instructions = "Inspect the changed files and report concrete issues with paths."
 tools = ["Read", "Grep"]
+model = "openai:gpt-5.4"
+model_reasoning_effort = "high"
 ```
 
 - `name`, `description`, and `developer_instructions` are required nonempty strings.
 - `tools` (or `allowed-tools`) is optional (list of strings or comma-separated string).
+- `model` and `effort` (or `model_reasoning_effort`) are optional strings.
 - Unsupported keys (such as sandbox/permission blocks) skip the file with a warning.
+
+## Model and reasoning effort selection
+
+When a session has a configured `ModelResolver`:
+
+- A read-only `list_models` tool lets the parent agent inspect configured `provider:model`
+  ids and each model's supported reasoning `effort` values on demand (with optional
+  `provider` and `query` filters), without bloating every turn's system prompt.
+- `delegate_task` accepts optional `model` and `effort` arguments.
+- Precedence is **explicit `delegate_task` arguments > role file defaults > parent session
+  model and effort**.
+- Changing `model` without specifying `effort` uses the target model's `default` effort
+  rather than carrying over the parent's effort. Omitting both inherits the parent
+  session's model and effort.
+- If a role file or tool argument specifies an unconfigured `model` or an unsupported
+  `effort`, delegation returns a retry error naming the valid choices / `list_models` so
+  the parent agent can recover and override it.
 
 ## Standard ACP behavior
 
@@ -99,7 +125,9 @@ on [`hrns/skills`](skills.md):
         "name": "explorer",
         "description": "Explore the codebase and summarize findings without editing files",
         "path": "/repo/.agents/agents/explorer.md",
-        "tools": ["Read", "Grep", "Glob"]
+        "tools": ["Read", "Grep", "Glob"],
+        "model": "anthropic:claude-haiku-4-5",
+        "effort": "low"
       },
       {
         "id": "self",
@@ -111,7 +139,7 @@ on [`hrns/skills`](skills.md):
 }
 ```
 
-`path` and `tools` are omitted when empty (for example on `self`).
+`path`, `tools`, `model`, and `effort` are omitted when empty (for example on `self`).
 
 ### Prompt mention (`session/prompt`)
 

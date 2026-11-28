@@ -130,17 +130,52 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             let agent = text(input, "agent_name")?;
             let task = text(input, "task")?;
             let task_preview = preview(task);
+            let mut summary = String::from(agent);
+            match (
+                text(input, "model").filter(|value| !value.is_empty()),
+                text(input, "effort").filter(|value| !value.is_empty()),
+            ) {
+                (Some(model), Some(effort)) => {
+                    summary.push_str(&format!(" ({model}, {effort})"));
+                }
+                (Some(model), None) => {
+                    summary.push_str(&format!(" ({model})"));
+                }
+                (None, Some(effort)) => {
+                    summary.push_str(&format!(" ({effort})"));
+                }
+                (None, None) => {}
+            }
+            summary.push_str(" · ");
+            summary.push_str(&task_preview);
             (
                 "Delegate",
-                format!("{agent} · {task_preview}"),
+                summary,
                 fields(
                     input,
                     &[
                         ("agent_name", "Agent"),
                         ("model", "Model"),
+                        ("effort", "Effort"),
                         ("task", "Task"),
                     ],
                 ),
+            )
+        }
+        "list_models" => {
+            let summary = match (
+                text(input, "provider").filter(|value| !value.is_empty()),
+                text(input, "query").filter(|value| !value.is_empty()),
+            ) {
+                (Some(provider), Some(query)) => format!("models · {provider} · {query}"),
+                (Some(provider), None) => format!("models · {provider}"),
+                (None, Some(query)) => format!("models · {query}"),
+                (None, None) => "models".to_owned(),
+            };
+            (
+                "List",
+                summary,
+                fields(input, &[("provider", "Provider"), ("query", "Query")]),
             )
         }
         "Task" | "task" | "spawn_agent" => {

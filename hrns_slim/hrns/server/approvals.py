@@ -25,6 +25,7 @@ READ_ONLY_TOOLS = frozenset(
         "write_todos",
         "ask_user_question",
         "delegate_task",
+        "list_models",
         "load_capability",
         "search_tools",
         "read_skill_resource",

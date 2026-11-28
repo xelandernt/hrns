@@ -39,12 +39,15 @@ from .session import AcpSessionConfig, SessionState, SessionUpdate
 if TYPE_CHECKING:
     from pydantic_ai.agent import AbstractAgent
 
+    from hrns.server.capabilities import SubAgents
+
 _logger = logging.getLogger(__name__)
 _InteractionT = TypeVar("_InteractionT")
 
 
 class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
     _agent: AbstractAgent[AgentDepsT, OutputDataT]
+    _subagents: SubAgents | None
     _tool_presenter: ToolCallPresenter
     _permission_policy: PermissionPolicy
     interactions: Interactions
@@ -84,9 +87,8 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         return False
 
     def _delegate_tool_names(self) -> tuple[str, ...]:
-        subagents = getattr(self, "_subagents", None)
-        if subagents is not None:
-            return (subagents.tool_name,)
+        if self._subagents is not None:
+            return (self._subagents.tool_name,)
         return ("delegate_task",)
 
     async def _resolve_approvals(

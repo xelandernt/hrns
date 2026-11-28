@@ -17,6 +17,7 @@ import anyio
 from acp import schema
 from acp.interfaces import Client
 from pydantic_ai import (
+    Agent,
     DeferredToolRequests,
     DeferredToolResults,
     RunCancelled,
@@ -65,10 +66,12 @@ from hrns.server.capabilities import (
     CompactionStarted,
     CompactionSummaryChunkEvent,
     SlashCommand,
+    SubAgentModelContext,
     TodoStore,
     TodoUpdated,
     bind_invoked_skills,
     bind_subagent_event_handler,
+    bind_subagent_model_context,
     find_skills,
     find_slash_commands,
     find_subagents,
@@ -691,23 +694,50 @@ class SessionRuntime(
             await self._announce_skills(turn, skills)
 
             async def handle_subagent_stream(
-                root_call_id: str | None,
+                call_id_path: tuple[str, ...],
                 agent_path: tuple[str, ...],
                 _child_ctx: RunContext[object],
                 events: AsyncIterable[AgentStreamEvent],
             ) -> None:
                 await stream_subagent_events(
-                    turn, root_call_id, agent_path, events, self._send_update
+                    turn, call_id_path, agent_path, events, self._send_update
                 )
 
             while True:
                 result = None
                 native_run_id = uuid4().hex
                 resolved_model = self._resolve_run_model(state.model)
+                raw_agent_settings = (
+                    self._agent.model_settings if isinstance(self._agent, Agent) else None
+                )
+                agent_base_settings = (
+                    raw_agent_settings if not callable(raw_agent_settings) else None
+                )
+                resolved_base_settings = (
+                    resolved_model.settings if resolved_model is not None else None
+                )
+                subagent_models = (
+                    SubAgentModelContext(
+                        resolver=self._model_resolver,
+                        current_model_id=state.model,
+                        current_setting_selections=state.setting_selections,
+                        base_model_settings=agent_base_settings,
+                        resolved_model_settings=lambda: merge_model_settings(
+                            agent_base_settings,
+                            merge_model_settings(
+                                resolved_base_settings,
+                                self._resolver_settings(state),
+                            ),
+                        ),
+                    )
+                    if self._model_resolver is not None
+                    else None
+                )
                 with (
                     _bind_todo_store(state.todos),
                     bind_invoked_skills(state.invoked_skills),
                     bind_subagent_event_handler(handle_subagent_stream),
+                    bind_subagent_model_context(subagent_models),
                     capture_run_messages() as captured,
                 ):
                     async with self._agent.run_stream_events(
