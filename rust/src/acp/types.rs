@@ -16,6 +16,7 @@ use crate::elicitation::Form;
 use crate::mcp_types::AuthAction;
 use crate::mcp_types::{ConsentDecision, Health};
 use crate::skills::Skill;
+use crate::subagents::SubAgent;
 
 use super::tools::ToolDisplay;
 
@@ -326,6 +327,7 @@ pub enum Event {
         text: String,
     },
     Skills(Vec<Skill>),
+    SubAgents(Vec<SubAgent>),
     SessionTitle(Option<String>),
     ReasoningTokens(Option<u64>),
     Mode(String),

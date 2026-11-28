@@ -34,6 +34,7 @@ use crate::mcp_types::AuthAction;
 use crate::mcp_types::{ConsentDecision, Health};
 use crate::preferences::{ApprovalKey, ApprovalMode, Preferences};
 use crate::skills::Skill;
+use crate::subagents::SubAgent;
 use crate::theme::{self, Palette};
 use crate::transcript::Transcript;
 
@@ -97,6 +98,7 @@ enum SuggestionKind {
     LocalCommand,
     AgentCommand,
     Skill,
+    SubAgent,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     File,
 }
@@ -218,6 +220,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/attach", "Stage a file"),
     ("/detach", "Remove a staged file"),
     ("/skills", "Browse and insert skills"),
+    ("/subagents", "Browse and insert subagents"),
     ("/sidebar", "Toggle the activity sidebar"),
     ("/thoughts", "Show or collapse reasoning"),
     ("/agent", "Run an advertised agent command"),
@@ -277,6 +280,7 @@ pub struct App {
     options: Vec<SessionConfigOption>,
     commands: Vec<AgentCommand>,
     skills: Vec<Skill>,
+    subagents: Vec<SubAgent>,
     completion: Option<Completion>,
     #[cfg(not(target_family = "wasm"))]
     file_search: file_completion::Search,
@@ -365,6 +369,7 @@ impl App {
             options: Vec::new(),
             commands: Vec::new(),
             skills: Vec::new(),
+            subagents: Vec::new(),
             completion: None,
             #[cfg(not(target_family = "wasm"))]
             file_search: file_completion::Search::default(),

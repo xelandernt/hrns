@@ -332,6 +332,7 @@ impl App {
                         let selected_color = match suggestion.kind {
                             SuggestionKind::File => palette.file_reference,
                             SuggestionKind::Skill => palette.skill_reference,
+                            SuggestionKind::SubAgent => palette.subagent_reference,
                             SuggestionKind::AgentCommand => palette.agent_command,
                             SuggestionKind::LocalCommand => palette.accent,
                         };
@@ -501,6 +502,10 @@ impl App {
         highlights.extend(
             crate::skills::mention_ranges(draft, &self.skills)
                 .map(|range| (range, palette.skill_reference)),
+        );
+        highlights.extend(
+            crate::subagents::mention_ranges(draft, &self.subagents)
+                .map(|range| (range, palette.subagent_reference)),
         );
         highlights.sort_unstable_by_key(|(range, _)| range.start);
 

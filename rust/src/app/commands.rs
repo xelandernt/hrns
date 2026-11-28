@@ -38,7 +38,7 @@ impl App {
                     "Transcript  /details · /thoughts · /find <text> · /copy · /todo".to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /yolo · /theme · /sidebar".to_owned(),
-                    "Agent  /skills · /agent <command>".to_owned(),
+                    "Agent  /skills · /subagents · /agent <command>".to_owned(),
                     String::new(),
                     "Tab  Complete a command or argument".to_owned(),
                     "Ctrl+G  Open the Agents view".to_owned(),
@@ -86,6 +86,10 @@ impl App {
             "/skills" => {
                 self.draft.submit();
                 self.show_skills();
+            }
+            "/subagents" => {
+                self.draft.submit();
+                self.show_subagents();
             }
             text if text.starts_with("/load ") => {
                 self.draft.submit();

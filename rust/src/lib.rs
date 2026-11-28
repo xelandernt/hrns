@@ -8,6 +8,7 @@ mod options;
 mod preferences;
 mod skills;
 mod socket;
+mod subagents;
 mod theme;
 mod tool_input;
 mod transcript;

@@ -373,6 +373,11 @@ fn emit_ready(
         .map(crate::skills::catalog)
         .unwrap_or_default();
     let _ = events.unbounded_send(Event::Skills(skills));
+    let subagents = meta
+        .as_ref()
+        .map(crate::subagents::catalog)
+        .unwrap_or_default();
+    let _ = events.unbounded_send(Event::SubAgents(subagents));
     let execution = meta
         .and_then(|mut meta| meta.remove("hrns/session/state"))
         .and_then(|state| serde_json::from_value(state).ok());

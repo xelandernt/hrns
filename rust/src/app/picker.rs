@@ -25,6 +25,7 @@ pub(super) enum Source {
     Setting(SessionConfigOptionCategory),
     Details,
     Skills,
+    SubAgents,
     Mcp(Option<McpDetails>),
 }
 
@@ -87,6 +88,7 @@ impl Picker {
             Source::Setting(_) => "Select reasoning effort",
             Source::Details => "Transcript details",
             Source::Skills => "Skills",
+            Source::SubAgents => "Subagents",
             Source::Mcp(_) => "MCP servers",
         }
     }
@@ -99,6 +101,7 @@ impl Picker {
             Source::Sessions { loading: true, .. } if empty => "Loading sessions…",
             Source::Sessions { .. } if empty && self.query.is_empty() => "No saved sessions",
             Source::Skills if empty && self.query.is_empty() => "No skills available",
+            Source::SubAgents if empty && self.query.is_empty() => "No subagents available",
             Source::Mcp(_) if empty && self.query.is_empty() => {
                 "No configured MCP servers for this connection"
             }
@@ -125,7 +128,7 @@ impl Picker {
                 "  ↑/↓ select   Tab / Shift+Tab provider   Enter confirm"
             }
             Source::Setting(_) | Source::Details => "  ↑/↓ select   Enter confirm   Esc close",
-            Source::Skills => "  ↑/↓ move   Enter insert   Esc close",
+            Source::Skills | Source::SubAgents => "  ↑/↓ move   Enter insert   Esc close",
             Source::Mcp(_) => "  ↑/↓ move   Enter details   Esc close",
         }
     }
@@ -206,6 +209,16 @@ impl App {
     pub(super) fn show_skills(&mut self) {
         self.picker = Some(Picker {
             source: Source::Skills,
+            query: String::new(),
+            selected: 0,
+            provider_tab: 0,
+            tiers: HashMap::new(),
+        });
+    }
+
+    pub(super) fn show_subagents(&mut self) {
+        self.picker = Some(Picker {
+            source: Source::SubAgents,
             query: String::new(),
             selected: 0,
             provider_tab: 0,
@@ -481,6 +494,19 @@ impl App {
                     session: None,
                 })
                 .collect(),
+            Source::SubAgents => self
+                .subagents
+                .iter()
+                .map(|agent| Row {
+                    value: agent.id.clone(),
+                    label: agent.label().to_owned(),
+                    detail: agent.description.clone(),
+                    active: false,
+                    context_tiers: Vec::new(),
+                    selected_tier: 0,
+                    session: None,
+                })
+                .collect(),
             Source::Sessions { items, .. } => workspace_sessions(items)
                 .into_iter()
                 .map(|item| {
@@ -724,6 +750,7 @@ impl App {
                     self.set_config(category, &row.value, model_change);
                 }
                 Source::Skills => self.draft.insert(&format!("${} ", row.value)),
+                Source::SubAgents => self.draft.insert(&format!("#{} ", row.value)),
                 Source::Details => self.apply_details(&row.value),
                 _ => {}
             }

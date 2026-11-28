@@ -170,6 +170,15 @@ impl App {
                 }
                 self.refresh_completion();
             }
+            Event::SubAgents(subagents) => {
+                self.subagents = subagents;
+                if let Some(picker) = &mut self.picker
+                    && matches!(picker.source, picker::Source::SubAgents)
+                {
+                    picker.selected = 0;
+                }
+                self.refresh_completion();
+            }
             Event::SessionTitle(title) => self.session_title = title,
             Event::ReasoningTokens(tokens) => self.reasoning_tokens = tokens,
             Event::Mode(mode) => self.mode = Some(mode),
@@ -312,6 +321,7 @@ impl App {
                 self.options.clear();
                 self.commands.clear();
                 self.skills.clear();
+                self.subagents.clear();
                 self.mcp_health.clear();
                 #[cfg(not(target_family = "wasm"))]
                 {

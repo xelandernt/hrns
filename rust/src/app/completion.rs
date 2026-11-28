@@ -1,5 +1,6 @@
 use crate::acp::AgentCommand;
 use crate::skills::Skill;
+use crate::subagents::SubAgent;
 use crate::theme;
 
 use super::{App, COMMANDS, Completion, DETAILS_CHOICES, Suggestion, SuggestionKind};
@@ -15,7 +16,7 @@ impl App {
         let input = self.draft.text();
         self.completion = self
             .argument_suggestions(input)
-            .or_else(|| suggestions(input, &self.commands, &self.skills))
+            .or_else(|| suggestions(input, &self.commands, &self.skills, &self.subagents))
             .map(|items| Completion {
                 items,
                 selected: 0,
@@ -168,7 +169,8 @@ impl App {
             return;
         }
         let text = self.draft.text();
-        if let Some(start) = last_token_start(text).filter(|start| text[*start..].starts_with('$'))
+        if let Some(start) = last_token_start(text)
+            .filter(|start| text[*start..].starts_with('$') || text[*start..].starts_with('#'))
         {
             self.draft.replace_from(start, &suggestion.insert);
         } else {
@@ -205,6 +207,7 @@ pub(super) fn suggestions(
     text: &str,
     commands: &[AgentCommand],
     skills: &[Skill],
+    subagents: &[SubAgent],
 ) -> Option<Vec<Suggestion>> {
     if text.contains('\n') || text.trim().is_empty() {
         return None;
@@ -221,6 +224,18 @@ pub(super) fn suggestions(
                 insert: format!("${} ", skill.id),
                 description: skill.description.clone(),
                 kind: SuggestionKind::Skill,
+            })
+            .collect();
+        return (!items.is_empty()).then_some(items);
+    }
+    if let Some(prefix) = token.strip_prefix('#') {
+        let items: Vec<Suggestion> = subagents
+            .iter()
+            .filter(|agent| agent.id.starts_with(prefix) && agent.id != prefix)
+            .map(|agent| Suggestion {
+                insert: format!("#{} ", agent.id),
+                description: agent.description.clone(),
+                kind: SuggestionKind::SubAgent,
             })
             .collect();
         return (!items.is_empty()).then_some(items);

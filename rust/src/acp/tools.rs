@@ -321,6 +321,10 @@ impl ToolState {
                         | "grep"
                         | "search_files"
                         | "find_files"
+                        | "delegate_task"
+                        | "Task"
+                        | "task"
+                        | "spawn_agent"
                 ),
             shell: false,
         }

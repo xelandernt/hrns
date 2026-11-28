@@ -70,7 +70,9 @@ impl App {
         let tabs = self.model_provider_tabs(picker);
         let show_tabs = tabs.len() > 1;
         let skills = matches!(picker.source, Source::Skills);
-        let detail_height = if skills && !rows.is_empty() {
+        let subagents = matches!(picker.source, Source::SubAgents);
+        let catalog_view = skills || subagents;
+        let detail_height = if catalog_view && !rows.is_empty() {
             (inner.height / 2)
                 .clamp(4, 10)
                 .min(inner.height.saturating_sub(3))
@@ -79,7 +81,7 @@ impl App {
         };
         let [provider_tabs, search, list, status, keys] = Layout::vertical([
             Constraint::Length(u16::from(show_tabs)),
-            Constraint::Length(if skills {
+            Constraint::Length(if catalog_view {
                 u16::from(inner.height >= 4)
             } else {
                 2
@@ -136,18 +138,22 @@ impl App {
             keys,
         );
 
-        if skills && let Some(row) = rows.get(picker.selected) {
+        if catalog_view && let Some(row) = rows.get(picker.selected) {
+            let highlight = if subagents {
+                palette.subagent_reference
+            } else {
+                palette.skill_reference
+            };
             let entries = List::new(rows.iter().map(|row| row.label.as_str()))
                 .highlight_symbol("  › ")
-                .highlight_style(
-                    Style::default()
-                        .fg(palette.skill_reference)
-                        .bg(palette.panel)
-                        .bold(),
-                );
+                .highlight_style(Style::default().fg(highlight).bg(palette.panel).bold());
             let mut state = ListState::default().with_selected(Some(picker.selected));
             frame.render_stateful_widget(entries, list, &mut state);
-            self.draw_skill_details(frame, status, row, palette);
+            if subagents {
+                self.draw_subagent_details(frame, status, row, palette);
+            } else {
+                self.draw_skill_details(frame, status, row, palette);
+            }
             return;
         }
 
@@ -223,6 +229,48 @@ impl App {
         let lines: Vec<_> = lines
             .into_iter()
             .map(|range| Line::from(&source[range]).fg(palette.muted))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), origin);
+        frame.render_widget(
+            Paragraph::new(row.detail.trim()).wrap(Wrap { trim: true }),
+            description,
+        );
+    }
+
+    fn draw_subagent_details(&self, frame: &mut Frame, area: Rect, row: &Row, palette: &Palette) {
+        let divider = Block::new()
+            .borders(if area.height >= 3 {
+                Borders::TOP
+            } else {
+                Borders::NONE
+            })
+            .border_style(Style::default().fg(palette.border));
+        let detail = divider.inner(area).inner(Margin::new(2, 0));
+        frame.render_widget(divider, area);
+        if detail.is_empty() {
+            return;
+        }
+
+        let subagent = self.subagents.iter().find(|agent| agent.id == row.value);
+        let source = if self.remote {
+            "Remote".to_owned()
+        } else if let Some(directory) = subagent.and_then(crate::subagents::SubAgent::directory) {
+            directory.to_owned()
+        } else {
+            "Built-in".to_owned()
+        };
+        let mut header = format!("Source  {source}");
+        if let Some(tools) = subagent.map(|agent| &agent.tools).filter(|t| !t.is_empty()) {
+            header.push_str(&format!("\nTools   {}", tools.join(", ")));
+        }
+        let limit = usize::from(detail.height).saturating_sub(1).max(1);
+        let lines = wrap_up_to(&header, usize::from(detail.width), limit);
+        let header_height = u16::try_from(lines.len()).unwrap_or(detail.height);
+        let [origin, description] =
+            Layout::vertical([Constraint::Length(header_height), Constraint::Min(0)]).areas(detail);
+        let lines: Vec<_> = lines
+            .into_iter()
+            .map(|range| Line::from(&header[range]).fg(palette.muted))
             .collect();
         frame.render_widget(Paragraph::new(lines), origin);
         frame.render_widget(
@@ -519,6 +567,15 @@ impl App {
                     .iter()
                     .filter(|skill| skill.user_invocable)
                     .map(|skill| Line::from(format!("${}", skill.id)).fg(palette.muted)),
+            );
+        }
+        if !self.subagents.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(heading("Subagents"));
+            lines.extend(
+                self.subagents
+                    .iter()
+                    .map(|agent| Line::from(format!("#{}", agent.id)).fg(palette.muted)),
             );
         }
         if !self.mcp_health.is_empty() {

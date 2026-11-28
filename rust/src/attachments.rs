@@ -64,16 +64,14 @@ impl Attachment {
 pub struct Prompt {
     pub text: String,
     pub attachments: Vec<Attachment>,
-    pub skill_meta: Option<serde_json::Value>,
+    pub meta: Option<Box<Meta>>,
 }
 
 impl Prompt {
     pub fn into_blocks(self) -> Vec<ContentBlock> {
         let mut text = TextContent::new(self.text);
-        if let Some(payload) = self.skill_meta {
-            let mut meta = Meta::new();
-            meta.insert(crate::skills::META_KEY.to_owned(), payload);
-            text = text.meta(meta);
+        if let Some(meta) = self.meta {
+            text = text.meta(*meta);
         }
         std::iter::once(ContentBlock::Text(text))
             .chain(

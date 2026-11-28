@@ -129,10 +129,53 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
         "delegate_task" => {
             let agent = text(input, "agent_name")?;
             let task = text(input, "task")?;
+            let task_preview = preview(task);
             (
                 "Delegate",
-                format!("{agent} · {task}"),
-                fields(input, &[("agent_name", "Agent"), ("task", "Task")]),
+                format!("{agent} · {task_preview}"),
+                fields(
+                    input,
+                    &[
+                        ("agent_name", "Agent"),
+                        ("model", "Model"),
+                        ("task", "Task"),
+                    ],
+                ),
+            )
+        }
+        "Task" | "task" | "spawn_agent" => {
+            let agent = text(input, "subagent_type")
+                .or_else(|| text(input, "agent_type"))
+                .or_else(|| text(input, "agent_name"))
+                .or_else(|| text(input, "role"))
+                .or_else(|| text(input, "name"));
+            let task = text(input, "description")
+                .or_else(|| text(input, "prompt"))
+                .or_else(|| text(input, "task"))
+                .or_else(|| text(input, "message"))?;
+            let task_preview = preview(task);
+            let summary = match agent {
+                Some(agent) => format!("{agent} · {task_preview}"),
+                None => task_preview,
+            };
+            (
+                "Subagent",
+                summary,
+                fields(
+                    input,
+                    &[
+                        ("subagent_type", "Agent"),
+                        ("agent_type", "Agent"),
+                        ("agent_name", "Agent"),
+                        ("role", "Agent"),
+                        ("name", "Agent"),
+                        ("model", "Model"),
+                        ("description", "Description"),
+                        ("prompt", "Prompt"),
+                        ("task", "Task"),
+                        ("message", "Message"),
+                    ],
+                ),
             )
         }
         "ask_user_question" => {

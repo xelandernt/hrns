@@ -9,6 +9,7 @@ use crate::attachments::{MAX_PROMPT_BYTES, Prompt};
 use crate::options;
 use crate::preferences::ApprovalMode;
 use crate::skills;
+use crate::subagents;
 use crate::transcript::Role;
 
 use super::{App, LocalEffect, SessionInput, session_workspace_path};
@@ -545,8 +546,15 @@ impl App {
             );
             return None;
         }
+        let mut meta = agent_client_protocol::v1::schema::Meta::new();
+        if let Some(payload) = skills::prompt_meta(&text, &self.skills) {
+            meta.insert(skills::META_KEY.to_owned(), payload);
+        }
+        if let Some(payload) = subagents::prompt_meta(&text, &self.subagents) {
+            meta.insert(subagents::META_KEY.to_owned(), payload);
+        }
         Some(Prompt {
-            skill_meta: skills::prompt_meta(&text, &self.skills),
+            meta: (!meta.is_empty()).then(|| Box::new(meta)),
             text,
             attachments: std::mem::take(&mut self.attachments),
         })

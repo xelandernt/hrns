@@ -78,7 +78,7 @@ impl Transcript {
             display.preview_output
                 && matches!(
                     display.status,
-                    ToolCallStatus::Completed | ToolCallStatus::Failed
+                    ToolCallStatus::InProgress | ToolCallStatus::Completed | ToolCallStatus::Failed
                 )
         });
         let ToolDisplay {
