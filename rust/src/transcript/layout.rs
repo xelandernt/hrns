@@ -375,7 +375,7 @@ impl Transcript {
                 let indent = entry
                     .role
                     .indent(usize::from(width), compact && !is_action_heading);
-                if !line.spans.is_empty() {
+                if !line.spans.is_empty() || line.style.bg.is_some() {
                     if !is_action_heading && entry.preview_prefix_width(usize::from(width)) > 0 {
                         let prefix = if entry_row == usize::from(entry.action_heading) {
                             "↳ "
@@ -460,8 +460,10 @@ impl Transcript {
             if entry.role == Role::Thought && !entry.expanded {
                 entry.rows.clear();
                 entry.code_rows.clear();
+                entry.code_cache.clear();
             } else if matches!(entry.role, Role::Agent | Role::Thought) {
-                let layout = MarkdownLayout::new(&entry.text, width, self.is_light);
+                let layout =
+                    MarkdownLayout::new(&entry.text, width, &palette, &mut entry.code_cache);
                 entry.rows = layout.rows;
                 entry.code_rows = layout.code_rows;
                 entry.highlighted_rows = layout.highlighted_rows;
@@ -539,12 +541,23 @@ pub(super) struct MarkdownLayout {
 }
 
 impl MarkdownLayout {
-    fn new(text: &str, width: usize, is_light: bool) -> Self {
+    fn new(
+        text: &str,
+        width: usize,
+        palette: &Palette,
+        code_cache: &mut BTreeMap<usize, highlight::IncrementalCodeHighlighter>,
+    ) -> Self {
         let width = width.max(1);
         let mut layout = Self::default();
         let mut start = 0;
         for table in table::parse(text) {
-            layout.push_text(&text[start..table.source.start], start, width, is_light);
+            layout.push_text(
+                &text[start..table.source.start],
+                start,
+                width,
+                palette,
+                code_cache,
+            );
             for (source, line) in table.lines(width) {
                 layout.table_rows.insert(layout.rows.len(), line);
                 layout.rows.push(source);
@@ -552,11 +565,18 @@ impl MarkdownLayout {
             }
             start = table.source.end;
         }
-        layout.push_text(&text[start..], start, width, is_light);
+        layout.push_text(&text[start..], start, width, palette, code_cache);
         layout
     }
 
-    fn push_text(&mut self, text: &str, mut start: usize, width: usize, is_light: bool) {
+    fn push_text(
+        &mut self,
+        text: &str,
+        mut start: usize,
+        width: usize,
+        palette: &Palette,
+        code_cache: &mut BTreeMap<usize, highlight::IncrementalCodeHighlighter>,
+    ) {
         let mut fence: Option<CodeFence> = None;
         for line in text.split_inclusive('\n') {
             let line_start = start;
@@ -565,15 +585,16 @@ impl MarkdownLayout {
             if let Some(active) = fence.as_mut() {
                 if is_closing_fence(line, active.ch, active.len) {
                     if let Some(completed) = fence.take() {
-                        self.flush_code_block(completed, width, is_light);
+                        self.flush_code_block(completed, width, palette, code_cache);
                     }
-                    let row_range = line_start..line_start + trim_line_ending(line).len();
+                    let row_range =
+                        line_start..line_start + highlight::strip_line_ending(line).len();
                     self.highlighted_rows
                         .insert(self.rows.len(), Line::default());
                     self.rows.push(row_range);
                     self.code_rows.push(false);
                 } else {
-                    let trimmed_len = trim_line_ending(line).len();
+                    let trimmed_len = highlight::strip_line_ending(line).len();
                     active.code.push_str(line);
                     active
                         .line_ranges
@@ -582,15 +603,19 @@ impl MarkdownLayout {
                 continue;
             }
 
-            if let Some((ch, len, lang)) = parse_opening_fence(line) {
-                let row_range = line_start..line_start + trim_line_ending(line).len();
-                let label = lang.trim();
-                if !label.is_empty() {
+            if let Some((ch, len, info)) = parse_opening_fence(line) {
+                let row_range = line_start..line_start + highlight::strip_line_ending(line).len();
+                let lang = highlight::fence_language_token(info);
+                if !lang.is_empty() {
+                    let label_range = wrap(lang, width)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(0..lang.len());
                     self.highlighted_rows.insert(
                         self.rows.len(),
                         Line::from(Span::styled(
-                            label.to_owned(),
-                            Style::default().fg(fence_label_color(is_light)),
+                            lang[label_range].to_owned(),
+                            Style::default().fg(palette.muted),
                         )),
                     );
                 } else {
@@ -600,9 +625,10 @@ impl MarkdownLayout {
                 self.rows.push(row_range);
                 self.code_rows.push(false);
                 fence = Some(CodeFence {
+                    open_offset: line_start,
                     ch,
                     len,
-                    lang: label.to_owned(),
+                    lang: lang.to_owned(),
                     code: String::new(),
                     line_ranges: Vec::new(),
                 });
@@ -617,15 +643,37 @@ impl MarkdownLayout {
         }
 
         if let Some(unclosed) = fence {
-            self.flush_code_block(unclosed, width, is_light);
+            self.flush_code_block(unclosed, width, palette, code_cache);
         }
     }
 
-    fn flush_code_block(&mut self, block: CodeFence, width: usize, is_light: bool) {
-        let highlighted = (!block.lang.is_empty())
-            .then(|| highlight::find_syntax_by_lang(&block.lang))
-            .flatten()
-            .and_then(|syntax| highlight::highlight_lines(&block.code, syntax, is_light));
+    fn flush_code_block(
+        &mut self,
+        block: CodeFence,
+        width: usize,
+        palette: &Palette,
+        code_cache: &mut BTreeMap<usize, highlight::IncrementalCodeHighlighter>,
+    ) {
+        let highlighted = if block.lang.is_empty() {
+            None
+        } else {
+            let entry = code_cache.entry(block.open_offset);
+            let highlighter = match entry {
+                std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                    if !occupied.get().matches(&block.lang, palette.is_light) {
+                        *occupied.get_mut() = highlight::IncrementalCodeHighlighter::new(
+                            &block.lang,
+                            palette.is_light,
+                        );
+                    }
+                    occupied.into_mut()
+                }
+                std::collections::btree_map::Entry::Vacant(vacant) => vacant.insert(
+                    highlight::IncrementalCodeHighlighter::new(&block.lang, palette.is_light),
+                ),
+            };
+            highlighter.highlight(&block.code)
+        };
 
         if let Some(lines) = highlighted
             && lines.len() == block.line_ranges.len()
@@ -642,7 +690,7 @@ impl MarkdownLayout {
         }
 
         for (line, source_range) in block.code.split_inclusive('\n').zip(block.line_ranges) {
-            let trimmed = trim_line_ending(line);
+            let trimmed = highlight::strip_line_ending(line);
             let wrapped = wrap(trimmed, width);
             if wrapped.is_empty() {
                 self.rows.push(source_range.start..source_range.start);
@@ -659,6 +707,7 @@ impl MarkdownLayout {
 }
 
 struct CodeFence {
+    open_offset: usize,
     ch: char,
     len: usize,
     lang: String,
@@ -666,23 +715,8 @@ struct CodeFence {
     line_ranges: Vec<Range<usize>>,
 }
 
-fn fence_label_color(is_light: bool) -> Color {
-    if is_light {
-        Color::Rgb(0x67, 0x61, 0x73)
-    } else {
-        Color::Rgb(0x8d, 0x87, 0x98)
-    }
-}
-
-fn trim_line_ending(line: &str) -> &str {
-    line.strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .or_else(|| line.strip_suffix('\r'))
-        .unwrap_or(line)
-}
-
 fn parse_opening_fence(line: &str) -> Option<(char, usize, &str)> {
-    let trimmed = trim_line_ending(line);
+    let trimmed = highlight::strip_line_ending(line);
     let leading_spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
     if leading_spaces > 3 {
         return None;
@@ -701,7 +735,7 @@ fn parse_opening_fence(line: &str) -> Option<(char, usize, &str)> {
 }
 
 fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
-    let trimmed = trim_line_ending(line);
+    let trimmed = highlight::strip_line_ending(line);
     let leading_spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
     if leading_spaces > 3 {
         return false;

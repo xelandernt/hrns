@@ -6,6 +6,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 
 use crate::acp::CompactionPhase;
+use crate::highlight::IncrementalCodeHighlighter;
 use crate::highlight::diff::DetailBlock;
 use crate::theme::Palette;
 
@@ -163,6 +164,7 @@ pub(super) struct Entry {
     pub(super) rows: Vec<Range<usize>>,
     pub(super) code_rows: Vec<bool>,
     pub(super) highlighted_rows: BTreeMap<usize, Line<'static>>,
+    pub(super) code_cache: BTreeMap<usize, IncrementalCodeHighlighter>,
     pub(super) table_rows: BTreeMap<usize, Line<'static>>,
     pub(super) detail: Option<String>,
     pub(super) detail_blocks: Vec<DetailBlock>,

@@ -179,10 +179,6 @@ pub(crate) struct IncrementalCodeHighlighter {
     exceeded_limits: bool,
 }
 
-#[expect(
-    dead_code,
-    reason = "wired into streaming transcript layout in the next commit"
-)]
 impl IncrementalCodeHighlighter {
     pub(crate) fn new(lang: &str, is_light: bool) -> Self {
         let syntax = find_syntax_by_lang(lang);
