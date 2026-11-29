@@ -140,6 +140,19 @@ panel's warning color. A solid diamond marks approval and a hollow diamond
 marks rejection. Expanded calls show the approval state in words. Automatic
 approvals and cancelled requests carry no diamond.
 
+Syntax highlighting for fenced Markdown code blocks (in agent and expanded
+reasoning entries) and file diffs/writes (`edit_file`, `write_file`,
+`apply_changes` in expanded tool details and approval previews) uses pure-Rust
+`syntect` (`regex-fancy`) with `two-face`'s extended grammar set and `diffy`
+for unified hunks. Choosing `regex-fancy` over Oniguruma or C Tree-sitter
+grammars keeps both the native Ratatui binary and the Ratzilla WASM browser
+bundle free of C toolchain dependencies. Syntax themes automatically follow the
+active `dark` (`OneHalfDark`) or `light` (`OneHalfLight`) palette, diff lines
+carry dark/light-aware addition and deletion background tints alongside `+`/`-`
+gutters, oversized inputs fall back gracefully to plain text, and user-message
+highlighting (`@file`, `$skill`, slash commands, message styling) remains
+unchanged.
+
 ### Native MCP export
 
 The native TUI owns the `[mcp.servers.*]` configuration, consent, and upstream
