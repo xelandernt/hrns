@@ -7,7 +7,6 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import replace
 from decimal import Decimal
 from inspect import isawaitable
 from typing import Generic
@@ -26,7 +25,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import AbstractAgent, ModelRequestNode
-from pydantic_ai.capabilities import AgentNode, CapabilityOrdering, Hooks
+from pydantic_ai.capabilities import AgentNode, Hooks
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -50,7 +49,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
     repair_messages,
 )
-from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.output import OutputDataT, OutputSpec
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.settings import merge_model_settings
@@ -60,14 +58,10 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import resolve_context_window
 
 from hrns.server.capabilities import (
-    CommandContext,
-    CommandHandled,
-    CommandPrompt,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
     CompactionSummaryChunkEvent,
-    SlashCommand,
     SubAgentModelContext,
     TodoStore,
     TodoUpdated,
@@ -75,11 +69,8 @@ from hrns.server.capabilities import (
     bind_subagent_event_handler,
     bind_subagent_model_context,
     find_skills,
-    find_slash_commands,
     find_subagents,
-    parse_slash_command,
 )
-from hrns.server.capabilities.commands import run_command_handler
 from hrns.server.capabilities.compaction import COMPACTION_META_KEY, _compaction_meta
 from hrns.server.capabilities.todo import _bind_todo_store
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
@@ -102,6 +93,7 @@ from .presentation import (
     default_coding_presenter,
 )
 from .runtime_approvals import _SessionApprovalsMixin
+from .runtime_commands import _SessionCommandsMixin
 from .runtime_config import _SessionConfigMixin
 from .runtime_subagents import final_subagent_content, stream_subagent_events
 from .runtime_types import (
@@ -137,7 +129,6 @@ from .session import (
 from .store import (
     SessionPersistence,
     StoredSession,
-    normalize_title,
     title_from_updates,
 )
 from .toolsets import AttachmentToolset
@@ -154,17 +145,11 @@ __all__ = [
 
 _logger = logging.getLogger(__name__)
 
-_BTW_PROMPT_PREFIX = (
-    "The user is asking a quick, one-shot side question grounded in the conversation so far. "
-    "Answer directly and concisely from the existing context without calling tools or taking "
-    "actions. Do not continue or execute work from the main conversation.\n\n"
-    "Side question:\n"
-)
-
 
 class SessionRuntime(
     _SessionConfigMixin[AgentDepsT, OutputDataT],
     _SessionApprovalsMixin[AgentDepsT, OutputDataT],
+    _SessionCommandsMixin[AgentDepsT, OutputDataT],
     Generic[AgentDepsT, OutputDataT],
 ):
     """Execute one conversation independently of transport request tasks."""
@@ -230,35 +215,6 @@ class SessionRuntime(
     def _supports_compaction_updates(self) -> bool:
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.compaction is not None
-
-    def _builtin_slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
-        return (
-            SlashCommand[AgentDepsT](
-                name="btw",
-                description="Ask a quick, tool-free side question using session context",
-                input_hint="question",
-            ),
-            SlashCommand[AgentDepsT](
-                name="rename",
-                description="Rename the current session",
-                input_hint="new title",
-            ),
-        )
-
-    def _slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
-        extra = (
-            self._state.config.capabilities
-            if self._state is not None and self._state.config.capabilities
-            else ()
-        )
-        commands = find_slash_commands(self._agent, extra)
-        seen = {command.name.lower() for command in commands}
-        builtins = tuple(
-            command
-            for command in self._builtin_slash_commands()
-            if command.name.lower() not in seen
-        )
-        return (*commands, *builtins)
 
     def _replayable_update(self, update: SessionUpdate) -> SessionUpdate | None:
         """Translate persisted compaction updates for clients without compaction support."""
@@ -539,21 +495,6 @@ class SessionRuntime(
     def _client_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         return CombinedToolset(list(self.attachment_toolsets)) if self.attachment_toolsets else None
 
-    def _find_slash_command(
-        self, prompt: Sequence[PromptContentBlock]
-    ) -> tuple[SlashCommand[AgentDepsT], str] | None:
-        if len(prompt) != 1 or not isinstance(prompt[0], schema.TextContentBlock):
-            return None
-        parsed = parse_slash_command(prompt[0].text)
-        if parsed is None:
-            return None
-        name, arguments = parsed
-        key = name.lower()
-        for command in self._slash_commands():
-            if command.name.lower() == key:
-                return command, arguments
-        return None
-
     async def _emit_context_usage_estimate(
         self,
         state: SessionState[AgentDepsT],
@@ -591,218 +532,6 @@ class SessionRuntime(
                 turn.updates.append(update)
             else:
                 await self._send_update(turn, update)
-
-    def match_builtin_command(self, prompt: Sequence[PromptContentBlock]) -> tuple[str, str] | None:
-        """Return ``(name, arguments)`` if ``prompt`` invokes a built-in slash command."""
-        matched = self._find_slash_command(prompt)
-        if matched is None or matched[0].handler is not None:
-            return None
-        name = matched[0].name.lower()
-        if any(command.name.lower() == name for command in self._builtin_slash_commands()):
-            return name, matched[1]
-        return None
-
-    async def _handle_rename_command(
-        self,
-        state: SessionState[AgentDepsT],
-        prompt: Sequence[PromptContentBlock],
-        arguments: str,
-    ) -> schema.PromptResponse:
-        if not (self._conn is self.prompt_origin and self.prompt_origin is not None):
-            for block in prompt:
-                await self._deliver_update(updates.update_user_message(block))
-        title = normalize_title(arguments)
-        if title is None:
-            current = state.title or self._title
-            message = (
-                f'Current session title: "{current}". Use /rename <title> to change it.'
-                if current
-                else "Use /rename <title> to name this session."
-            )
-            await self._deliver_text(message)
-            return schema.PromptResponse(stop_reason="end_turn")
-
-        previous_title = state.title
-        state.title = title
-        save = asyncio.create_task(self._save(state))
-        cancelled = False
-        try:
-            await asyncio.shield(save)
-        except asyncio.CancelledError:
-            cancelled = True
-            try:
-                await save
-            except Exception:
-                state.title = previous_title
-                raise
-        except Exception:
-            state.title = previous_title
-            raise
-        if self._title != title:
-            self._title = title
-            await self._deliver_update(schema.SessionInfoUpdate(title=title))
-        if cancelled:
-            raise asyncio.CancelledError
-        await self._deliver_text(f'Renamed session to "{title}".')
-        return schema.PromptResponse(stop_reason="end_turn")
-
-    async def _handle_btw_command(
-        self,
-        state: SessionState[AgentDepsT],
-        prompt: Sequence[PromptContentBlock],
-        arguments: str,
-    ) -> schema.PromptResponse:
-        if not (self._conn is self.prompt_origin and self.prompt_origin is not None):
-            for block in prompt:
-                await self._deliver_update(updates.update_user_message(block))
-        question = arguments.strip()
-        if not question:
-            await self._deliver_text("Use /btw <question> to ask a side question.")
-            return schema.PromptResponse(stop_reason="end_turn")
-
-        await self._ensure_model_ready(state.model)
-        resolved_model = self._resolve_run_model(state.model)
-        config = state.config
-        # Snapshot committed history without mutating state.history or state.transcript.
-        history = list(state.history)
-        run_input = f"{_BTW_PROMPT_PREFIX}{question}"
-
-        async def strip_tools(
-            _ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
-        ) -> ModelRequestContext:
-            params = replace(
-                request_context.model_request_parameters,
-                function_tools=[],
-                native_tools=[],
-                output_tools=[],
-                allow_text_output=True,
-            )
-            return replace(request_context, model_request_parameters=params)
-
-        tool_free = Hooks[AgentDepsT](
-            prepare_model_request=strip_tools,
-            ordering=CapabilityOrdering(position="innermost"),
-        )
-        result = None
-        native_run_id = uuid4().hex
-        with (
-            _bind_todo_store(TodoStore(items=state.todos.items)),
-            bind_invoked_skills(set(state.invoked_skills)),
-        ):
-            async with self._agent.run_stream_events(
-                run_input,
-                message_history=history,
-                conversation_id=state.session_id,
-                run_id=native_run_id,
-                output_type=str,
-                deps=config.deps,
-                capabilities=[*(config.capabilities or ()), tool_free],
-                workspace=config.workspace,
-                model=resolved_model.model if resolved_model is not None else None,
-                model_settings=self._run_settings(state, resolved_model),
-                usage_limits=UsageLimits(request_limit=1),
-            ) as stream:
-                async for event in stream:
-                    if isinstance(event, AgentRunResultEvent):
-                        result = event.result
-                    elif isinstance(event, PartStartEvent):
-                        part = event.part
-                        if isinstance(part, TextPart) and part.content:
-                            await self._deliver_text(part.content)
-                    elif isinstance(event, PartDeltaEvent):
-                        delta = event.delta
-                        if isinstance(delta, TextPartDelta) and delta.content_delta:
-                            await self._deliver_text(delta.content_delta)
-
-        assert result is not None, "run_stream_events always yields a final result event"
-        if result.usage.cost is not None:
-            state.cost = (state.cost or Decimal(0)) + result.usage.cost
-        stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
-        return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(result.usage))
-
-    async def _deliver_text(self, text: str) -> None:
-        """Deliver a live-only agent message without recording it in the transcript."""
-        for chunk in chunk_text(text):
-            await self._deliver_update(updates.update_agent_message_text(chunk))
-
-    async def _dispatch_slash_command(
-        self,
-        state: SessionState[AgentDepsT],
-        turn: _TurnState,
-        command: SlashCommand[AgentDepsT],
-        arguments: str,
-    ) -> tuple[schema.PromptResponse | None, str | None]:
-        """Run a matched capability slash command.
-
-        Returns ``(prompt_response, rewritten_text)``: a non-``None`` response completes the
-        turn immediately; otherwise the caller continues into the normal agent loop (with
-        ``rewritten_text`` replacing the prompt when provided).
-        """
-        config = state.config
-        await self._ensure_model_ready(state.model)
-        resolved_model = self._resolve_run_model(state.model)
-        effective_model = resolved_model.model if resolved_model is not None else self._agent.model
-        effective_settings = self._resolver_settings(state)
-        if resolved_model is not None and resolved_model.settings is not None:
-            effective_settings = (
-                merge_model_settings(resolved_model.settings, effective_settings)
-                or effective_settings
-            )
-
-        new_history: list[ModelMessage] | None = None
-
-        def replace_history(messages: list[ModelMessage]) -> None:
-            nonlocal new_history
-            new_history = list(messages)
-
-        async def emit_update(update: SessionUpdate) -> None:
-            await self._send_update(turn, update)
-
-        async def emit_text(text: str) -> None:
-            await self._emit_text(turn, text, thought=False)
-
-        async def emit_context_usage(used_tokens: int, delta_cost: Decimal | None) -> None:
-            spent = state.cost
-            if delta_cost is not None:
-                spent = (spent or Decimal(0)) + delta_cost
-            await self._emit_context_usage_estimate(state, used_tokens=used_tokens, spent=spent)
-
-        command_ctx = CommandContext[AgentDepsT](
-            session_id=state.session_id,
-            cwd=state.cwd,
-            command=command.name,
-            arguments=arguments,
-            history=list(state.history),
-            deps=config.deps,
-            model=effective_model,
-            model_settings=effective_settings,
-            emit_update=emit_update,
-            emit_text=emit_text,
-            emit_context_usage=emit_context_usage,
-            replace_history=replace_history,
-        )
-        result = await run_command_handler(command, command_ctx)
-        if isinstance(result, CommandHandled):
-            if result.message:
-                await self._emit_text(turn, result.message, thought=False)
-            if new_history is not None:
-                state.history = new_history
-            if result.cost is not None:
-                state.cost = (state.cost or Decimal(0)) + result.cost
-            try:
-                await self._commit_turn(state, turn)
-            except asyncio.CancelledError:
-                return schema.PromptResponse(stop_reason="cancelled"), None
-            return (
-                schema.PromptResponse(
-                    stop_reason=result.stop_reason,
-                    usage=_to_acp_usage(result.usage) if result.usage is not None else None,
-                ),
-                None,
-            )
-        if isinstance(result, CommandPrompt):
-            return None, result.text
-        return None, None
 
     async def execute(self, prompt: list[PromptContentBlock]) -> schema.PromptResponse:
         builtin = self.match_builtin_command(prompt)
