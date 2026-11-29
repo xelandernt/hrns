@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Generic
 
 import acp
@@ -447,6 +448,16 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             ) from exc
         except ModelSetupError as exc:
             raise acp.RequestError(-32602, str(exc)) from exc
+
+    async def _ensure_model_ready(self, model_id: str | None) -> None:
+        """Let an in-flight catalog refresh finish before resolving an uncached model."""
+        if model_id is None or self._model_resolver is None:
+            return
+        ensure_ready = getattr(self._model_resolver, "ensure_model_ready", None)
+        if callable(ensure_ready):
+            result = ensure_ready(model_id)
+            if isawaitable(result):
+                await result
 
     async def set_config_option(
         self,

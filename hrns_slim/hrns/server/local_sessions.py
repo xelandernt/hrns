@@ -108,6 +108,103 @@ class LocalSessionStore:
                 (str(config_path), model.partition(":")[0], model),
             )
 
+    @contextmanager
+    def _provider_catalogs(self) -> Generator[sqlite3.Connection]:
+        with self._connect() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS provider_catalogs (
+                    config_path TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    provider_type TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    payload BLOB NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (config_path, provider)
+                )
+            """)
+            yield db
+
+    def provider_catalogs(
+        self, config_path: Path, *, version: int
+    ) -> dict[str, tuple[str, str, bytes]]:
+        """Read cached live provider catalogs matching ``version`` for this configuration."""
+        with self._provider_catalogs() as db:
+            rows = db.execute(
+                """
+                SELECT provider, provider_type, base_url, payload
+                FROM provider_catalogs
+                WHERE config_path = ? AND version = ?
+                """,
+                (str(config_path), version),
+            ).fetchall()
+        return {
+            provider: (
+                provider_type,
+                base_url,
+                bytes(payload)
+                if isinstance(payload, (bytes, bytearray, memoryview))
+                else str(payload).encode(),
+            )
+            for provider, provider_type, base_url, payload in rows
+        }
+
+    async def save_provider_catalog(
+        self,
+        config_path: Path,
+        provider: str,
+        *,
+        provider_type: str,
+        base_url: str,
+        version: int,
+        payload: bytes,
+    ) -> None:
+        await asyncio.to_thread(
+            self._write_provider_catalog,
+            config_path,
+            provider,
+            provider_type,
+            base_url,
+            version,
+            payload,
+        )
+
+    def _write_provider_catalog(
+        self,
+        config_path: Path,
+        provider: str,
+        provider_type: str,
+        base_url: str,
+        version: int,
+        payload: bytes,
+    ) -> None:
+        fetched_at = datetime.now(UTC).isoformat()
+        with self._provider_catalogs() as db:
+            db.execute(
+                """
+                INSERT INTO provider_catalogs
+                    (config_path, provider, provider_type, base_url, version, payload, fetched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (config_path, provider) DO UPDATE SET
+                    provider_type = excluded.provider_type,
+                    base_url = excluded.base_url,
+                    version = excluded.version,
+                    payload = excluded.payload,
+                    fetched_at = excluded.fetched_at
+                """,
+                (str(config_path), provider, provider_type, base_url, version, payload, fetched_at),
+            )
+
+    async def delete_provider_catalog(self, config_path: Path, provider: str) -> None:
+        await asyncio.to_thread(self._delete_provider_catalog, config_path, provider)
+
+    def _delete_provider_catalog(self, config_path: Path, provider: str) -> None:
+        with self._provider_catalogs() as db:
+            db.execute(
+                "DELETE FROM provider_catalogs WHERE config_path = ? AND provider = ?",
+                (str(config_path), provider),
+            )
+
     async def create(self, session_id: str, *, cwd: str, principal: object) -> None:
         await asyncio.to_thread(self._write, session_id, StoredSession(cwd=cwd), True)
 

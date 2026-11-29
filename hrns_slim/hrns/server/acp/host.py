@@ -28,7 +28,7 @@ from .content import PromptContentBlock
 from .models import ModelResolver
 from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_permission_modes
 from .presentation import ToolCallPresenter
-from .runtime import RunObserver, SessionRuntime, SteeringPrompt
+from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt
 from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
 from .store import InMemorySessionStore, SessionStore
 
@@ -401,6 +401,17 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
 
     async def close(self) -> None:
         await asyncio.gather(*(session.close() for session in tuple(self._sessions.values())))
+
+    def _options_snapshot(self) -> dict[str, ConfigOptions | None]:
+        return {
+            sid: session._runtime._config_options(session._runtime.state)
+            for sid, session in self._sessions.items()
+        }
+
+    async def _push_option_changes(self, before: dict[str, ConfigOptions | None]) -> None:
+        async with self._lock:
+            for sid, session in tuple(self._sessions.items()):
+                await session._runtime._push_option_changes(before.get(sid))
 
     def _has_pending_runs(self) -> bool:
         return any(session.execution_status() != "idle" for session in self._sessions.values())

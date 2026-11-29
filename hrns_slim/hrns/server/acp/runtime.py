@@ -550,6 +550,7 @@ class SessionRuntime(
         ``rewritten_text`` replacing the prompt when provided).
         """
         config = state.config
+        await self._ensure_model_ready(state.model)
         resolved_model = self._resolve_run_model(state.model)
         effective_model = resolved_model.model if resolved_model is not None else self._agent.model
         effective_settings = self._resolver_settings(state)
@@ -706,6 +707,7 @@ class SessionRuntime(
             while True:
                 result = None
                 native_run_id = uuid4().hex
+                await self._ensure_model_ready(state.model)
                 resolved_model = self._resolve_run_model(state.model)
                 raw_agent_settings = (
                     self._agent.model_settings if isinstance(self._agent, Agent) else None

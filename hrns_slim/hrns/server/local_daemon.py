@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
@@ -33,6 +33,7 @@ def serve(
     configuration: str,
     *,
     has_pending_runs: Callable[[], bool],
+    on_start: Callable[[], Coroutine[object, object, None]] | None = None,
 ) -> None:
     with try_store_lock(store) as acquired:
         if not acquired:
@@ -43,7 +44,15 @@ def serve(
             endpoint = Endpoint(
                 port=listener.getsockname()[1], token=token_urlsafe(32), configuration=configuration
             )
-            _serve(server, adapter, listener, endpoint, endpoint_path, has_pending_runs)
+            _serve(
+                server,
+                adapter,
+                listener,
+                endpoint,
+                endpoint_path,
+                has_pending_runs,
+                on_start=on_start,
+            )
 
 
 def _serve(
@@ -53,6 +62,8 @@ def _serve(
     endpoint: Endpoint,
     endpoint_path: Path,
     has_pending_runs: Callable[[], bool],
+    *,
+    on_start: Callable[[], Coroutine[object, object, None]] | None = None,
 ) -> None:
     clients = 0
     idle_since: float | None = None
@@ -76,11 +87,16 @@ def _serve(
         async with server:
             with publish_metadata(endpoint_path, endpoint):
                 idle_monitor = asyncio.create_task(stop_when_idle())
+                startup_task = asyncio.create_task(on_start()) if on_start is not None else None
                 try:
                     yield
                 finally:
-                    idle_monitor.cancel()
-                    await asyncio.gather(idle_monitor, return_exceptions=True)
+                    tasks = [idle_monitor]
+                    if startup_task is not None:
+                        tasks.append(startup_task)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 

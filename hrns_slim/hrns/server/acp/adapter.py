@@ -175,6 +175,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.PromptResponse:
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
+            await session._runtime._ensure_model_ready(session._runtime.state.model)
             session._runtime.check_prompt_setup()
             handle = await session._accept(prompt, self._conn, steer=True)
         try:
@@ -226,15 +227,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         return schema.DeleteSessionResponse()
 
     def _options_snapshot(self) -> dict[str, ConfigOptions | None]:
-        return {
-            sid: session._runtime._config_options(session._runtime.state)
-            for sid, session in self._registration._sessions.items()
-        }
+        return self._registration._options_snapshot()
 
     async def _push_option_changes(self, before: dict[str, ConfigOptions | None]) -> None:
-        async with self._registration._lock:
-            for sid, session in tuple(self._registration._sessions.items()):
-                await session._runtime._push_option_changes(before.get(sid))
+        await self._registration._push_option_changes(before)
 
     @property
     def _listable_store(self) -> ListableSessionStore[PrincipalT] | None:

@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import lru_cache, partial
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from openai import OpenAIError
-from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, SecretStr, TypeAdapter, ValidationError
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.models import infer_model, infer_model_profile, known_model_names
-from pydantic_ai.models.github_copilot import GitHubCopilotModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers import infer_provider_class
-from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
-from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 from pydantic_ai.settings import ModelSettings
 
 from hrns.shared.config import (
@@ -45,7 +44,9 @@ from .acp import (
     SettingOption,
 )
 from .acp.models import ModelSetupError
+from .acp.store import SessionStoreError
 from .catalog import (
+    _CATALOG_CACHE_VERSION,
     _CODEX_CATALOG_CLIENT_VERSION,
     _COPILOT_DEFAULT_VERSION,
     _COPILOT_EXTENDED_VERSION,
@@ -58,11 +59,22 @@ from .catalog import (
     _CopilotCatalog,
     _CopilotModel,
 )
-from .copilot_pricing import CopilotCarbonModel
-from .provider_login import LoginMethod, ProviderLogin, codex_source, login_account, login_methods
+from .provider_login import (
+    LoginMethod,
+    ProviderLogin,
+    codex_source,
+    login_account,
+    login_methods,
+)
 from .reasoning import native_efforts, openai_efforts
 
+if TYPE_CHECKING:
+    from .local_sessions import LocalSessionStore
+
 logger = logging.getLogger(__name__)
+
+_CACHED_COPILOT_MODELS = TypeAdapter(list[_CopilotModel])
+_CACHED_CODEX_MODELS = TypeAdapter(tuple[str, ...])
 
 #: The ACP config option id for the reasoning-effort ladder.
 _EFFORT_OPTION_ID = "effort"
@@ -158,7 +170,107 @@ class RuntimeModelResolver(ProviderModelResolver):
         self.last_provider_models: dict[str, str] = {}
         self._copilot_models: dict[str, dict[str, _CopilotModel]] = {}
         self._codex_models: dict[str, tuple[str, ...]] = {}
+        self._catalog_store: LocalSessionStore | None = None
+        self._catalog_scope: Path | None = None
+        self._catalog_tasks: dict[str, asyncio.Task[str | None]] = {}
         self._active_login: ProviderLogin | None = None
+
+    def load_cached_catalogs(self, store: LocalSessionStore, scope: Path) -> None:
+        """Restore cached live catalogs from the local store and enable cache persistence."""
+        self._catalog_store = store
+        self._catalog_scope = scope
+        try:
+            cached = store.provider_catalogs(scope, version=_CATALOG_CACHE_VERSION)
+        except SessionStoreError as exc:
+            logger.warning("Could not load cached provider catalogs: %s", exc)
+            return
+        for name, (provider_type, base_url, payload) in cached.items():
+            entry = self.settings.providers.get(name)
+            if (
+                entry is None
+                or entry.provider_id(name) != provider_type
+                or entry.base_url != base_url
+            ):
+                continue
+            try:
+                if provider_type == "github-copilot":
+                    items = _CACHED_COPILOT_MODELS.validate_json(payload)
+                    models = {
+                        item.id: item
+                        for item in items
+                        if item.id.strip() and item.endpoint() is not None
+                    }
+                    if models:
+                        self._copilot_models[name] = models
+                elif provider_type == "openai-codex":
+                    slugs = tuple(
+                        slug.strip()
+                        for slug in _CACHED_CODEX_MODELS.validate_json(payload)
+                        if slug.strip()
+                    )
+                    if slugs:
+                        self._codex_models[name] = slugs
+            except (ValidationError, ValueError):
+                logger.warning("Ignoring corrupt cached catalog for %r.", name)
+
+    async def _persist_catalog(
+        self, name: str, provider_type: str, base_url: str, payload: bytes
+    ) -> None:
+        if self._catalog_store is None or self._catalog_scope is None:
+            return
+        try:
+            await self._catalog_store.save_provider_catalog(
+                self._catalog_scope,
+                name,
+                provider_type=provider_type,
+                base_url=base_url,
+                version=_CATALOG_CACHE_VERSION,
+                payload=payload,
+            )
+        except SessionStoreError as exc:
+            logger.warning("Could not save cached catalog for %r: %s", name, exc)
+
+    async def _delete_cached_catalog(self, name: str) -> None:
+        if self._catalog_store is None or self._catalog_scope is None:
+            return
+        try:
+            await self._catalog_store.delete_provider_catalog(self._catalog_scope, name)
+        except SessionStoreError as exc:
+            logger.warning("Could not clear cached catalog for %r: %s", name, exc)
+
+    def _has_loaded_catalog(self, name: str) -> bool:
+        entry = self.settings.providers.get(name)
+        if entry is None:
+            return True
+        match entry.provider_id(name):
+            case "github-copilot":
+                return bool(self._copilot_models.get(name))
+            case "openai-codex":
+                return bool(self._codex_models.get(name))
+        return True
+
+    async def ensure_model_ready(self, model_id: str) -> None:
+        """Wait for an in-flight catalog refresh when ``model_id`` targets an uncached provider."""
+        name, separator, _ = model_id.partition(":")
+        if not separator or self._has_loaded_catalog(name):
+            return
+        task = self._catalog_tasks.get(name)
+        if task is not None and not task.done():
+            await asyncio.shield(task)
+
+    def _track_refresh(self, name: str) -> asyncio.Task[str | None]:
+        existing = self._catalog_tasks.get(name)
+        if existing is not None and not existing.done():
+            return existing
+        task = asyncio.create_task(self.refresh_provider_models(name))
+        self._catalog_tasks[name] = task
+
+        def clear(finished: asyncio.Task[str | None]) -> None:
+            if self._catalog_tasks.get(name) is finished:
+                self._catalog_tasks.pop(name, None)
+
+        task.add_done_callback(clear)
+        return task
 
     async def refresh_provider_models(self, name: str) -> str | None:
         match self.settings.provider_id(name):
@@ -169,6 +281,9 @@ class RuntimeModelResolver(ProviderModelResolver):
         return None
 
     async def refresh_copilot_models(self, name: str) -> str | None:
+        from openai import OpenAIError
+        from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
+
         entry = self.settings.require_entry(name)
         try:
             key = await asyncio.to_thread(self._api_key, name, entry)
@@ -192,7 +307,6 @@ class RuntimeModelResolver(ProviderModelResolver):
                 )
             catalog = _CopilotCatalog.model_validate(raw)
         except (OpenAIError, ValueError):
-            self._copilot_models.pop(name, None)
             return f"Could not load Copilot models for {name!r}. Check your Copilot access."
 
         models = {
@@ -200,12 +314,17 @@ class RuntimeModelResolver(ProviderModelResolver):
             for item in catalog.data
             if item.id.strip() and item.endpoint() is not None
         }
-        self._copilot_models[name] = models
         if not models:
             return f"Copilot returned no compatible models for {name!r}."
+        self._copilot_models[name] = models
+        payload = _CACHED_COPILOT_MODELS.dump_json(list(models.values()))
+        await self._persist_catalog(name, entry.provider_id(name), entry.base_url, payload)
         return None
 
     async def refresh_codex_models(self, name: str) -> str | None:
+        from openai import OpenAIError
+        from pydantic_ai.providers.openai_codex import OpenAICodexProvider
+
         entry = self.settings.require_entry(name)
 
         def create_provider() -> OpenAICodexProvider:
@@ -221,7 +340,6 @@ class RuntimeModelResolver(ProviderModelResolver):
         except UserError:
             return None  # A configured entry may still need sign-in.
         except (TypeError, ValueError):
-            self._codex_models.pop(name, None)
             return f"Check the Codex provider settings for {name!r}."
 
         try:
@@ -233,7 +351,6 @@ class RuntimeModelResolver(ProviderModelResolver):
                 )
             catalog = _CodexCatalog.model_validate(raw)
         except (ModelAPIError, OpenAIError, ValueError):
-            self._codex_models.pop(name, None)
             return f"Could not load Codex models for {name!r}. Check your Codex access."
 
         models = tuple(
@@ -241,19 +358,29 @@ class RuntimeModelResolver(ProviderModelResolver):
             for model in sorted(catalog.models, key=lambda model: model.priority)
             if model.visibility == "list" and model.slug.strip()
         )
-        self._codex_models[name] = models
         if not models:
             return f"Codex returned no selectable models for {name!r}."
+        self._codex_models[name] = models
+        payload = json.dumps(models).encode()
+        await self._persist_catalog(name, entry.provider_id(name), entry.base_url, payload)
         return None
 
-    async def load_provider_catalogs(self) -> None:
-        warnings = await asyncio.gather(
-            *(
-                self.refresh_provider_models(name)
-                for name, entry in self.settings.providers.items()
-                if entry.provider_id(name) in _LIVE_CATALOG_PROVIDERS
-            )
+    def catalog_state(self) -> tuple[object, object]:
+        """Comparable snapshot of the live catalogs currently held in memory."""
+        return (
+            {name: dict(models) for name, models in self._copilot_models.items()},
+            dict(self._codex_models),
         )
+
+    async def load_provider_catalogs(self) -> None:
+        tasks = [
+            self._track_refresh(name)
+            for name, entry in self.settings.providers.items()
+            if entry.provider_id(name) in _LIVE_CATALOG_PROVIDERS
+        ]
+        if not tasks:
+            return
+        warnings = await asyncio.gather(*tasks)
         for warning in warnings:
             if warning:
                 logger.warning("%s", warning)
@@ -311,13 +438,20 @@ class RuntimeModelResolver(ProviderModelResolver):
             return {}
         if self._active_login is not None and self._active_login.active:
             raise ValueError("Finish or cancel the current sign-in before changing providers.")
-        removed = self.edit_provider_document(method, params)
+        removed, invalidated = self.edit_provider_document(method, params)
+        if invalidated is not None:
+            await self._delete_cached_catalog(invalidated)
         if removed is not None:
             await asyncio.to_thread(delete_secret, removed)
         return {}
 
-    def edit_provider_document(self, method: str, params: dict[str, object]) -> str | None:
-        """Change a built-in stdio provider and the same entry's runtime catalog."""
+    def edit_provider_document(
+        self, method: str, params: dict[str, object]
+    ) -> tuple[str | None, str | None]:
+        """Change a built-in stdio provider and the same entry's runtime catalog.
+
+        Returns ``(removed_credential_account, invalidated_catalog_provider)``.
+        """
         edit = _ProviderEdit.model_validate(params) if method == "hrns/providers/save" else None
         name = check_provider_name(
             edit.id if edit is not None else _ProviderRemoval.model_validate(params).id
@@ -362,7 +496,7 @@ class RuntimeModelResolver(ProviderModelResolver):
             self._configs.pop(name, None)
             self._copilot_models.pop(name, None)
             self._codex_models.pop(name, None)
-            return login_account(name, removed)
+            return login_account(name, removed), name
 
         api_type = edit.api_type.strip()
         fields: dict[str, object] = {"type": api_type, "base_url": edit.base_url}
@@ -411,11 +545,13 @@ class RuntimeModelResolver(ProviderModelResolver):
         document["providers"] = entries
         write_config_document(target, document)
         self.settings.providers[name] = entry
+        invalidated: str | None = None
         if existing is not None and (
             previous_type != entry.provider_id(name) or existing.base_url != entry.base_url
         ):
             self._copilot_models.pop(name, None)
             self._codex_models.pop(name, None)
+            invalidated = name
         api_type = entry.provider_id(name)
         self._providers[name] = ProviderDescriptor(
             provider_id=name,
@@ -424,7 +560,7 @@ class RuntimeModelResolver(ProviderModelResolver):
             current=ProviderRoute(api_type=api_type, base_url=entry.base_url),
         )
         self._configs.pop(name, None)
-        return None
+        return None, invalidated
 
     @staticmethod
     def _inferred_type(provider: str) -> str:
@@ -582,8 +718,12 @@ class RuntimeModelResolver(ProviderModelResolver):
                     profile=OpenAIModelProfile(),
                 )
             elif config is None and provider == "github-copilot":
+                from pydantic_ai.models.github_copilot import GitHubCopilotModel
                 from pydantic_ai.models.openai import OpenAIResponsesModel
                 from pydantic_ai.profiles.openai import OpenAIModelProfile
+                from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
+
+                from .copilot_pricing import CopilotCarbonModel
 
                 copilot = GitHubCopilotProvider(**options)
                 profile = OpenAIModelProfile()

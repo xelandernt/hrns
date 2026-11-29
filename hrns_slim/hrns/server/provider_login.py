@@ -7,13 +7,10 @@ import json
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import Literal
+from functools import lru_cache
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import TypeAdapter, ValidationError
-from pydantic_ai.providers.openai_codex import (
-    OpenAICodexCredentials,
-    OpenAICodexCredentialSource,
-)
 
 from hrns.shared.config import GITHUB_COPILOT_CLIENT_ID, ProviderEntry
 from hrns.shared.config.credentials import (
@@ -24,8 +21,17 @@ from hrns.shared.config.credentials import (
     stored_secret,
 )
 
+if TYPE_CHECKING:
+    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials
+
 LoginMethod = Literal["api-key", "copilot", "codex", "aws", "aws-sso"]
-_CODEX_CREDENTIALS = TypeAdapter(OpenAICodexCredentials)
+
+
+@lru_cache(maxsize=1)
+def _codex_credentials_adapter() -> TypeAdapter[OpenAICodexCredentials]:
+    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials
+
+    return TypeAdapter(OpenAICodexCredentials)
 
 
 def login_methods(provider_type: str) -> tuple[LoginMethod, ...]:
@@ -50,7 +56,7 @@ def _save_secret(account: str, secret: str) -> None:
 
 
 @dataclass(frozen=True)
-class CodexKeyring(OpenAICodexCredentialSource):
+class CodexKeyring:
     account: str
 
     async def load(self) -> OpenAICodexCredentials:
@@ -59,7 +65,7 @@ class CodexKeyring(OpenAICodexCredentialSource):
         if raw is None:
             raise ProviderLoginError("Sign in to Codex with /login.")
         try:
-            return _CODEX_CREDENTIALS.validate_json(raw)
+            return _codex_credentials_adapter().validate_json(raw)
         except ValidationError:
             raise ProviderLoginError(
                 "The saved Codex credentials are invalid. Run /login."

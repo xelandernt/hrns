@@ -744,13 +744,24 @@ active sign-in per runtime. A completed attempt releases the runtime for the nex
 sign-in or edit. Its result is available to the connection that started it.
 Saving provider settings and authenticating are separate operations.
 Edits and successful sign-ins refresh ACP model options for open sessions.
-The built-in agent fetches the Copilot account's catalog on startup and after
-sign-in. It keeps each model's Chat Completions or Responses endpoint in memory
-for its provider entry. The same refresh points fetch the Codex subscription's
-catalog through the authenticated Pydantic AI provider. The resolver keeps the
-selectable Codex model IDs in catalog priority order alongside configured custom
-IDs. The model picker uses ACP model option metadata to group
-models by provider and switches tabs with Tab and Shift+Tab.
+The built-in agent caches live Copilot and Codex catalogs in the local session
+database (scoped to the active configuration file, provider entry, provider type,
+and base URL) so startup serves cached models immediately without blocking on
+network I/O. On every local start it still refreshes those live catalogs in the
+background, updates the cache, and pushes `ConfigOptionUpdate` notifications to
+open sessions if the advertised options change; a failed refresh keeps the cached
+catalog in place, and editing a provider's type/base URL or removing the entry
+invalidates its cache row. If a prompt targets a live-catalog provider whose
+cache is still cold while the initial refresh is in flight, the runtime awaits
+that provider's refresh before resolving the model. `--env-only` and `--catalog`
+bypass the SQLite cache and fetch live catalogs synchronously. For Copilot it
+keeps each model's Chat Completions or Responses endpoint in memory for its
+provider entry; for Codex it keeps selectable model IDs in catalog priority order
+alongside configured custom IDs. Provider SDKs (`anthropic`, `openai`, `botocore`)
+and MCP client/server transports (`mcp`, `fastmcp`) are imported lazily so daemon
+startup only pays for providers and MCP servers that are actually used. The model
+picker uses ACP model option metadata to group models by provider and switches
+tabs with Tab and Shift+Tab.
 The ACP runtime reports the latest provider-supplied reasoning token count at
 model-response boundaries, including when the model's context window is unknown.
 The built-in agent remembers explicit model selections in its local session

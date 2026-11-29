@@ -8,16 +8,16 @@ from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
 from pydantic_ai.models import known_model_names
-from pydantic_ai.models.anthropic import AnthropicModelSettings
-from pydantic_ai.models.bedrock import BedrockModelSettings
-from pydantic_ai.models.openai import OpenAIChatModelSettings
 from pydantic_ai.profiles.anthropic import AnthropicEffort, anthropic_model_profile
 from pydantic_ai.settings import ModelSettings
 
 from hrns.shared.config import EFFORT_OFF, THINKING_LEVELS
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.anthropic import AnthropicModelSettings
+    from pydantic_ai.models.bedrock import BedrockModelSettings
     from pydantic_ai.models.google import GoogleModelSettings
+    from pydantic_ai.models.openai import OpenAIChatModelSettings
 
 _STANDARD = ("low", "medium", "high")
 _EXTENDED = (*_STANDARD, "xhigh")
@@ -107,9 +107,11 @@ def openai_efforts(levels: Collection[str]) -> dict[str, ModelSettings]:
     settings: dict[str, ModelSettings] = {}
     for level in THINKING_LEVELS:
         if level in levels:
-            settings[level] = OpenAIChatModelSettings(openai_reasoning_effort=level)
+            openai_settings: OpenAIChatModelSettings = {"openai_reasoning_effort": level}
+            settings[level] = openai_settings
     if "none" in levels:
-        settings[EFFORT_OFF] = OpenAIChatModelSettings(openai_reasoning_effort="none")
+        off_settings: OpenAIChatModelSettings = {"openai_reasoning_effort": "none"}
+        settings[EFFORT_OFF] = off_settings
     return settings
 
 
@@ -129,44 +131,45 @@ def _claude_efforts(
     if model != "claude-opus-4-5":
         levels += ("max",)
 
+    settings: dict[str, ModelSettings] = {}
     if bedrock:
         configured = model_settings.get("bedrock_additional_model_requests_fields")
         fields = dict(configured) if isinstance(configured, Mapping) else {}
         configured_output = fields.get("output_config")
         output = dict(configured_output) if isinstance(configured_output, Mapping) else {}
         output.pop("effort", None)
-        settings: dict[str, ModelSettings] = {
-            level: BedrockModelSettings(
-                bedrock_additional_model_requests_fields={
+        for level in levels:
+            bedrock_settings: BedrockModelSettings = {
+                "bedrock_additional_model_requests_fields": {
                     **fields,
                     "thinking": {"type": "adaptive"},
                     "output_config": {**output, "effort": level},
                 }
-            )
-            for level in levels
-        }
+            }
+            settings[level] = bedrock_settings
         if not profile.get("thinking_always_enabled"):
             fields.pop("output_config", None)
             if output:
                 fields["output_config"] = output
-            settings[EFFORT_OFF] = BedrockModelSettings(
-                bedrock_additional_model_requests_fields={
+            bedrock_off: BedrockModelSettings = {
+                "bedrock_additional_model_requests_fields": {
                     **fields,
                     "thinking": {"type": "disabled"},
                 }
-            )
+            }
+            settings[EFFORT_OFF] = bedrock_off
     else:
         adaptive = profile.get("anthropic_supports_adaptive_thinking", False)
-        settings = {
-            level: (
-                AnthropicModelSettings(thinking=True, anthropic_effort=level)
+        for level in levels:
+            anthropic_settings: AnthropicModelSettings = (
+                {"thinking": True, "anthropic_effort": level}
                 if adaptive
-                else AnthropicModelSettings(anthropic_effort=level)
+                else {"anthropic_effort": level}
             )
-            for level in levels
-        }
+            settings[level] = anthropic_settings
         if not profile.get("thinking_always_enabled"):
-            settings[EFFORT_OFF] = AnthropicModelSettings(anthropic_thinking={"type": "disabled"})
+            anthropic_off: AnthropicModelSettings = {"anthropic_thinking": {"type": "disabled"}}
+            settings[EFFORT_OFF] = anthropic_off
     return settings
 
 

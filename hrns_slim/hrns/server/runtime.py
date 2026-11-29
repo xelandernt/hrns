@@ -19,6 +19,7 @@ from .acp import (
     AcpAttachmentConfig,
     AcpServer,
     AcpSession,
+    RegisteredAgent,
     SessionContext,
     acp_mcp_toolsets,
     run_acp_stdio,
@@ -76,12 +77,13 @@ def run(
     settings = load_settings(config, env_only=env_only)
 
     resolver = RuntimeModelResolver(settings)
-    if any(
+    has_live_catalogs = any(
         entry.provider_id(name) in _LIVE_CATALOG_PROVIDERS
         for name, entry in settings.providers.items()
-    ):
-        asyncio.run(resolver.load_provider_catalogs())
+    )
     if catalog:
+        if has_live_catalogs:
+            asyncio.run(resolver.load_provider_catalogs())
         _print_catalog(resolver)
         return
     store = LocalSessionStore(settings.store)
@@ -91,6 +93,8 @@ def run(
     )
     if not env_only:
         scope = settings.path.resolve()
+        if has_live_catalogs:
+            resolver.load_cached_catalogs(store, scope)
         try:
             resolver.last_provider_models = store.provider_models(scope)
             if not startup_override:
@@ -105,9 +109,19 @@ def run(
             if not startup_override:
                 resolver.startup_model = model
 
+    if has_live_catalogs and env_only:
+        # --env-only skips the local SQLite cache, so fetch before checking configured models.
+        asyncio.run(resolver.load_provider_catalogs())
+
     models = resolver.list_models()
     if not models and env_only and not setup:
         raise SystemExit("No models are configured. Add a provider and model first.")
+
+    async def refresh_catalogs(registration: RegisteredAgent[None, None, object]) -> None:
+        before = resolver.catalog_state()
+        await resolver.load_provider_catalogs()
+        if resolver.catalog_state() != before:
+            await registration._push_option_changes({})
 
     def factory(session: SessionContext) -> AbstractAgent[None, object]:
         # Resolve the selected catalog entry at prompt time, including after local setup.
@@ -127,6 +141,7 @@ def run(
 
     model_memory = remember_model if scope is not None else None
     mcp_capabilities = schema.McpCapabilities(acp=True, http=True, sse=True)
+    background_refresh = has_live_catalogs and not env_only
     if local_daemon:
         from .local_daemon import serve
 
@@ -152,6 +167,7 @@ def run(
             store.path,
             configuration_id(settings, env_only=env_only),
             has_pending_runs=registration._has_pending_runs,
+            on_start=(lambda: refresh_catalogs(registration)) if background_refresh else None,
         )
         return
 
@@ -163,6 +179,7 @@ def run(
         mcp_capabilities=mcp_capabilities,
         _provider_editor=None if env_only else resolver.provider_editor(),
         _remember_model=model_memory,
+        _on_start=refresh_catalogs if background_refresh else None,
     )
 
 

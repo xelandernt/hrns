@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
 import acp
 from acp import schema
@@ -12,7 +12,7 @@ from pydantic_ai.agent import AbstractAgent
 from hrns.shared.config import PermissionMode
 
 from .._types import PrincipalT
-from .host import AcpServer
+from .host import AcpServer, RegisteredAgent
 from .models import ModelResolver
 from .permission import PermissionPolicy
 from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
@@ -36,6 +36,10 @@ def run_acp_stdio(
     _provider_editor: Callable[[str, dict[str, object]], Awaitable[dict[str, object]]]
     | None = None,
     _remember_model: Callable[[str], Awaitable[None]] | None = None,
+    _on_start: Callable[
+        [RegisteredAgent[PrincipalT, None, object]], Coroutine[object, object, None]
+    ]
+    | None = None,
 ) -> None:
     server = AcpServer[PrincipalT]()
     registration = server.add_agent(
@@ -55,9 +59,13 @@ def run_acp_stdio(
             adapter = registration.connection(principal=principal)
             adapter._provider_editor = _provider_editor
             adapter._remember_model = _remember_model
+            startup_task = asyncio.create_task(_on_start(registration)) if _on_start else None
             try:
                 await acp.run_agent(adapter, use_unstable_protocol=True)
             finally:
+                if startup_task is not None:
+                    startup_task.cancel()
+                    await asyncio.gather(startup_task, return_exceptions=True)
                 adapter.detach()
 
     asyncio.run(serve())

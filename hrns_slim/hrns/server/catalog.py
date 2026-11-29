@@ -16,6 +16,7 @@ _CopilotEndpoint = Literal["/chat/completions", "/responses"]
 # Codex catalog compatibility level, based on minimal_client_version in its bundled catalog.
 _CODEX_CATALOG_CLIENT_VERSION = "0.166.0"
 _LIVE_CATALOG_PROVIDERS = {"github-copilot", "openai-codex"}
+_CATALOG_CACHE_VERSION = 1
 
 
 def _context_size_label(size: int) -> str:
