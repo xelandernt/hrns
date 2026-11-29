@@ -4,26 +4,28 @@
 //! bundled dark/light themes so both native Ratatui and Ratzilla WASM builds
 //! compile without a C toolchain.
 
+pub(crate) mod diff;
+
 use std::path::Path;
 use std::sync::OnceLock;
 
-use diffy::{DiffOptions, Line as DiffLine};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Color as SyntectColor, FontStyle, Style as SyntectStyle, Theme};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::highlighting::{
+    Color as SyntectColor, FontStyle, HighlightIterator, HighlightState, Highlighter,
+    Style as SyntectStyle, Theme,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 use two_face::theme::EmbeddedThemeName;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::theme::Palette;
-
 /// Skip highlighting inputs exceeding 512 KiB.
-const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
 /// Skip highlighting inputs exceeding 10,000 lines.
-const MAX_HIGHLIGHT_LINES: usize = 10_000;
+pub(crate) const MAX_HIGHLIGHT_LINES: usize = 10_000;
 /// Skip highlighting individual lines exceeding 4 KiB.
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
 
@@ -55,13 +57,18 @@ fn syntax_theme(is_light: bool) -> &'static Theme {
     }
 }
 
+/// Extract the primary language token from a Markdown fence info string.
+pub(crate) fn fence_language_token(info: &str) -> &str {
+    info.split(|ch: char| ch.is_whitespace() || ch == ',')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
 /// Resolve a language identifier (Markdown fence info string or language name)
 /// to a `syntect` syntax definition.
 pub(crate) fn find_syntax_by_lang(lang: &str) -> Option<&'static SyntaxReference> {
-    let token = lang
-        .split(|ch: char| ch.is_whitespace() || ch == ',')
-        .next()?;
-    let token = token.trim().trim_start_matches('.');
+    let token = fence_language_token(lang).trim_start_matches('.');
     if token.is_empty() {
         return None;
     }
@@ -121,6 +128,14 @@ pub(crate) fn find_syntax_by_path(path: &str) -> Option<&'static SyntaxReference
     None
 }
 
+/// Strip a single trailing `\r\n`, `\n`, or `\r`.
+pub(crate) fn strip_line_ending(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .or_else(|| text.strip_suffix('\r'))
+        .unwrap_or(text)
+}
+
 /// Highlight a block of code using a resolved `SyntaxReference`.
 ///
 /// Returns one `Vec<Span<'static>>` per source line (with trailing line endings
@@ -144,29 +159,178 @@ pub(crate) fn highlight_lines(
     let mut highlighted = Vec::with_capacity(lines.len());
 
     for line in lines {
-        let trimmed = strip_line_ending(line);
-        if trimmed.len() > MAX_HIGHLIGHT_LINE_BYTES {
-            highlighted.push(vec![Span::raw(trimmed.to_owned())]);
-            continue;
-        }
-        match highlighter.highlight_line(line, ss) {
-            Ok(ranges) => {
-                let mut spans = Vec::with_capacity(ranges.len());
-                for (syn_style, slice) in ranges {
-                    let clean = strip_line_ending(slice);
-                    if !clean.is_empty() {
-                        spans.push(Span::styled(clean.to_owned(), convert_style(syn_style)));
-                    }
-                }
-                highlighted.push(spans);
-            }
-            Err(_) => {
-                highlighted.push(vec![Span::raw(trimmed.to_owned())]);
-            }
-        }
+        highlighted.push(highlight_single_line(&mut highlighter, line, ss));
     }
 
     Some(highlighted)
+}
+
+/// Incremental per-line highlighter that caches committed `\n`-terminated lines
+/// so streaming updates only highlight newly appended lines and the active tail.
+pub(crate) struct IncrementalCodeHighlighter {
+    lang: String,
+    is_light: bool,
+    syntax: Option<&'static SyntaxReference>,
+    parse_state: Option<ParseState>,
+    highlight_state: Option<HighlightState>,
+    committed_bytes: usize,
+    committed_lines: Vec<Vec<Span<'static>>>,
+    total_bytes: usize,
+    exceeded_limits: bool,
+}
+
+#[expect(
+    dead_code,
+    reason = "wired into streaming transcript layout in the next commit"
+)]
+impl IncrementalCodeHighlighter {
+    pub(crate) fn new(lang: &str, is_light: bool) -> Self {
+        let syntax = find_syntax_by_lang(lang);
+        let (parse_state, highlight_state) = match syntax {
+            Some(syn) => {
+                let highlighter = Highlighter::new(syntax_theme(is_light));
+                (
+                    Some(ParseState::new(syn)),
+                    Some(HighlightState::new(&highlighter, ScopeStack::new())),
+                )
+            }
+            None => (None, None),
+        };
+        Self {
+            lang: lang.to_owned(),
+            is_light,
+            syntax,
+            parse_state,
+            highlight_state,
+            committed_bytes: 0,
+            committed_lines: Vec::new(),
+            total_bytes: 0,
+            exceeded_limits: false,
+        }
+    }
+
+    pub(crate) fn matches(&self, lang: &str, is_light: bool) -> bool {
+        self.lang == lang && self.is_light == is_light
+    }
+
+    /// Update the incremental state against `code` (which must extend the
+    /// previously seen prefix) and return highlighted spans for every line in
+    /// `code`, or `None` when no grammar exists or guardrails are exceeded.
+    pub(crate) fn highlight(&mut self, code: &str) -> Option<Vec<Vec<Span<'static>>>> {
+        let _ = self.syntax?;
+        if self.exceeded_limits || code.len() > MAX_HIGHLIGHT_BYTES {
+            self.exceeded_limits = true;
+            return None;
+        }
+        if code.len() < self.committed_bytes || !code.is_char_boundary(self.committed_bytes) {
+            *self = Self::new(&self.lang, self.is_light);
+        }
+
+        let ss = syntax_set();
+        let highlighter = Highlighter::new(syntax_theme(self.is_light));
+        let parse_state = self.parse_state.as_mut()?;
+        let highlight_state = self.highlight_state.as_mut()?;
+
+        // Commit every newly completed `\n`-terminated line.
+        while let Some(rel_nl) = code[self.committed_bytes..].find('\n') {
+            if self.committed_lines.len() >= MAX_HIGHLIGHT_LINES {
+                self.exceeded_limits = true;
+                return None;
+            }
+            let end = self.committed_bytes + rel_nl + 1;
+            let line = &code[self.committed_bytes..end];
+            self.total_bytes += line.len();
+            if self.total_bytes > MAX_HIGHLIGHT_BYTES {
+                self.exceeded_limits = true;
+                return None;
+            }
+            self.committed_lines.push(highlight_stateful_line(
+                parse_state,
+                highlight_state,
+                &highlighter,
+                line,
+                ss,
+            ));
+            self.committed_bytes = end;
+        }
+
+        let tail = &code[self.committed_bytes..];
+        let mut result =
+            Vec::with_capacity(self.committed_lines.len() + usize::from(!tail.is_empty()));
+        result.extend(self.committed_lines.iter().cloned());
+
+        if !tail.is_empty() {
+            if self.committed_lines.len() >= MAX_HIGHLIGHT_LINES {
+                self.exceeded_limits = true;
+                return None;
+            }
+            // Highlight the incomplete trailing line against a cloned parser state
+            // so the committed state remains valid for the next streamed chunk.
+            let mut tail_parse = parse_state.clone();
+            let mut tail_highlight = highlight_state.clone();
+            result.push(highlight_stateful_line(
+                &mut tail_parse,
+                &mut tail_highlight,
+                &highlighter,
+                tail,
+                ss,
+            ));
+        }
+
+        Some(result)
+    }
+}
+
+fn highlight_stateful_line(
+    parse_state: &mut ParseState,
+    highlight_state: &mut HighlightState,
+    highlighter: &Highlighter<'_>,
+    line: &str,
+    ss: &SyntaxSet,
+) -> Vec<Span<'static>> {
+    let trimmed = strip_line_ending(line);
+    if trimmed.len() > MAX_HIGHLIGHT_LINE_BYTES {
+        return vec![Span::raw(trimmed.to_owned())];
+    }
+    match parse_state.parse_line(line, ss) {
+        Ok(ops) => {
+            let mut spans = Vec::new();
+            for (syn_style, slice) in
+                HighlightIterator::new(highlight_state, &ops[..], line, highlighter)
+            {
+                let clean = strip_line_ending(slice);
+                if !clean.is_empty() {
+                    spans.push(Span::styled(clean.to_owned(), convert_style(syn_style)));
+                }
+            }
+            spans
+        }
+        Err(_) => vec![Span::raw(trimmed.to_owned())],
+    }
+}
+
+fn highlight_single_line(
+    highlighter: &mut HighlightLines<'_>,
+    line: &str,
+    ss: &SyntaxSet,
+) -> Vec<Span<'static>> {
+    let trimmed = strip_line_ending(line);
+    if trimmed.len() > MAX_HIGHLIGHT_LINE_BYTES {
+        return vec![Span::raw(trimmed.to_owned())];
+    }
+    match highlighter.highlight_line(line, ss) {
+        Ok(ranges) => {
+            let mut spans = Vec::with_capacity(ranges.len());
+            for (syn_style, slice) in ranges {
+                let clean = strip_line_ending(slice);
+                if !clean.is_empty() {
+                    spans.push(Span::styled(clean.to_owned(), convert_style(syn_style)));
+                }
+            }
+            spans
+        }
+        Err(_) => vec![Span::raw(trimmed.to_owned())],
+    }
 }
 
 /// Wrap styled spans into display rows of at most `width` terminal columns,
@@ -207,13 +371,6 @@ pub(crate) fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<
     rows
 }
 
-fn strip_line_ending(text: &str) -> &str {
-    text.strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .or_else(|| text.strip_suffix('\r'))
-        .unwrap_or(text)
-}
-
 fn convert_style(syn_style: SyntectStyle) -> Style {
     let mut style = Style::default();
     if let Some(fg) = convert_color(syn_style.foreground) {
@@ -240,435 +397,5 @@ fn convert_color(color: SyntectColor) -> Option<Color> {
         }),
         ANSI_ALPHA_DEFAULT => None,
         _ => Some(Color::Rgb(color.r, color.g, color.b)),
-    }
-}
-
-/// Format a unified line diff between `old` and `new` using `diffy`.
-///
-/// Emits `+ `, `- `, and `  ` (context) prefixed lines with `...` separators
-/// between disjoint hunks. Falls back to raw `-`/`+` lines when `old` is empty.
-pub(crate) fn format_unified_diff(old: &str, new: &str) -> Vec<String> {
-    if old.is_empty() {
-        return new.lines().map(|line| format!("+ {line}")).collect();
-    }
-    if new.is_empty() {
-        return old.lines().map(|line| format!("- {line}")).collect();
-    }
-    let patch = DiffOptions::new().set_context_len(3).create_patch(old, new);
-    let hunks = patch.hunks();
-    if hunks.is_empty() {
-        return new.lines().map(|line| format!("  {line}")).collect();
-    }
-    let mut lines = Vec::new();
-    for (index, hunk) in hunks.iter().enumerate() {
-        if index > 0 {
-            lines.push("···".to_owned());
-        }
-        for line in hunk.lines() {
-            match line {
-                DiffLine::Context(text) => {
-                    lines.push(format!("  {}", strip_line_ending(text)));
-                }
-                DiffLine::Delete(text) => {
-                    lines.push(format!("- {}", strip_line_ending(text)));
-                }
-                DiffLine::Insert(text) => {
-                    lines.push(format!("+ {}", strip_line_ending(text)));
-                }
-            }
-        }
-    }
-    lines
-}
-
-/// Visual kind of a single line inside a tool detail or approval preview.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffRowKind {
-    Insert,
-    Delete,
-    Context,
-    Content,
-}
-
-/// A rendered line of a tool detail block alongside the source byte range it came from.
-pub(crate) struct StyledDetailRow {
-    pub(crate) source: std::ops::Range<usize>,
-    pub(crate) line: Line<'static>,
-}
-
-/// Parse, syntax-highlight, and wrap a tool detail string for display in either
-/// expanded transcript tool details or the approval preview overlay.
-///
-/// Recognizes `Changes`, `Contents`, `Path: ...`, `Write <path>`, `Edit <path>`,
-/// and unified diff lines (`+ `, `- `, `  `) and highlights code blocks using
-/// the most recently seen file path.
-pub(crate) fn render_tool_detail(
-    detail: &str,
-    width: usize,
-    palette: &Palette,
-    gutter: Option<&str>,
-) -> Vec<StyledDetailRow> {
-    let width = width.max(1);
-    let mut out = Vec::new();
-    let mut section = DetailSection::Other;
-    let mut current_path: Option<&str> = None;
-    let mut pending_block: Vec<(std::ops::Range<usize>, DiffRowKind, &str)> = Vec::new();
-
-    let flush = |out: &mut Vec<StyledDetailRow>,
-                 pending: &mut Vec<(std::ops::Range<usize>, DiffRowKind, &str)>,
-                 path: Option<&str>| {
-        if pending.is_empty() {
-            return;
-        }
-        flush_code_segment(out, pending, path, width, palette, gutter);
-        pending.clear();
-    };
-
-    let mut offset = 0usize;
-    for raw_line in detail.split_inclusive('\n') {
-        let line_start = offset;
-        offset += raw_line.len();
-        let line = strip_line_ending(raw_line);
-        let range = line_start..line_start + line.len();
-
-        if matches!(line, "Arguments" | "Changes" | "Contents" | "Output") {
-            flush(&mut out, &mut pending_block, current_path);
-            section = match line {
-                "Arguments" => DetailSection::Arguments,
-                "Changes" => DetailSection::Changes,
-                "Contents" => DetailSection::Contents,
-                _ => DetailSection::Output,
-            };
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default()
-                    .fg(palette.accent)
-                    .add_modifier(Modifier::BOLD),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if section == DetailSection::Output {
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default().fg(palette.muted),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if section == DetailSection::Contents {
-            if line.starts_with("Write ") || line.starts_with("Edit ") {
-                flush(&mut out, &mut pending_block, current_path);
-                section = DetailSection::Arguments;
-                if let Some(path) = line
-                    .strip_prefix("Write ")
-                    .or_else(|| line.strip_prefix("Edit "))
-                {
-                    current_path = Some(path.trim());
-                }
-                push_plain_wrapped(
-                    &mut out,
-                    line,
-                    range.start,
-                    width,
-                    Style::default()
-                        .fg(palette.foreground)
-                        .add_modifier(Modifier::BOLD),
-                    palette,
-                    gutter,
-                );
-                continue;
-            }
-            pending_block.push((range, DiffRowKind::Content, line));
-            continue;
-        }
-
-        if let Some(path) = line.strip_prefix("Path: ") {
-            flush(&mut out, &mut pending_block, current_path);
-            current_path = Some(path.trim());
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default().fg(palette.muted),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if section == DetailSection::Arguments
-            && let Some(path) = line
-                .strip_prefix("Write ")
-                .or_else(|| line.strip_prefix("Edit "))
-        {
-            flush(&mut out, &mut pending_block, current_path);
-            current_path = Some(path.trim());
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default()
-                    .fg(palette.foreground)
-                    .add_modifier(Modifier::BOLD),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if section == DetailSection::Arguments && line.starts_with("Replacement ") {
-            flush(&mut out, &mut pending_block, current_path);
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default().fg(palette.muted),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if section == DetailSection::Arguments && line.starts_with("Expected hash: ") {
-            flush(&mut out, &mut pending_block, current_path);
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default().fg(palette.muted),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if let Some(rest) = line.strip_prefix("+ ") {
-            pending_block.push((range, DiffRowKind::Insert, rest));
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("- ") {
-            pending_block.push((range, DiffRowKind::Delete, rest));
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("  ")
-            && (section == DetailSection::Changes
-                || !pending_block.is_empty()
-                || current_path.is_some())
-        {
-            pending_block.push((range, DiffRowKind::Context, rest));
-            continue;
-        }
-
-        if line == "···" && !pending_block.is_empty() {
-            flush(&mut out, &mut pending_block, current_path);
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default().fg(palette.muted),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        if section == DetailSection::Changes {
-            flush(&mut out, &mut pending_block, current_path);
-            current_path = Some(line.trim());
-            push_plain_wrapped(
-                &mut out,
-                line,
-                range.start,
-                width,
-                Style::default()
-                    .fg(palette.foreground)
-                    .add_modifier(Modifier::BOLD),
-                palette,
-                gutter,
-            );
-            continue;
-        }
-
-        flush(&mut out, &mut pending_block, current_path);
-        push_plain_wrapped(
-            &mut out,
-            line,
-            range.start,
-            width,
-            Style::default().fg(palette.muted),
-            palette,
-            gutter,
-        );
-    }
-
-    flush(&mut out, &mut pending_block, current_path);
-    out
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DetailSection {
-    Arguments,
-    Changes,
-    Contents,
-    Output,
-    Other,
-}
-
-fn flush_code_segment(
-    out: &mut Vec<StyledDetailRow>,
-    segment: &[(std::ops::Range<usize>, DiffRowKind, &str)],
-    path: Option<&str>,
-    width: usize,
-    palette: &Palette,
-    gutter: Option<&str>,
-) {
-    let syntax = path.and_then(find_syntax_by_path);
-    let highlighted = syntax.and_then(|syntax| {
-        let mut combined = String::new();
-        for (_, _, text) in segment {
-            combined.push_str(text);
-            combined.push('\n');
-        }
-        highlight_lines(&combined, syntax, palette.is_light)
-    });
-
-    let has_syntax = highlighted
-        .as_ref()
-        .is_some_and(|lines| lines.len() == segment.len());
-
-    for (index, (range, kind, raw_text)) in segment.iter().enumerate() {
-        let is_diff_line = *kind != DiffRowKind::Content;
-        let code_width = if is_diff_line {
-            width.saturating_sub(2).max(1)
-        } else {
-            width
-        };
-
-        let bg = match kind {
-            DiffRowKind::Insert => Some(palette.diff_add_bg),
-            DiffRowKind::Delete => Some(palette.diff_del_bg),
-            DiffRowKind::Context => None,
-            DiffRowKind::Content => Some(palette.surface),
-        };
-
-        let base_spans = if has_syntax {
-            let mut spans = highlighted
-                .as_ref()
-                .and_then(|lines| lines.get(index))
-                .cloned()
-                .unwrap_or_default();
-            if *kind == DiffRowKind::Delete {
-                for span in &mut spans {
-                    span.style = span.style.add_modifier(Modifier::DIM);
-                }
-            }
-            if let Some(bg) = bg {
-                for span in &mut spans {
-                    span.style = span.style.bg(bg);
-                }
-            }
-            spans
-        } else {
-            let fg = match kind {
-                DiffRowKind::Insert => palette.success,
-                DiffRowKind::Delete => palette.error,
-                DiffRowKind::Context => palette.muted,
-                DiffRowKind::Content => palette.foreground,
-            };
-            let mut style = Style::default().fg(fg);
-            if let Some(bg) = bg {
-                style = style.bg(bg);
-            }
-            vec![Span::styled((*raw_text).to_owned(), style)]
-        };
-
-        let wrapped = wrap_spans(&base_spans, code_width);
-        for (wrap_idx, row_spans) in wrapped.into_iter().enumerate() {
-            let mut line_spans = Vec::with_capacity(row_spans.len() + 2);
-            if let Some(gutter_str) = gutter {
-                line_spans.push(Span::styled(
-                    gutter_str.to_owned(),
-                    Style::default().fg(palette.border).bg(palette.background),
-                ));
-            }
-            if is_diff_line {
-                let (sign, sign_fg) = match (kind, wrap_idx == 0) {
-                    (DiffRowKind::Insert, true) => ("+ ", palette.success),
-                    (DiffRowKind::Delete, true) => ("- ", palette.error),
-                    _ => ("  ", palette.muted),
-                };
-                let mut sign_style = Style::default().fg(sign_fg);
-                if let Some(bg) = bg {
-                    sign_style = sign_style.bg(bg);
-                }
-                line_spans.push(Span::styled(sign, sign_style));
-            }
-            line_spans.extend(row_spans);
-
-            let mut line = Line::from(line_spans);
-            if let Some(bg) = bg {
-                line = line.style(Style::default().bg(bg));
-            }
-            out.push(StyledDetailRow {
-                source: range.clone(),
-                line,
-            });
-        }
-    }
-}
-
-fn push_plain_wrapped(
-    out: &mut Vec<StyledDetailRow>,
-    text: &str,
-    line_start: usize,
-    width: usize,
-    style: Style,
-    palette: &Palette,
-    gutter: Option<&str>,
-) {
-    let wrapped = crate::transcript::wrap(text, width);
-    if wrapped.is_empty() {
-        let mut spans = Vec::new();
-        if let Some(gutter_str) = gutter {
-            spans.push(Span::styled(
-                gutter_str.to_owned(),
-                Style::default().fg(palette.border),
-            ));
-        }
-        out.push(StyledDetailRow {
-            source: line_start..line_start,
-            line: Line::from(spans),
-        });
-        return;
-    }
-    for range in wrapped {
-        let mut spans = Vec::with_capacity(2);
-        if let Some(gutter_str) = gutter {
-            spans.push(Span::styled(
-                gutter_str.to_owned(),
-                Style::default().fg(palette.border),
-            ));
-        }
-        spans.push(Span::styled(text[range.clone()].to_owned(), style));
-        out.push(StyledDetailRow {
-            source: line_start + range.start..line_start + range.end,
-            line: Line::from(spans),
-        });
     }
 }

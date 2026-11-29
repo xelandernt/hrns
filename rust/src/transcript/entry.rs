@@ -6,6 +6,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 
 use crate::acp::CompactionPhase;
+use crate::highlight::diff::DetailBlock;
 use crate::theme::Palette;
 
 #[derive(PartialEq)]
@@ -164,6 +165,7 @@ pub(super) struct Entry {
     pub(super) highlighted_rows: BTreeMap<usize, Line<'static>>,
     pub(super) table_rows: BTreeMap<usize, Line<'static>>,
     pub(super) detail: Option<String>,
+    pub(super) detail_blocks: Vec<DetailBlock>,
     pub(super) detail_rows: Vec<Range<usize>>,
     pub(super) detail_lines: Vec<Line<'static>>,
     pub(super) preview_start: Option<usize>,
@@ -461,18 +463,7 @@ impl Entry {
                 let prefix = if detail_row == 0 { "  ↳ " } else { "    " };
                 return Line::from(vec![prefix.fg(palette.border), text.fg(palette.muted)]);
             }
-            let start = detail[..range.start]
-                .rfind('\n')
-                .map_or(0, |index| index + 1);
-            let style = match &detail[start..] {
-                line if line.starts_with("+ ") => Style::default().fg(palette.success),
-                line if line.starts_with("- ") => Style::default().fg(palette.error),
-                _ if matches!(text, "Arguments" | "Changes" | "Contents" | "Output") => {
-                    Style::default().fg(palette.accent).bold()
-                }
-                _ => Style::default().fg(palette.muted),
-            };
-            return Line::from(vec!["│ ".fg(palette.border), Span::styled(text, style)]);
+            return Line::from(vec!["│ ".fg(palette.border), text.fg(palette.muted)]);
         }
         Line::default()
     }

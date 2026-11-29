@@ -7,6 +7,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallLocation, ToolCallStatus, ToolKind,
 };
 
+use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use crate::tool_input;
 
 use super::{AgentCommand, CompactionEvent, CompactionPhase, Event};
@@ -199,6 +200,7 @@ pub struct ToolDisplay {
     pub subject: String,
     pub status: ToolCallStatus,
     pub detail: String,
+    pub detail_blocks: Vec<DetailBlock>,
     pub output: String,
     pub preview_output: bool,
     pub shell: bool,
@@ -210,16 +212,28 @@ impl ToolDisplay {
             text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
             *text = text.trim_end().replace('\t', "    ");
         }
+        if !self.shell {
+            sanitize_blocks(&mut self.detail_blocks);
+            if !self.output.is_empty() {
+                self.detail_blocks
+                    .push(DetailBlock::Heading("Output".into()));
+                self.detail_blocks
+                    .push(DetailBlock::Text(self.output.clone()));
+            }
+            self.detail = plain_text_for_blocks(&self.detail_blocks);
+            if self.output.is_empty() {
+                return None;
+            }
+            return Some(self.detail.len().saturating_sub(self.output.len()));
+        }
         if self.output.is_empty() {
             return None;
         }
-        if self.shell && self.detail.is_empty() {
+        if self.detail.is_empty() {
             self.detail = std::mem::take(&mut self.output);
             return Some(0);
         }
-        if !self.detail.is_empty() {
-            self.detail.push('\n');
-        }
+        self.detail.push('\n');
         self.detail.push_str("Output\n");
         let start = self.detail.len();
         self.detail.push_str(&self.output);
@@ -290,24 +304,26 @@ impl ToolState {
         } else {
             let (title, subject) = self.summary(input);
             let arguments = match input {
-                serde_json::Value::Null => String::new(),
-                serde_json::Value::Object(values) if values.is_empty() => String::new(),
+                serde_json::Value::Null => Vec::new(),
+                serde_json::Value::Object(values) if values.is_empty() => Vec::new(),
                 _ if input.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) => {
-                    tool_input::text(input, "preview").map_or_else(
+                    let text = tool_input::text(input, "preview").map_or_else(
                         || tool_input::pretty_value(input),
                         |preview| format!("… Input truncated\n{preview}"),
-                    )
+                    );
+                    vec![DetailBlock::Text(text)]
                 }
-                _ => tool_input::pretty_value(input),
+                _ => vec![DetailBlock::Text(tool_input::pretty_value(input))],
             };
             (title, subject, arguments)
         };
-        let (detail, output) = self.detail(arguments);
+        let (detail_blocks, output) = self.detail(arguments);
         ToolDisplay {
             title,
             subject,
             status: self.status,
-            detail,
+            detail: String::new(),
+            detail_blocks,
             output,
             preview_output: self.status == ToolCallStatus::Failed
                 || matches!(self.kind, Some(ToolKind::Read | ToolKind::Search))
@@ -391,6 +407,7 @@ impl ToolState {
             subject,
             status,
             detail: arguments,
+            detail_blocks: Vec::new(),
             output: output.to_owned(),
             preview_output: true,
             shell: true,
@@ -477,7 +494,7 @@ impl ToolState {
         }
     }
 
-    fn detail(&self, arguments: String) -> (String, String) {
+    fn detail(&self, arguments: Vec<DetailBlock>) -> (Vec<DetailBlock>, String) {
         let mut changes = Vec::new();
         let mut output = Vec::new();
         for content in &self.content {
@@ -488,12 +505,13 @@ impl ToolState {
                     }
                 }
                 ToolCallContent::Diff(diff) => {
-                    changes.push(diff.path.display().to_string());
-                    if let Some(old) = &diff.old_text {
-                        changes.extend(crate::highlight::format_unified_diff(old, &diff.new_text));
-                    } else {
-                        changes.extend(diff.new_text.lines().map(|line| format!("+ {line}")));
-                    }
+                    let path = diff.path.display().to_string();
+                    changes.push(DetailBlock::Subheading(path.clone()));
+                    changes.push(DetailBlock::FileDiff {
+                        path,
+                        old: diff.old_text.clone(),
+                        new: diff.new_text.clone(),
+                    });
                 }
                 ToolCallContent::Terminal(terminal) => {
                     output.push(format!("Terminal {}", terminal.terminal_id).into());
@@ -506,15 +524,16 @@ impl ToolState {
         {
             output.push(tool_input::pretty_value(raw).into());
         }
-        let detail = [
-            (!arguments.is_empty()).then(|| format!("Arguments\n{arguments}")),
-            (!changes.is_empty()).then(|| format!("Changes\n{}", changes.join("\n"))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\n");
-        (detail, output.join("\n"))
+        let mut blocks = Vec::new();
+        if !arguments.is_empty() {
+            blocks.push(DetailBlock::Heading("Arguments".into()));
+            blocks.extend(arguments);
+        }
+        if !changes.is_empty() {
+            blocks.push(DetailBlock::Heading("Changes".into()));
+            blocks.extend(changes);
+        }
+        (blocks, output.join("\n"))
     }
 }
 

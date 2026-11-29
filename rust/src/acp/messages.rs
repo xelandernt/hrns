@@ -124,6 +124,7 @@ impl SessionRunner<'_> {
             title,
             kind: request.tool_call.fields.kind,
             detail: display.detail,
+            detail_blocks: display.detail_blocks,
             shell: display.shell,
             options: request
                 .options

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attachments::{Attachment, Prompt};
 use crate::elicitation::Form;
+use crate::highlight::diff::DetailBlock;
 #[cfg(not(target_family = "wasm"))]
 use crate::mcp_types::AuthAction;
 use crate::mcp_types::{ConsentDecision, Health};
@@ -187,6 +188,7 @@ pub struct PermissionRequest {
     pub title: String,
     pub kind: Option<ToolKind>,
     pub detail: String,
+    pub detail_blocks: Vec<DetailBlock>,
     pub shell: bool,
     pub options: Vec<PermissionChoice>,
     pub respond: oneshot::Sender<Option<usize>>,

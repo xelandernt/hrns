@@ -60,6 +60,7 @@ impl Transcript {
             highlighted_rows: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail: None,
+            detail_blocks: Vec::new(),
             detail_rows: Vec::new(),
             detail_lines: Vec::new(),
             preview_start: None,
@@ -89,6 +90,7 @@ impl Transcript {
             subject,
             status,
             detail,
+            detail_blocks,
             shell,
             ..
         } = display;
@@ -117,6 +119,7 @@ impl Transcript {
             entry.tool_status = Some(status);
             entry.shell = shell;
             entry.detail = Some(detail);
+            entry.detail_blocks = detail_blocks;
             entry.preview_start = preview_start;
             self.measured = self.measured.min(index);
             return;
@@ -130,6 +133,7 @@ impl Transcript {
             highlighted_rows: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail: Some(detail),
+            detail_blocks,
             detail_rows: Vec::new(),
             detail_lines: Vec::new(),
             preview_start,
@@ -247,6 +251,7 @@ impl Transcript {
             highlighted_rows: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail,
+            detail_blocks: Vec::new(),
             detail_rows: Vec::new(),
             detail_lines: Vec::new(),
             preview_start: None,
@@ -288,6 +293,7 @@ impl Transcript {
                     subject: String::new(),
                     status: ToolCallStatus::Pending,
                     detail: request.detail.clone(),
+                    detail_blocks: request.detail_blocks.clone(),
                     output: String::new(),
                     preview_output: false,
                     shell: request.shell,

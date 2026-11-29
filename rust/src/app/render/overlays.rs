@@ -108,11 +108,17 @@ pub(super) fn draw_approval(
                 .into_iter()
                 .map(|range| Line::from(request.detail[range].to_owned()).fg(palette.muted)),
         );
+    } else if !request.detail_blocks.is_empty() {
+        details.extend(
+            highlight::diff::render_detail_blocks(&request.detail_blocks, width, palette, None)
+                .into_iter()
+                .map(|(_, line)| line),
+        );
     } else if !request.detail.is_empty() {
         details.extend(
-            highlight::render_tool_detail(&request.detail, width, palette, None)
+            wrap(&request.detail, width)
                 .into_iter()
-                .map(|row| row.line),
+                .map(|range| Line::from(request.detail[range].to_owned()).fg(palette.muted)),
         );
     }
     pending.detail_scroll = pending

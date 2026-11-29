@@ -4,10 +4,12 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
+use crate::highlight::diff::DetailBlock;
+
 pub struct ToolInput {
     pub title: &'static str,
     pub summary: String,
-    pub detail: String,
+    pub detail: Vec<DetailBlock>,
 }
 
 pub fn decode(value: &Value) -> Cow<'_, Value> {
@@ -21,6 +23,13 @@ pub fn decode(value: &Value) -> Cow<'_, Value> {
 }
 
 pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
+    let text_block = |text: String| -> Vec<DetailBlock> {
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![DetailBlock::Text(text)]
+        }
+    };
     let (title, summary, detail) = match name {
         "read_file" => {
             let path = text(input, "path")?;
@@ -42,10 +51,10 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "Read",
                 summary,
-                fields(
+                text_block(fields(
                     input,
                     &[("path", "Path"), ("offset", "Offset"), ("limit", "Limit")],
-                ),
+                )),
             )
         }
         "list_files" => {
@@ -55,7 +64,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "List",
                 summary,
-                fields(input, &[("path", "Path"), ("glob", "Glob")]),
+                text_block(fields(input, &[("path", "Path"), ("glob", "Glob")])),
             )
         }
         "grep" => {
@@ -73,7 +82,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "Search",
                 format!("{pattern:?} in {path}"),
-                fields(input, &filters),
+                text_block(fields(input, &filters)),
             )
         }
         "write_file" | "edit_file" => {
@@ -97,28 +106,32 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                     ),
                 )
             };
-            let mut detail = fields(
+            let mut detail = Vec::new();
+            let meta = fields(
                 input,
                 &[("path", "Path"), ("expected_hash", "Expected hash")],
             );
+            if !meta.is_empty() {
+                detail.push(DetailBlock::Text(meta));
+            }
             if !has_diff {
-                append_file_input(&mut detail, input, name == "write_file");
+                append_file_input(&mut detail, path, input, name == "write_file");
             }
             (title, summary, detail)
         }
         "apply_changes" => {
             let changes = input.get("changes")?.as_array()?;
-            let mut detail = String::new();
+            let mut detail = Vec::new();
             for change in changes {
                 let write = text(change, "kind") == Some("write");
                 let path = text(change, "path").unwrap_or("Unknown path");
                 let title = if write { "Write" } else { "Edit" };
-                add(&mut detail, &format!("{title} {path}"));
-                add(
-                    &mut detail,
-                    &fields(change, &[("expected_hash", "Expected hash")]),
-                );
-                append_file_input(&mut detail, change, write);
+                detail.push(DetailBlock::Subheading(format!("{title} {path}")));
+                let meta = fields(change, &[("expected_hash", "Expected hash")]);
+                if !meta.is_empty() {
+                    detail.push(DetailBlock::Text(meta));
+                }
+                append_file_input(&mut detail, path, change, write);
             }
             let first_path = changes.first().and_then(|change| text(change, "path"));
             let count = count_label(changes.len(), "file change", "file changes");
@@ -151,7 +164,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "Delegate",
                 summary,
-                fields(
+                text_block(fields(
                     input,
                     &[
                         ("agent_name", "Agent"),
@@ -159,7 +172,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                         ("effort", "Effort"),
                         ("task", "Task"),
                     ],
-                ),
+                )),
             )
         }
         "list_models" => {
@@ -175,7 +188,10 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "List",
                 summary,
-                fields(input, &[("provider", "Provider"), ("query", "Query")]),
+                text_block(fields(
+                    input,
+                    &[("provider", "Provider"), ("query", "Query")],
+                )),
             )
         }
         "Task" | "task" | "spawn_agent" => {
@@ -196,7 +212,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "Subagent",
                 summary,
-                fields(
+                text_block(fields(
                     input,
                     &[
                         ("subagent_type", "Agent"),
@@ -210,7 +226,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                         ("task", "Task"),
                         ("message", "Message"),
                     ],
-                ),
+                )),
             )
         }
         "ask_user_question" => {
@@ -243,9 +259,9 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                 .and_then(|question| text(question, "header"));
             let summary =
                 first.map_or_else(|| count.clone(), |header| format!("{count} · {header}"));
-            ("Ask", summary, detail)
+            ("Ask", summary, text_block(detail))
         }
-        "read_todos" => ("Read", "todos".into(), String::new()),
+        "read_todos" => ("Read", "todos".into(), Vec::new()),
         "write_todos" => {
             let items = input.get("items")?.as_array()?;
             let mut detail = String::new();
@@ -267,14 +283,14 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             } else {
                 count_label(items.len(), "todo", "todos")
             };
-            ("Update", summary, detail)
+            ("Update", summary, text_block(detail))
         }
         "load_capability" => {
             let id = text(input, "id")?;
             (
                 "Load",
                 format!("capability {id}"),
-                fields(input, &[("id", "Capability")]),
+                text_block(fields(input, &[("id", "Capability")])),
             )
         }
         "read_skill_resource" | "run_skill_script" => {
@@ -289,14 +305,14 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 title,
                 format!("{skill} / {target}"),
-                fields(
+                text_block(fields(
                     input,
                     &[
                         ("skill_name", "Skill"),
                         (field, label),
                         ("args", "Arguments"),
                     ],
-                ),
+                )),
             )
         }
         "search_tools" => {
@@ -309,7 +325,7 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             (
                 "Find",
                 format!("tools · {}", detail.lines().next().unwrap_or("")),
-                detail,
+                text_block(detail),
             )
         }
         _ => return None,
@@ -360,42 +376,38 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
-fn append_file_input(detail: &mut String, input: &Value, write: bool) {
+fn append_file_input(detail: &mut Vec<DetailBlock>, path: &str, input: &Value, write: bool) {
     if write {
         if let Some(content) = text(input, "content") {
-            add(detail, "Contents");
-            add(detail, content);
+            detail.push(DetailBlock::Heading("Contents".into()));
+            if !content.is_empty() {
+                detail.push(DetailBlock::FileContent {
+                    path: path.to_owned(),
+                    content: content.to_owned(),
+                });
+            }
         }
         return;
     }
     if let Some(replacements) = input.get("replacements").and_then(Value::as_array) {
         for (index, replacement) in replacements.iter().enumerate() {
-            add(detail, &format!("Replacement {}", index + 1));
-            append_replacement(detail, replacement);
+            detail.push(DetailBlock::Text(format!("Replacement {}", index + 1)));
+            append_replacement(detail, path, replacement);
         }
     } else {
-        append_replacement(detail, input);
+        append_replacement(detail, path, input);
     }
 }
 
-fn append_replacement(detail: &mut String, input: &Value) {
-    match (text(input, "old_text"), text(input, "new_text")) {
-        (Some(old), Some(new)) => {
-            for line in crate::highlight::format_unified_diff(old, new) {
-                add(detail, &line);
-            }
-        }
-        (Some(old), None) => {
-            for line in old.lines() {
-                add(detail, &format!("- {line}"));
-            }
-        }
-        (None, Some(new)) => {
-            for line in new.lines() {
-                add(detail, &format!("+ {line}"));
-            }
-        }
-        (None, None) => {}
+fn append_replacement(detail: &mut Vec<DetailBlock>, path: &str, input: &Value) {
+    let old = text(input, "old_text").map(str::to_owned);
+    let new = text(input, "new_text").map(str::to_owned);
+    if old.is_some() || new.is_some() {
+        detail.push(DetailBlock::FileDiff {
+            path: path.to_owned(),
+            old,
+            new: new.unwrap_or_default(),
+        });
     }
 }
 

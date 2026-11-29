@@ -478,24 +478,20 @@ impl Transcript {
             }
             entry.detail_lines.clear();
             entry.detail_rows = if entry.expanded {
-                if entry.role == Role::Tool && !entry.shell {
-                    if let Some(detail) = entry.detail.as_deref() {
-                        let styled = highlight::render_tool_detail(
-                            detail,
-                            width.saturating_sub(2).max(1),
-                            &palette,
-                            Some("│ "),
-                        );
-                        let mut ranges = Vec::with_capacity(styled.len());
-                        entry.detail_lines.reserve(styled.len());
-                        for row in styled {
-                            ranges.push(row.source);
-                            entry.detail_lines.push(row.line);
-                        }
-                        ranges
-                    } else {
-                        Vec::new()
+                if entry.role == Role::Tool && !entry.shell && !entry.detail_blocks.is_empty() {
+                    let styled = highlight::diff::render_detail_blocks(
+                        &entry.detail_blocks,
+                        width.saturating_sub(2).max(1),
+                        &palette,
+                        Some("│ "),
+                    );
+                    let mut ranges = Vec::with_capacity(styled.len());
+                    entry.detail_lines.reserve(styled.len());
+                    for (source, line) in styled {
+                        ranges.push(source);
+                        entry.detail_lines.push(line);
                     }
+                    ranges
                 } else {
                     let indent = if entry.shell { 4 } else { 2 };
                     entry.detail.as_deref().map_or_else(Vec::new, |detail| {
