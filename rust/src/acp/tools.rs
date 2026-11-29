@@ -490,9 +490,10 @@ impl ToolState {
                 ToolCallContent::Diff(diff) => {
                     changes.push(diff.path.display().to_string());
                     if let Some(old) = &diff.old_text {
-                        changes.extend(old.lines().map(|line| format!("- {line}")));
+                        changes.extend(crate::highlight::format_unified_diff(old, &diff.new_text));
+                    } else {
+                        changes.extend(diff.new_text.lines().map(|line| format!("+ {line}")));
                     }
-                    changes.extend(diff.new_text.lines().map(|line| format!("+ {line}")));
                 }
                 ToolCallContent::Terminal(terminal) => {
                     output.push(format!("Terminal {}", terminal.terminal_id).into());

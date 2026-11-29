@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, BorderType, List, ListState, Paragraph};
 
 use super::super::{MCP_CONSENT_CHOICES, PendingApproval, PendingElicitation, PendingMcpConsent};
 use crate::elicitation::FieldKind;
+use crate::highlight;
 use crate::theme::Palette;
 use crate::transcript::wrap;
 
@@ -93,19 +94,27 @@ pub(super) fn draw_approval(
     ])
     .areas(inner);
     let width = usize::from(preview.width.max(1));
-    let mut details = wrap(&request.title, width)
+    let mut details: Vec<Line<'static>> = wrap(&request.title, width)
         .into_iter()
         .map(|range| {
-            Line::from(&request.title[range])
+            Line::from(request.title[range].to_owned())
                 .fg(palette.foreground)
                 .bold()
         })
-        .collect::<Vec<_>>();
-    details.extend(
-        wrap(&request.detail, width)
-            .into_iter()
-            .map(|range| Line::from(&request.detail[range]).fg(palette.muted)),
-    );
+        .collect();
+    if request.shell {
+        details.extend(
+            wrap(&request.detail, width)
+                .into_iter()
+                .map(|range| Line::from(request.detail[range].to_owned()).fg(palette.muted)),
+        );
+    } else if !request.detail.is_empty() {
+        details.extend(
+            highlight::render_tool_detail(&request.detail, width, palette, None)
+                .into_iter()
+                .map(|row| row.line),
+        );
+    }
     pending.detail_scroll = pending
         .detail_scroll
         .min(details.len().saturating_sub(usize::from(preview.height)));

@@ -165,6 +165,7 @@ pub(super) struct Entry {
     pub(super) table_rows: BTreeMap<usize, Line<'static>>,
     pub(super) detail: Option<String>,
     pub(super) detail_rows: Vec<Range<usize>>,
+    pub(super) detail_lines: Vec<Line<'static>>,
     pub(super) preview_start: Option<usize>,
     pub(super) shell: bool,
     pub(super) id: Option<String>,
@@ -412,6 +413,15 @@ impl Entry {
         let detail_row = body_row - self.approval_rows();
         if detail_row == self.detail_rows.len() && self.has_more_output() {
             return Line::from("    … more output").fg(palette.muted);
+        }
+        if let Some(line) = self.detail_lines.get(detail_row) {
+            return Line::from(
+                line.spans
+                    .iter()
+                    .map(|span| Span::styled(span.content.as_ref(), span.style))
+                    .collect::<Vec<_>>(),
+            )
+            .style(line.style);
         }
         if let Some(detail) = &self.detail
             && let Some(range) = self.detail_rows.get(detail_row)

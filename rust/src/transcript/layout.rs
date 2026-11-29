@@ -385,7 +385,10 @@ impl Transcript {
                         line.spans.insert(0, prefix.fg(palette.border));
                     }
                     if !indent.is_empty() {
-                        line.spans.insert(0, Span::raw(indent));
+                        line.spans.insert(
+                            0,
+                            Span::styled(indent, Style::default().bg(palette.background)),
+                        );
                     }
                 }
                 if entry.role == Role::User && entry_row < content_rows {
@@ -424,6 +427,7 @@ impl Transcript {
     }
 
     fn measure(&mut self) {
+        let palette = crate::theme::palette(if self.is_light { "light" } else { "dark" });
         let compact = self.actions.compact();
         let mut end = self
             .measured
@@ -472,11 +476,32 @@ impl Transcript {
                 entry.rows = wrap(&entry.text, width.saturating_sub(indent).max(1));
                 entry.code_rows.clear();
             }
+            entry.detail_lines.clear();
             entry.detail_rows = if entry.expanded {
-                let indent = if entry.shell { 4 } else { 2 };
-                entry.detail.as_deref().map_or_else(Vec::new, |detail| {
-                    wrap(detail, width.saturating_sub(indent).max(1))
-                })
+                if entry.role == Role::Tool && !entry.shell {
+                    if let Some(detail) = entry.detail.as_deref() {
+                        let styled = highlight::render_tool_detail(
+                            detail,
+                            width.saturating_sub(2).max(1),
+                            &palette,
+                            Some("│ "),
+                        );
+                        let mut ranges = Vec::with_capacity(styled.len());
+                        entry.detail_lines.reserve(styled.len());
+                        for row in styled {
+                            ranges.push(row.source);
+                            entry.detail_lines.push(row.line);
+                        }
+                        ranges
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let indent = if entry.shell { 4 } else { 2 };
+                    entry.detail.as_deref().map_or_else(Vec::new, |detail| {
+                        wrap(detail, width.saturating_sub(indent).max(1))
+                    })
+                }
             } else if let Some(start) = entry.preview_start
                 && let Some(detail) = entry.detail.as_deref()
             {

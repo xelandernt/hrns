@@ -18,9 +18,7 @@ pub struct Palette {
     pub warning: Color,
     pub error: Color,
     pub border: Color,
-    #[expect(dead_code, reason = "used by diff highlighting in the next slice")]
     pub diff_add_bg: Color,
-    #[expect(dead_code, reason = "used by diff highlighting in the next slice")]
     pub diff_del_bg: Color,
 }
 

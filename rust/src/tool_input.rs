@@ -379,12 +379,23 @@ fn append_file_input(detail: &mut String, input: &Value, write: bool) {
 }
 
 fn append_replacement(detail: &mut String, input: &Value) {
-    for (field, prefix) in [("old_text", "- "), ("new_text", "+ ")] {
-        if let Some(value) = text(input, field) {
-            for line in value.lines() {
-                add(detail, &format!("{prefix}{line}"));
+    match (text(input, "old_text"), text(input, "new_text")) {
+        (Some(old), Some(new)) => {
+            for line in crate::highlight::format_unified_diff(old, new) {
+                add(detail, &line);
             }
         }
+        (Some(old), None) => {
+            for line in old.lines() {
+                add(detail, &format!("- {line}"));
+            }
+        }
+        (None, Some(new)) => {
+            for line in new.lines() {
+                add(detail, &format!("+ {line}"));
+            }
+        }
+        (None, None) => {}
     }
 }
 
