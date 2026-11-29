@@ -184,7 +184,7 @@ pub(super) fn text_update(
     }
 }
 
-fn content_text(block: &ContentBlock) -> Option<Cow<'_, str>> {
+pub(super) fn content_text(block: &ContentBlock) -> Option<Cow<'_, str>> {
     match block {
         ContentBlock::Text(text) => Some(text.text.as_str().into()),
         ContentBlock::Image(_) => Some("[image]".into()),

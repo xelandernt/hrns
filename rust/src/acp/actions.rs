@@ -8,8 +8,10 @@ use agent_client_protocol::v1::schema::{
 };
 #[cfg(not(target_family = "wasm"))]
 use futures::FutureExt;
+use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
 
+use super::btw::{cancel_active_btw, spawn_btw_start};
 use super::rpc::{delete_session, flush_prompts, provider_call, request_error};
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{only_active_session, prune_for_quit};
@@ -81,6 +83,20 @@ impl SessionRunner<'_> {
             Action::CloseSession(id) => self.handle_close_session(id).await,
             Action::DeleteSession(id) => self.handle_delete_session(id).await,
             Action::ForkSession => self.handle_fork_session().await,
+            Action::AskBtw {
+                request_id,
+                question,
+            } => self.handle_ask_btw(request_id, question),
+            Action::CancelBtw => {
+                let connection = self.session.connection().clone();
+                cancel_active_btw(
+                    &mut self.btw,
+                    &mut self.btw_start_cancel,
+                    &connection,
+                    &self.features,
+                    &mut self.btw_cleanups,
+                );
+            }
             Action::ListProviderRoutes
             | Action::SetProviderRoute(_)
             | Action::DisableProviderRoute(_)
@@ -302,6 +318,36 @@ impl SessionRunner<'_> {
                 self.send_event(Event::SessionForkFailed(request_error(&error)));
             }
         }
+    }
+
+    fn handle_ask_btw(&mut self, request_id: u64, question: String) {
+        if !self.features.fork_supported {
+            self.send_event(Event::BtwError {
+                request_id,
+                message: "The agent does not advertise session/fork".into(),
+            });
+            return;
+        }
+        let connection = self.session.connection().clone();
+        cancel_active_btw(
+            &mut self.btw,
+            &mut self.btw_start_cancel,
+            &connection,
+            &self.features,
+            &mut self.btw_cleanups,
+        );
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.btw_start_cancel = Some(cancel_tx);
+        self.btw_starts.push(spawn_btw_start(
+            request_id,
+            question,
+            self.session.session_id().clone(),
+            self.cwd.clone(),
+            connection,
+            self.features.close_supported,
+            self.features.delete_supported,
+            cancel_rx,
+        ));
     }
 
     async fn handle_provider_route_action(&self, action: Action) {

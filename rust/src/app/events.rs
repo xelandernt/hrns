@@ -295,6 +295,7 @@ impl App {
                 self.transcript
                     .push(Role::Error, format!("Could not fork session: {error}"));
             }
+            Event::BtwChunk { .. } | Event::BtwFinished { .. } | Event::BtwError { .. } => {}
             Event::Tool { id, display } => {
                 self.activity.push_back(format!(
                     "{} · {}",

@@ -1,4 +1,5 @@
 mod actions;
+mod btw;
 mod messages;
 mod rpc;
 mod tools;
@@ -219,6 +220,10 @@ struct SessionRunner<'a> {
     permissions: FuturesUnordered<PermissionFuture>,
     elicitations: FuturesUnordered<ElicitationFuture>,
     mcp_jobs: FuturesUnordered<McpJobFuture>,
+    btw: Option<btw::ActiveBtw>,
+    btw_start_cancel: Option<oneshot::Sender<()>>,
+    btw_starts: FuturesUnordered<btw::BtwStartFuture>,
+    btw_cleanups: FuturesUnordered<btw::BtwCleanupFuture>,
     tools: HashMap<String, ToolState>,
 }
 
@@ -401,6 +406,10 @@ async fn run_connection(
         permissions: FuturesUnordered::new(),
         elicitations: FuturesUnordered::new(),
         mcp_jobs: FuturesUnordered::new(),
+        btw: None,
+        btw_start_cancel: None,
+        btw_starts: FuturesUnordered::new(),
+        btw_cleanups: FuturesUnordered::new(),
         tools: HashMap::new(),
     };
     runner.run(actions).await
@@ -544,6 +553,13 @@ async fn next_or_pending<F: Future>(futures: &mut FuturesUnordered<F>) -> Option
     }
 }
 
+async fn next_btw_update(btw: &mut Option<btw::ActiveBtw>) -> Result<SessionMessage, Error> {
+    match btw {
+        Some(active) => active.read_update().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl SessionRunner<'_> {
     pub(super) fn send_event(&self, event: Event) {
         let _ = self.events.unbounded_send(event);
@@ -568,6 +584,50 @@ impl SessionRunner<'_> {
                         self.send_event(event);
                     }
                 }
+                () = next_or_pending(&mut self.btw_cleanups).map(|_| ()).fuse() => {}
+                started = next_or_pending(&mut self.btw_starts).fuse() => {
+                    if let Some(outcome) = started {
+                        match outcome {
+                            btw::BtwStartOutcome::Started(active) => {
+                                self.btw = Some(*active);
+                            }
+                            btw::BtwStartOutcome::Failed { request_id, message } => {
+                                self.send_event(Event::BtwError { request_id, message });
+                            }
+                            btw::BtwStartOutcome::Cancelled => {}
+                        }
+                    }
+                }
+                btw_update = next_btw_update(&mut self.btw).fuse() => {
+                    match btw_update {
+                        Ok(update) => {
+                            btw::handle_btw_update(
+                                &mut self.btw,
+                                update,
+                                &self.events,
+                                &connection,
+                                &self.features,
+                                &mut self.btw_cleanups,
+                            )
+                            .await?;
+                        }
+                        Err(error) => {
+                            if let Some(active) = self.btw.take() {
+                                let request_id = active.request_id;
+                                self.btw_cleanups.push(btw::spawn_btw_cleanup(
+                                    active,
+                                    connection.clone(),
+                                    &self.features,
+                                    true,
+                                ));
+                                self.send_event(Event::BtwError {
+                                    request_id,
+                                    message: request_error(&error),
+                                });
+                            }
+                        }
+                    }
+                }
                 action = actions.next().fuse() => match action {
                     Some(action) => self.handle_action(action).await?,
                     None => break,
@@ -578,6 +638,13 @@ impl SessionRunner<'_> {
                 _ = connection.incoming_closed().fuse() => break,
             }
         }
+        btw::cancel_active_btw(
+            &mut self.btw,
+            &mut self.btw_start_cancel,
+            &connection,
+            &self.features,
+            &mut self.btw_cleanups,
+        );
         Ok(())
     }
 }

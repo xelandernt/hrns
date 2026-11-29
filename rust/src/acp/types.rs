@@ -151,6 +151,11 @@ pub enum Action {
     CloseSession(String),
     DeleteSession(String),
     ForkSession,
+    AskBtw {
+        request_id: u64,
+        question: String,
+    },
+    CancelBtw,
     ListProviders,
     ListProviderRoutes,
     SetProviderRoute(SetProviderRequest),
@@ -371,6 +376,18 @@ pub enum Event {
         execution: Option<ExecutionState>,
     },
     SessionForkFailed(String),
+    BtwChunk {
+        request_id: u64,
+        text: String,
+    },
+    BtwFinished {
+        request_id: u64,
+        cancelled: bool,
+    },
+    BtwError {
+        request_id: u64,
+        message: String,
+    },
     Tool {
         id: String,
         display: ToolDisplay,
