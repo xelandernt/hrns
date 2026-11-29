@@ -29,7 +29,7 @@ impl BtwModal {
             request_id,
             question,
             answer: String::new(),
-            transcript: Transcript::new(),
+            transcript: Transcript::headless(),
             streaming: true,
             error: None,
             copied: false,
@@ -130,7 +130,9 @@ impl BtwModal {
                 Paragraph::new(Line::from(format!("{spinner} Thinking…")).fg(palette.muted)),
                 body_area,
             );
-        } else if let Some(error) = &self.error {
+        } else if self.answer.is_empty()
+            && let Some(error) = &self.error
+        {
             let error_lines: Vec<Line<'_>> = wrap(error, usize::from(body_area.width.max(1)))
                 .into_iter()
                 .take(usize::from(body_area.height))
@@ -138,16 +140,34 @@ impl BtwModal {
                 .collect();
             frame.render_widget(Paragraph::new(error_lines), body_area);
         } else {
-            let body = self.transcript.visible_body(
-                body_area.width,
-                body_area.height,
+            let error_lines = self.error.as_deref().map_or_else(Vec::new, |error| {
+                wrap(error, usize::from(body_area.width.max(1)))
+                    .into_iter()
+                    .take(2)
+                    .map(|range| Line::from(&error[range]).fg(palette.error))
+                    .collect()
+            });
+            let error_height = u16::try_from(error_lines.len())
+                .unwrap_or(0)
+                .min(body_area.height.saturating_sub(1));
+            let [answer_area, error_area] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(error_height)])
+                    .areas(body_area);
+            let visible = self.transcript.visible(
+                answer_area.width,
+                answer_area.height,
                 palette,
                 animation_tick,
+                |_| false,
             );
             frame.render_widget(
-                Text::from(body).style(Style::default().fg(palette.foreground).bg(palette.surface)),
-                body_area,
+                Text::from(visible.lines)
+                    .style(Style::default().fg(palette.foreground).bg(palette.surface)),
+                answer_area,
             );
+            if error_height > 0 {
+                frame.render_widget(Paragraph::new(error_lines), error_area);
+            }
         }
 
         if footer_height > 0 {
@@ -183,6 +203,7 @@ impl App {
                 .push(Role::Warning, "Use /btw <question>".into());
             return;
         }
+        self.completion = None;
         self.btw_request = self.btw_request.wrapping_add(1);
         let request_id = self.btw_request;
         self.btw = Some(BtwModal::new(request_id, question.to_owned()));

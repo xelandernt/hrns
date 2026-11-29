@@ -439,6 +439,11 @@ impl App {
                 self.clear_approvals();
                 self.elicitations.clear();
                 self.mcp_consent.clear();
+                if let Some(modal) = &mut self.btw
+                    && modal.streaming
+                {
+                    modal.fail("Reconnecting to the agent".into());
+                }
                 if self.transcript.replaying() {
                     self.transcript.begin_replay();
                     self.session_title = None;

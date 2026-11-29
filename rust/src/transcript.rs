@@ -31,12 +31,22 @@ pub struct Transcript {
     output_pending: bool,
     selected_prompt: Option<usize>,
     show_thoughts: bool,
+    headless: bool,
 }
 
 impl Transcript {
     pub fn new() -> Self {
         Self {
             following: true,
+            ..Self::default()
+        }
+    }
+
+    /// A transcript without role headings or trailing entry spacers, for single-reply surfaces.
+    pub fn headless() -> Self {
+        Self {
+            following: true,
+            headless: true,
             ..Self::default()
         }
     }

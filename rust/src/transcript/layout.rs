@@ -119,7 +119,12 @@ impl Transcript {
         let index = self.entries[..self.laid_out].partition_point(|entry| entry.end <= self.top);
         let entry = self.entries.get(index)?;
         let row = self.top.saturating_sub(self.entry_start(index));
-        let anchor = match row.checked_sub(entry.heading_rows()) {
+        let heading = if self.headless {
+            0
+        } else {
+            entry.heading_rows()
+        };
+        let anchor = match row.checked_sub(heading) {
             Some(row) if row < entry.rows.len() => {
                 let byte = entry.rows[row].start;
                 let first = entry.rows.partition_point(|range| range.start < byte);
@@ -154,6 +159,11 @@ impl Transcript {
             rows.partition_point(|range| range.start <= byte)
                 .saturating_sub(1)
         };
+        let heading = if self.headless {
+            0
+        } else {
+            entry.heading_rows()
+        };
         match anchor {
             AnchorRow::Spacer => entry.end.saturating_sub(1),
             AnchorRow::Text { byte, line_offset } => {
@@ -164,18 +174,16 @@ impl Transcript {
                         .partition_point(|candidate| candidate.start < range.start);
                     first + line_offset.min(last - first)
                 });
-                start + entry.heading_rows() + row
+                start + heading + row
             }
             AnchorRow::Detail(byte) if !entry.detail_rows.is_empty() => {
                 start
-                    + entry.heading_rows()
+                    + heading
                     + entry.rows.len()
                     + entry.approval_rows()
                     + row_at(&entry.detail_rows, byte)
             }
-            AnchorRow::Approval if entry.approval_rows() > 0 => {
-                start + entry.heading_rows() + entry.rows.len()
-            }
+            AnchorRow::Approval if entry.approval_rows() > 0 => start + heading + entry.rows.len(),
             _ => start,
         }
     }
@@ -357,21 +365,26 @@ impl Transcript {
         while let Some(entry) = self.entries.get(index) {
             let start = self.entry_start(index);
             let border = entry.role.notice_color(palette);
-            let content_rows = entry.heading_rows() + entry.rows.len();
+            let content_rows = if self.headless {
+                0
+            } else {
+                entry.heading_rows()
+            } + entry.rows.len();
             while row < entry.end {
                 let entry_row = row - start;
-                let is_action_heading = entry_row == 0 && entry.action_heading;
-                let mut line =
-                    if is_action_heading && let Some(heading) = self.actions.layout(index).0 {
-                        heading.line(palette, animation_tick)
+                let is_action_heading = !self.headless && entry_row == 0 && entry.action_heading;
+                let mut line = if is_action_heading
+                    && let Some(heading) = self.actions.layout(index).0
+                {
+                    heading.line(palette, animation_tick)
+                } else {
+                    let line_row = if self.headless {
+                        entry_row + usize::from(entry.role.label(palette, entry.expanded).is_some())
                     } else {
-                        entry.line(
-                            entry_row.saturating_sub(usize::from(entry.action_heading)),
-                            palette,
-                            animation_tick,
-                            is_command,
-                        )
+                        entry_row.saturating_sub(usize::from(entry.action_heading))
                     };
+                    entry.line(line_row, palette, animation_tick, is_command)
+                };
                 let indent = entry
                     .role
                     .indent(usize::from(width), compact && !is_action_heading);
@@ -424,52 +437,6 @@ impl Transcript {
             }
         }
         visible
-    }
-
-    /// Render entries without role headings, for single-reply surfaces like the `/btw` overlay.
-    pub fn visible_body(
-        &mut self,
-        width: u16,
-        height: u16,
-        palette: &Palette,
-        animation_tick: u128,
-    ) -> Vec<Line<'_>> {
-        if width == 0 || height == 0 {
-            return Vec::new();
-        }
-        if self.width != width || self.is_light != palette.is_light {
-            self.width = width;
-            self.is_light = palette.is_light;
-            self.measured = 0;
-        }
-        self.viewport_height = usize::from(height);
-        self.measure();
-        // Skip the 1-row "Agent" heading and trailing spacer when computing the scrollable body.
-        let body_start = self.entries.first().map_or(0, |entry| entry.heading_rows());
-        let body_total = self.total.saturating_sub(body_start);
-        let max_offset = body_total.saturating_sub(self.viewport_height);
-        let offset = if self.following {
-            max_offset
-        } else {
-            self.top.min(max_offset)
-        };
-        self.top = offset;
-        let mut row = body_start + offset;
-        let mut index = self.entries.partition_point(|entry| entry.end <= row);
-        let mut lines = Vec::with_capacity(usize::from(height));
-        while let Some(entry) = self.entries.get(index) {
-            let start = self.entry_start(index);
-            while row < entry.end {
-                let entry_row = row - start;
-                lines.push(entry.line(entry_row, palette, Some(animation_tick), |_| false));
-                if lines.len() == usize::from(height) {
-                    return lines;
-                }
-                row += 1;
-            }
-            index += 1;
-        }
-        lines
     }
 
     fn measure(&mut self) {
@@ -558,12 +525,16 @@ impl Transcript {
             } else {
                 Vec::new()
             };
+            let extra = if self.headless {
+                0
+            } else {
+                1 + entry.heading_rows()
+            };
             end += entry.rows.len()
                 + entry.detail_rows.len()
                 + entry.approval_rows()
                 + usize::from(entry.has_more_output())
-                + 1
-                + entry.heading_rows();
+                + extra;
             entry.end = end;
         }
         self.measured = self.entries.len();
