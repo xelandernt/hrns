@@ -575,7 +575,13 @@ fn browser_export_filename(path: Option<&str>, default_name: &str) -> String {
         .map(str::trim)
         .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..");
     match name {
-        Some(name) if name.ends_with(".md") => name.to_owned(),
+        Some(name)
+            if std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md")) =>
+        {
+            name.to_owned()
+        }
         Some(name) => format!("{name}.md"),
         None => default_name.to_owned(),
     }
@@ -605,7 +611,14 @@ fn trigger_download(filename: &str, content: &str) -> Result<(), &'static str> {
     } else {
         anchor.click();
     }
-    let _ = Url::revoke_object_url(&url);
+    // Defer revoking the Blob URL so asynchronous browser downloads (Safari/Firefox)
+    // can start reading before the URL is invalidated.
+    let revoke = Closure::once_into_js(move || {
+        let _ = Url::revoke_object_url(&url);
+    });
+    if let Some(callback) = revoke.dyn_ref::<js_sys::Function>() {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(callback, 1_000);
+    }
     Ok(())
 }
 

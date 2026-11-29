@@ -13,17 +13,23 @@ impl Transcript {
         let mut out = String::new();
         let mut wrote_any = false;
 
-        if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(title) = title.map(single_line).filter(|t| !t.is_empty()) {
             let _ = writeln!(out, "# {title}");
         }
 
         for entry in &self.entries {
             match entry.role {
                 Role::User => {
+                    if entry.text.trim().is_empty() {
+                        continue;
+                    }
                     push_section(&mut out, "## User", &entry.text);
                     wrote_any = true;
                 }
                 Role::Agent => {
+                    if entry.text.trim().is_empty() {
+                        continue;
+                    }
                     push_section(&mut out, "## Agent", &entry.text);
                     wrote_any = true;
                 }
@@ -67,20 +73,11 @@ fn push_section(out: &mut String, heading: &str, body: &str) {
 
 fn push_tool_section(out: &mut String, entry: &Entry) {
     push_blank_line(out);
-    if entry.shell {
-        out.push_str("### Tool: Shell\n");
-        let command = entry.text.trim_end();
-        if !command.is_empty() {
-            out.push('\n');
-            push_fenced(out, "sh", command);
-        }
+    let heading = single_line(&entry.text);
+    if heading.is_empty() {
+        out.push_str("### Tool\n");
     } else {
-        let heading = entry.text.trim();
-        if heading.is_empty() {
-            out.push_str("### Tool\n");
-        } else {
-            let _ = writeln!(out, "### Tool: {heading}");
-        }
+        let _ = writeln!(out, "### Tool: {heading}");
     }
 
     if !entry.detail_blocks.is_empty() {
@@ -96,6 +93,10 @@ fn push_tool_section(out: &mut String, entry: &Entry) {
         out.push('\n');
         push_fenced(out, "", detail);
     }
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn push_detail_block(out: &mut String, block: &DetailBlock) {

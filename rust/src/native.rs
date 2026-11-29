@@ -397,13 +397,14 @@ fn local_effect(
             default_name,
             content,
         } => {
-            let target = resolve_export_path(app, path.as_deref(), &default_name);
+            let (base, explicit_file) = prepare_export_base(app, path.as_deref(), &default_name);
             let events = events.clone();
             std::thread::spawn(move || {
-                let result = write_export_file(&target, &content);
-                let event = match result {
-                    Ok(()) => Event::CommandStatus(format!("Exported to {}", target.display())),
-                    Err(error) => {
+                let event = match write_export_file(base, &default_name, explicit_file, &content) {
+                    Ok(written) => {
+                        Event::CommandStatus(format!("Exported to {}", written.display()))
+                    }
+                    Err((target, error)) => {
                         Event::Error(format!("Could not export to {}: {error}", target.display()))
                     }
                 };
@@ -416,13 +417,7 @@ fn local_effect(
         LocalEffect::Attach(path) => {
             app.event(Event::LoadingAttachment);
             let events = events.clone();
-            let path = if let Some(relative) = path.strip_prefix("~/")
-                && let Some(home) = env::var_os("HOME")
-            {
-                PathBuf::from(home).join(relative)
-            } else {
-                app.local_attachment_path(path.into())
-            };
+            let path = app.local_attachment_path(expand_home(&path));
             std::thread::spawn(move || {
                 let attachment = attachments::read_native(&path.to_string_lossy())
                     .map(Box::new)
@@ -433,24 +428,32 @@ fn local_effect(
     }
 }
 
-fn resolve_export_path(app: &App, explicit: Option<&str>, default_name: &str) -> PathBuf {
-    let base = match explicit {
-        Some(path) => {
-            let expanded = expand_home(path);
-            let path = app.local_attachment_path(expanded);
-            if path.is_dir() {
-                return unique_export_path(path.join(default_name));
+fn prepare_export_base(app: &App, explicit: Option<&str>, default_name: &str) -> (PathBuf, bool) {
+    match explicit {
+        Some(raw) => {
+            let trailing_dir = raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR);
+            let resolved = app.local_attachment_path(expand_home(raw));
+            if trailing_dir {
+                (resolved.join(default_name), false)
+            } else {
+                (resolved, true)
             }
-            return path;
         }
-        None => app.local_attachment_path(PathBuf::from(default_name)),
-    };
-    unique_export_path(base)
+        None => (
+            app.local_attachment_path(PathBuf::from(default_name)),
+            false,
+        ),
+    }
 }
 
 fn expand_home(path: &str) -> PathBuf {
-    if let Some(relative) = path.strip_prefix("~/")
-        && let Some(home) = env::var_os("HOME")
+    let home = || env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
+    if path == "~"
+        && let Some(home) = home()
+    {
+        PathBuf::from(home)
+    } else if let Some(relative) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+        && let Some(home) = home()
     {
         PathBuf::from(home).join(relative)
     } else {
@@ -458,37 +461,75 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-fn unique_export_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
+fn write_export_file(
+    base: PathBuf,
+    default_name: &str,
+    explicit_file: bool,
+    content: &str,
+) -> Result<PathBuf, (PathBuf, io::Error)> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    let (target, avoid_overwrite) = if explicit_file && base.is_dir() {
+        (base.join(default_name), true)
+    } else {
+        (base, !explicit_file)
+    };
+
+    if let Some(parent) = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return Err((target, error));
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = path
+
+    if !avoid_overwrite {
+        return fs::write(&target, content)
+            .map(|()| target.clone())
+            .map_err(|error| (target, error));
+    }
+
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let stem = target
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("hrns-conversation");
-    let ext = path.extension().and_then(|e| e.to_str());
-    for index in 2u32..=10_000 {
-        let name = match ext {
-            Some(ext) => format!("{stem}-{index}.{ext}"),
-            None => format!("{stem}-{index}"),
+    let ext = target.extension().and_then(|e| e.to_str());
+
+    for index in 1u32..=10_000 {
+        let candidate = if index == 1 {
+            target.clone()
+        } else {
+            let name = match ext {
+                Some(ext) => format!("{stem}-{index}.{ext}"),
+                None => format!("{stem}-{index}"),
+            };
+            parent.join(name)
         };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return candidate;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                return file
+                    .write_all(content.as_bytes())
+                    .map(|()| candidate.clone())
+                    .map_err(|error| (candidate, error));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err((candidate, error)),
         }
     }
-    path
-}
 
-fn write_export_file(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)
+    Err((
+        target,
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not find an unused export filename",
+        ),
+    ))
 }
 
 fn copy_to_clipboard(text: &str) -> io::Result<()> {
