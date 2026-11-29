@@ -33,6 +33,9 @@ impl App {
             self.paste_into_picker(text);
             return;
         }
+        if self.btw.is_some() {
+            return;
+        }
         self.draft.paste(text);
         self.refresh_completion();
     }
@@ -55,6 +58,13 @@ impl App {
     }
 
     pub fn pointer_scroll(&mut self, position: Position, rows: i32) -> bool {
+        if let Some(modal) = &mut self.btw {
+            if modal.area.contains(position) {
+                modal.transcript.scroll(rows);
+                return true;
+            }
+            return false;
+        }
         if self.picker.is_some()
             || self.providers.is_some()
             || !(self.transcript_area.contains(position)
@@ -83,7 +93,7 @@ impl App {
     }
 
     pub fn pointer_down(&mut self, position: Position) -> bool {
-        if self.picker.is_some() || self.providers.is_some() {
+        if self.picker.is_some() || self.providers.is_some() || self.btw.is_some() {
             return false;
         }
         if self.follow_area.is_some_and(|area| area.contains(position)) {
@@ -190,6 +200,10 @@ impl App {
         }
         if self.picker.is_some() {
             self.picker_key(key);
+            return;
+        }
+        if self.btw.is_some() {
+            self.btw_key(key);
             return;
         }
 

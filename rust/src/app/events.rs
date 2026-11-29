@@ -75,6 +75,7 @@ impl App {
                     self.transcript.show_details(self.preferences.show_details);
                 }
                 if session_changed {
+                    self.close_btw();
                     self.selected_provider = None;
                     if self.managed_sessions {
                         self.restore_session_input(&session);
@@ -269,6 +270,7 @@ impl App {
                     self.clear_queue_for_switch();
                 }
                 self.reasoning_tokens = None;
+                self.close_btw();
                 self.selected_provider = None;
                 self.loaded = true;
                 self.session = Some(session.clone());
@@ -295,7 +297,15 @@ impl App {
                 self.transcript
                     .push(Role::Error, format!("Could not fork session: {error}"));
             }
-            Event::BtwChunk { .. } | Event::BtwFinished { .. } | Event::BtwError { .. } => {}
+            Event::BtwChunk { request_id, text } => self.btw_chunk(request_id, text),
+            Event::BtwFinished {
+                request_id,
+                cancelled,
+            } => self.btw_finished(request_id, cancelled),
+            Event::BtwError {
+                request_id,
+                message,
+            } => self.btw_error(request_id, message),
             Event::Tool { id, display } => {
                 self.activity.push_back(format!(
                     "{} · {}",
@@ -347,6 +357,11 @@ impl App {
                 );
                 self.replay_plan = None;
                 self.providers = None;
+                if let Some(modal) = &mut self.btw
+                    && modal.streaming
+                {
+                    modal.fail("Disconnected from the agent".into());
+                }
                 if self.transcript.cancel_replay() {
                     self.transcript
                         .push(Role::Warning, "The session did not finish loading".into());
@@ -402,6 +417,7 @@ impl App {
                 self.provider_editor = false;
                 self.provider_routing = false;
                 self.providers = None;
+                self.btw = None;
                 self.selected_provider = None;
                 self.attachments_supported = false;
                 self.clear_queue_for_switch();

@@ -374,7 +374,8 @@ impl App {
             && self.approvals.is_empty()
             && self.elicitations.is_empty()
             && self.providers.is_none()
-            && self.picker.is_none();
+            && self.picker.is_none()
+            && self.btw.is_none();
         let border = if prompt_active {
             palette.accent
         } else {
@@ -477,6 +478,13 @@ impl App {
         }
         if !awaiting_input && let Some(picker) = &self.picker {
             self.draw_picker(frame, area, picker, &palette);
+        }
+        if !awaiting_input
+            && self.providers.is_none()
+            && self.picker.is_none()
+            && self.btw.is_some()
+        {
+            self.draw_btw(frame, area, &palette, animation_tick);
         }
     }
 

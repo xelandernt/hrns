@@ -1,5 +1,6 @@
 mod agents_actions;
 mod agents_view;
+mod btw;
 mod commands;
 mod completion;
 mod events;
@@ -339,6 +340,8 @@ pub struct App {
     selected_provider: Option<providers::Selected>,
     model_change_pending: bool,
     picker: Option<picker::Picker>,
+    btw: Option<btw::BtwModal>,
+    btw_request: u64,
     session_request: u64,
     preferences: Preferences,
     theme: String,
@@ -431,6 +434,8 @@ impl App {
             selected_provider: None,
             model_change_pending: false,
             picker: None,
+            btw: None,
+            btw_request: 0,
             session_request: 0,
             preferences,
             theme,
@@ -449,5 +454,6 @@ impl App {
     #[cfg(not(target_family = "wasm"))]
     pub fn animating_actions(&self) -> bool {
         self.transcript.animating_actions()
+            || self.btw.as_ref().is_some_and(|modal| modal.streaming)
     }
 }

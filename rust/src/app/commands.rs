@@ -471,6 +471,13 @@ impl App {
                     self.flush_queue();
                 }
             }
+            _ if command == "/btw"
+                && self.fork_supported
+                && self.agent_command("/btw").is_some() =>
+            {
+                self.draft.submit();
+                self.start_btw(arguments);
+            }
             _ if !is_local_command(command) => self.send_message(input),
             _ => self.transcript.push(
                 Role::Warning,
