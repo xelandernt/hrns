@@ -19,7 +19,7 @@ from hrns.shared.acp_mcp import McpOverAcpCaller, bind_caller
 
 from .._types import PrincipalT
 from .content import PromptContentBlock
-from .host import RegisteredAgent, Session, SessionBusyError
+from .host import RegisteredAgent, Session
 from .models import ModelChoice
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
 from .session import McpServers
@@ -375,7 +375,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 )
         except KeyError as exc:
             raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
-        except (ValueError, SessionBusyError) as exc:
+        except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         runtime = session._runtime
         try:

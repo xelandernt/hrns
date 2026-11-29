@@ -39,10 +39,6 @@ if TYPE_CHECKING:
     from .adapter import PydanticAIACPAgent
 
 
-class SessionBusyError(RuntimeError):
-    """Raised when an operation requires an idle session."""
-
-
 @dataclass(frozen=True)
 class TurnResult(Generic[OutputDataT]):
     stop_reason: schema.StopReason
@@ -403,12 +399,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             if stored is None:
                 raise KeyError(session_id)
             live = self._sessions.get(session_id)
-            if live is not None:
-                if live.execution_status() != "idle":
-                    raise SessionBusyError("Stop the running turn before forking this session")
-                snapshot = live._runtime.snapshot()
-            else:
-                snapshot = stored
+            snapshot = live._runtime.snapshot() if live is not None else stored
             new_id = uuid4().hex
             await self.store.create(new_id, cwd=workspace, principal=principal)
             try:
