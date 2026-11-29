@@ -15,8 +15,8 @@ use wasm_bindgen::{
 };
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    ClipboardEvent, Element, EventTarget, File, HtmlElement, HtmlInputElement, KeyboardEvent, Url,
-    WheelEvent, window,
+    Blob, BlobPropertyBag, ClipboardEvent, Element, EventTarget, File, HtmlAnchorElement,
+    HtmlElement, HtmlInputElement, KeyboardEvent, Url, WheelEvent, window,
 };
 use ws_stream_wasm::{WsErr, WsMessage, WsMeta};
 
@@ -472,6 +472,16 @@ fn bind_input(
                 };
                 match effect {
                     Some(LocalEffect::Copy(text)) => copy(&app, &text),
+                    Some(LocalEffect::Export {
+                        path,
+                        default_name,
+                        content,
+                    }) => download_export(
+                        &mut app.borrow_mut(),
+                        path.as_deref(),
+                        &default_name,
+                        &content,
+                    ),
                     Some(LocalEffect::Attach(path)) if path.is_empty() => input.click(),
                     Some(LocalEffect::Attach(_)) => app.borrow_mut().event(Event::Warning(
                         "Use /attach to open the browser file chooser".into(),
@@ -543,6 +553,60 @@ fn copy(app: &Rc<RefCell<App>>, text: &str) {
             ));
         }
     });
+}
+
+fn download_export(app: &mut App, path: Option<&str>, default_name: &str, content: &str) {
+    let filename = browser_export_filename(path, default_name);
+    match trigger_download(&filename, content) {
+        Ok(()) => app.event(Event::CommandStatus(format!("Exported to {filename}"))),
+        Err(error) => app.event(Event::Error(format!(
+            "Could not download {filename}: {error}"
+        ))),
+    }
+}
+
+fn browser_export_filename(path: Option<&str>, default_name: &str) -> String {
+    let Some(raw) = path.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default_name.to_owned();
+    };
+    let name = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..");
+    match name {
+        Some(name) if name.ends_with(".md") => name.to_owned(),
+        Some(name) => format!("{name}.md"),
+        None => default_name.to_owned(),
+    }
+}
+
+fn trigger_download(filename: &str, content: &str) -> Result<(), &'static str> {
+    let window = window().ok_or("browser window unavailable")?;
+    let document = window.document().ok_or("browser document unavailable")?;
+    let parts = js_sys::Array::of1(&JsValue::from_str(content));
+    let bag = BlobPropertyBag::new();
+    bag.set_type("text/markdown;charset=utf-8");
+    let blob = Blob::new_with_str_sequence_and_options(&parts, &bag)
+        .map_err(|_| "could not build markdown blob")?;
+    let url =
+        Url::create_object_url_with_blob(&blob).map_err(|_| "could not create download URL")?;
+    let anchor: HtmlAnchorElement = document
+        .create_element("a")
+        .map_err(|_| "could not create download link")?
+        .dyn_into()
+        .map_err(|_| "could not cast download link")?;
+    anchor.set_href(&url);
+    anchor.set_download(filename);
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&anchor);
+        anchor.click();
+        let _ = body.remove_child(&anchor);
+    } else {
+        anchor.click();
+    }
+    let _ = Url::revoke_object_url(&url);
+    Ok(())
 }
 
 fn bind_file_chooser(

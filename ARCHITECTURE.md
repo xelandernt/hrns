@@ -79,6 +79,13 @@ advertises embedded context. The native frontend reads the supplied path away
 from the event loop. The browser opens its file chooser, and the prompt carries
 the chosen content rather than a path to the browser device.
 
+The shared `/export [path]` command serializes the current transcript (user
+prompts, agent responses, full reasoning blocks, and tool calls with full
+details and diffs) as Markdown. The native frontend writes the file away from
+the event loop (auto-naming a non-colliding `.md` file when no path is given)
+and reports the written path in the command status bar. The browser triggers a
+`.md` Blob download with the chosen or auto-generated filename.
+
 Native advertises `clientCapabilities` from one mode: `off` offers nothing,
 `read` serves `fs/read_text_file`, and `all` also serves writes and the
 `terminal/*` lifecycle. Elicitation form support is always advertised on both
