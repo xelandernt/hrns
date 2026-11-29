@@ -221,6 +221,7 @@ struct SessionRunner<'a> {
     elicitations: FuturesUnordered<ElicitationFuture>,
     mcp_jobs: FuturesUnordered<McpJobFuture>,
     btw: Option<btw::ActiveBtw>,
+    btw_active_request: Option<u64>,
     btw_start_cancel: Option<oneshot::Sender<()>>,
     btw_starts: FuturesUnordered<btw::BtwStartFuture>,
     btw_cleanups: FuturesUnordered<btw::BtwCleanupFuture>,
@@ -407,6 +408,7 @@ async fn run_connection(
         elicitations: FuturesUnordered::new(),
         mcp_jobs: FuturesUnordered::new(),
         btw: None,
+        btw_active_request: None,
         btw_start_cancel: None,
         btw_starts: FuturesUnordered::new(),
         btw_cleanups: FuturesUnordered::new(),
@@ -567,6 +569,7 @@ impl SessionRunner<'_> {
 
     async fn run(&mut self, actions: &mut Actions) -> Result<(), Error> {
         let connection = self.session.connection().clone();
+        let mut peer_closed = false;
         loop {
             select_biased! {
                 permission = next_or_pending(&mut self.permissions).fuse() => {
@@ -589,10 +592,30 @@ impl SessionRunner<'_> {
                     if let Some(outcome) = started {
                         match outcome {
                             btw::BtwStartOutcome::Started(active) => {
-                                self.btw = Some(*active);
+                                if self.btw_active_request == Some(active.request_id) {
+                                    if let Some(previous) = self.btw.replace(*active) {
+                                        self.btw_cleanups.push(btw::spawn_btw_cleanup(
+                                            previous,
+                                            connection.clone(),
+                                            &self.features,
+                                            true,
+                                        ));
+                                    }
+                                } else {
+                                    // Request was cancelled or superseded while fork was in flight.
+                                    self.btw_cleanups.push(btw::spawn_btw_cleanup(
+                                        *active,
+                                        connection.clone(),
+                                        &self.features,
+                                        true,
+                                    ));
+                                }
                             }
                             btw::BtwStartOutcome::Failed { request_id, message } => {
-                                self.send_event(Event::BtwError { request_id, message });
+                                if self.btw_active_request == Some(request_id) {
+                                    self.btw_active_request = None;
+                                    self.send_event(Event::BtwError { request_id, message });
+                                }
                             }
                             btw::BtwStartOutcome::Cancelled => {}
                         }
@@ -610,10 +633,16 @@ impl SessionRunner<'_> {
                                 &mut self.btw_cleanups,
                             )
                             .await?;
+                            if self.btw.is_none() {
+                                self.btw_active_request = None;
+                            }
                         }
                         Err(error) => {
                             if let Some(active) = self.btw.take() {
                                 let request_id = active.request_id;
+                                if self.btw_active_request == Some(request_id) {
+                                    self.btw_active_request = None;
+                                }
                                 self.btw_cleanups.push(btw::spawn_btw_cleanup(
                                     active,
                                     connection.clone(),
@@ -635,9 +664,13 @@ impl SessionRunner<'_> {
                 update = self.session.read_update().fuse() => {
                     self.handle_update(update?).await?;
                 }
-                _ = connection.incoming_closed().fuse() => break,
+                _ = connection.incoming_closed().fuse() => {
+                    peer_closed = true;
+                    break;
+                }
             }
         }
+        self.btw_active_request = None;
         btw::cancel_active_btw(
             &mut self.btw,
             &mut self.btw_start_cancel,
@@ -645,6 +678,29 @@ impl SessionRunner<'_> {
             &self.features,
             &mut self.btw_cleanups,
         );
+        if !peer_closed {
+            self.drain_btw_cleanups(&connection).await;
+        }
         Ok(())
+    }
+
+    async fn drain_btw_cleanups(&mut self, connection: &ConnectionTo<Agent>) {
+        let drain = async {
+            while let Some(outcome) = self.btw_starts.next().await {
+                if let btw::BtwStartOutcome::Started(active) = outcome {
+                    self.btw_cleanups.push(btw::spawn_btw_cleanup(
+                        *active,
+                        connection.clone(),
+                        &self.features,
+                        true,
+                    ));
+                }
+            }
+            while self.btw_cleanups.next().await.is_some() {}
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+        #[cfg(target_family = "wasm")]
+        drain.await;
     }
 }

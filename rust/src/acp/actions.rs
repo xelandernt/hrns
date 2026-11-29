@@ -88,6 +88,7 @@ impl SessionRunner<'_> {
                 question,
             } => self.handle_ask_btw(request_id, question),
             Action::CancelBtw => {
+                self.btw_active_request = None;
                 let connection = self.session.connection().clone();
                 cancel_active_btw(
                     &mut self.btw,
@@ -284,6 +285,15 @@ impl SessionRunner<'_> {
         match send_fork_request(self.session.connection(), request).await {
             Ok((handle, response)) => {
                 let session_id = response.session_id.to_string();
+                let previous_connection = self.session.connection().clone();
+                self.btw_active_request = None;
+                cancel_active_btw(
+                    &mut self.btw,
+                    &mut self.btw_start_cancel,
+                    &previous_connection,
+                    &self.features,
+                    &mut self.btw_cleanups,
+                );
                 self.session = handle;
                 self.tools.clear();
                 self.permissions.clear();
@@ -329,6 +339,7 @@ impl SessionRunner<'_> {
             return;
         }
         let connection = self.session.connection().clone();
+        self.btw_active_request = Some(request_id);
         cancel_active_btw(
             &mut self.btw,
             &mut self.btw_start_cancel,
