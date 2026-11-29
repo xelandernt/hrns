@@ -441,6 +441,7 @@ impl App {
             request,
             selected: 0,
             detail_scroll: 0,
+            preview_cache: None,
         });
     }
 

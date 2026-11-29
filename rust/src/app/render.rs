@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{App, MCP_CONSENT_CHOICES, ScrollBar, SuggestionKind, is_local_command, slash_command};
 use crate::theme::Palette;
 use crate::transcript::{wrap, wrap_up_to};
+pub(in crate::app) use overlays::approval_preview_lines;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use overlays::draw_choice_list;
 use overlays::{draw_approval, draw_mcp_consent, elicitation_lines, question_hint};
@@ -62,19 +63,18 @@ impl App {
             let available = usize::from(area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS));
             (2 + MCP_CONSENT_CHOICES.len() + wrap(details, width).len()).min(available) as u16
         });
-        let approval_height =
-            self.approvals
-                .front()
-                .filter(|_| approval_active)
-                .map_or(0, |pending| {
-                    let width = usize::from(area.inner(gutter).width.saturating_sub(4).max(1));
-                    let request = &pending.request;
-                    let details =
-                        wrap(&request.title, width).len() + wrap(&request.detail, width).len();
-                    (3 + details.min(8) + request.options.len().min(9)).min(usize::from(
-                        area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS),
-                    )) as u16
-                });
+        let approval_height = self
+            .approvals
+            .front_mut()
+            .filter(|_| approval_active)
+            .map_or(0, |pending| {
+                let width = usize::from(area.inner(gutter).width.saturating_sub(4).max(1));
+                let details = pending.preview_lines(width, &palette).len();
+                let options = pending.request.options.len().min(9);
+                (3 + details.min(8) + options).min(usize::from(
+                    area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS),
+                )) as u16
+            });
         let follow_height = u16::from(!self.transcript.following());
         let question_limit = area
             .height

@@ -58,42 +58,12 @@ pub(super) fn draw_mcp_consent(
     draw_choice_list(frame, choices, options, Some(pending.selected), palette);
 }
 
-pub(super) fn draw_approval(
-    frame: &mut Frame,
-    area: Rect,
-    pending: &mut PendingApproval,
+pub(in crate::app) fn approval_preview_lines(
+    request: &crate::acp::PermissionRequest,
+    width: usize,
     palette: &Palette,
-) {
-    let request = &pending.request;
-    let title = request.kind.map_or_else(
-        || " Approval ".into(),
-        |kind| format!(" Approval · {} ", kind_label(kind)),
-    );
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(palette.warning))
-        .style(Style::default().bg(palette.surface))
-        .title(title)
-        .title_style(Style::default().fg(palette.warning).bold())
-        .padding(ratatui::widgets::Padding::horizontal(1));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.is_empty() {
-        return;
-    }
-    let hint_height = u16::from(inner.height >= 3);
-    let list_height = request.options.len().min(usize::from(
-        inner
-            .height
-            .saturating_sub(hint_height + u16::from(inner.height >= 2)),
-    )) as u16;
-    let [preview, choices, hint] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(list_height),
-        Constraint::Length(hint_height),
-    ])
-    .areas(inner);
-    let width = usize::from(preview.width.max(1));
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
     let mut details: Vec<Line<'static>> = wrap(&request.title, width)
         .into_iter()
         .map(|range| {
@@ -121,25 +91,72 @@ pub(super) fn draw_approval(
                 .map(|range| Line::from(request.detail[range].to_owned()).fg(palette.muted)),
         );
     }
+    details
+}
+
+pub(super) fn draw_approval(
+    frame: &mut Frame,
+    area: Rect,
+    pending: &mut PendingApproval,
+    palette: &Palette,
+) {
+    let title = pending.request.kind.map_or_else(
+        || " Approval ".into(),
+        |kind| format!(" Approval · {} ", kind_label(kind)),
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.warning))
+        .style(Style::default().bg(palette.surface))
+        .title(title)
+        .title_style(Style::default().fg(palette.warning).bold())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let hint_height = u16::from(inner.height >= 3);
+    let list_height = pending.request.options.len().min(usize::from(
+        inner
+            .height
+            .saturating_sub(hint_height + u16::from(inner.height >= 2)),
+    )) as u16;
+    let [preview, choices, hint] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(list_height),
+        Constraint::Length(hint_height),
+    ])
+    .areas(inner);
+    let width = usize::from(preview.width.max(1));
+    let total_details = pending.preview_lines(width, palette).len();
     pending.detail_scroll = pending
         .detail_scroll
-        .min(details.len().saturating_sub(usize::from(preview.height)));
-    let visible = details
-        .into_iter()
-        .skip(pending.detail_scroll)
+        .min(total_details.saturating_sub(usize::from(preview.height)));
+    let scroll = pending.detail_scroll;
+    let visible = pending
+        .preview_lines(width, palette)
+        .iter()
+        .skip(scroll)
         .take(usize::from(preview.height))
+        .cloned()
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(visible), preview);
 
-    let options = request.options.iter().enumerate().map(|(index, option)| {
-        let name = option.name.lines().next().unwrap_or_default();
-        if index < 9 {
-            Line::from(format!("{}. {name}", index + 1))
-        } else {
-            Line::from(format!("   {name}"))
-        }
-    });
-    let selected = (!request.options.is_empty()).then_some(pending.selected);
+    let options = pending
+        .request
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let name = option.name.lines().next().unwrap_or_default();
+            if index < 9 {
+                Line::from(format!("{}. {name}", index + 1))
+            } else {
+                Line::from(format!("   {name}"))
+            }
+        });
+    let selected = (!pending.request.options.is_empty()).then_some(pending.selected);
     draw_choice_list(frame, choices, options, selected, palette);
     frame.render_widget(
         Paragraph::new("↑/↓ move · Enter choose · Esc cancel").fg(palette.muted),

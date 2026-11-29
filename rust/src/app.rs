@@ -165,6 +165,38 @@ struct PendingApproval {
     request: PermissionRequest,
     selected: usize,
     detail_scroll: usize,
+    preview_cache: Option<ApprovalPreviewCache>,
+}
+
+struct ApprovalPreviewCache {
+    width: usize,
+    is_light: bool,
+    lines: Vec<ratatui::text::Line<'static>>,
+}
+
+impl PendingApproval {
+    fn preview_lines(
+        &mut self,
+        width: usize,
+        palette: &crate::theme::Palette,
+    ) -> &[ratatui::text::Line<'static>] {
+        let width = width.max(1);
+        let stale = self
+            .preview_cache
+            .as_ref()
+            .is_none_or(|cache| cache.width != width || cache.is_light != palette.is_light);
+        if stale {
+            let lines = crate::app::render::approval_preview_lines(&self.request, width, palette);
+            self.preview_cache = Some(ApprovalPreviewCache {
+                width,
+                is_light: palette.is_light,
+                lines,
+            });
+        }
+        self.preview_cache
+            .as_ref()
+            .map_or(&[], |cache| cache.lines.as_slice())
+    }
 }
 
 #[derive(Default)]
