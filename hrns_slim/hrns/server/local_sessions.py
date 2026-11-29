@@ -18,7 +18,7 @@ from .acp.store import (
     SessionSummary,
     StoredSession,
     _cursor_offset,
-    title_from_updates,
+    session_title,
 )
 
 _SESSION = TypeAdapter(StoredSession)
@@ -212,7 +212,7 @@ class LocalSessionStore:
         await asyncio.to_thread(self._write, session_id, session, False)
 
     def _write(self, session_id: str, session: StoredSession, create: bool) -> None:
-        title = title_from_updates(session.updates)
+        title = session_title(session)
         updated = datetime.now(UTC).isoformat()
         payload = _SESSION.dump_json(session)
         with self._connect() as db:

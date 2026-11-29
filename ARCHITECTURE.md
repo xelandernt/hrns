@@ -393,7 +393,8 @@ session-scoped requests. Provider methods and extension requests use the SDK's
 untyped message type because the stable schema does not expose them.
 
 The built-in server supplies session titles through `session_info_update` and
-advertises capability-declared slash commands through `available_commands_update`.
+advertises built-in (`/rename`) and capability-declared slash commands through
+`available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
 marker; local TUI commands always win on name collision, and `/agent <name>` lists
@@ -906,18 +907,28 @@ that session does not have.
 
 ## Session titles
 
-A session's name is derived, never stored separately: `title_from_updates` takes the first
-user text in its transcript, collapses its whitespace, and truncates it to 80 characters.
-`session/list` reports that derivation for stored sessions, and the runtime announces the
-same one with `session/update` `session_info_update` once a turn commits, so a client's
-session list and its status band cannot disagree about what a session is called. A session
-whose transcript holds no user text — before the first prompt, or one that carried only
-attachments — is untitled in both places rather than named after its id.
+A session's name is either an explicit title stored in `StoredSession.title` (set via the
+built-in `/rename <title>` ACP slash command) or derived by `title_from_updates`, which
+takes the first user text in its transcript, collapses whitespace, and truncates it to 80
+characters. Both explicit and derived titles use the same `normalize_title` normalization
+(whitespace collapsed, truncated to 80 characters). `session_title(session)` resolves the
+effective title, giving `StoredSession.title` precedence so later turns never overwrite a
+user-chosen name. `session/list` reports that title for stored sessions, and the runtime
+announces the same one with `session/update` `session_info_update` when renamed or once a
+turn commits, so a client's session list and its status band cannot disagree about what a
+session is called. A session with neither an explicit title nor user text — before the first
+prompt, or one that carried only attachments — is untitled in both places rather than named
+after its id.
 
-Like the usage gauge, the title is sent to the connection and not recorded in the
-transcript: it is a function of the transcript, so a restoring runtime derives it again and
-re-announces it right after the replay `session/load` and reconnects perform. A title that
-has not changed is not repeated on later turns.
+`/rename <title>` is advertised automatically by `SessionRuntime` via standard ACP
+`available_commands_update` (strictly standard ACP v1, with no custom extension methods or
+`_meta` fields; a capability defining its own `rename` command takes precedence). Running
+`/rename <title>` on the active session persists `StoredSession.title`, emits
+`session_info_update` when changed, and sends a live-only confirmation (or usage text on
+blank input) without appending the command or confirmation to the persisted transcript or
+model history. `session/load`, reconnects, and `session/fork` restore and re-announce the
+title from `StoredSession.title` (or `title_from_updates` when unset). A title that has not
+changed is not repeated on later turns.
 
 ## Connection identity in the TUI
 

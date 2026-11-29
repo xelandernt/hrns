@@ -184,11 +184,14 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.PromptResponse:
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
-            await session._runtime._ensure_model_ready(session._runtime.state.model)
-            session._runtime.check_prompt_setup()
-            handle = await session._accept(prompt, self._conn, steer=True)
+            is_builtin = session._runtime.match_builtin_command(prompt) is not None
+            if not is_builtin:
+                await session._runtime._ensure_model_ready(session._runtime.state.model)
+                session._runtime.check_prompt_setup()
+            handle = await session._accept(prompt, self._conn, steer=not is_builtin)
         try:
-            result = await handle.result()
+            with _store_errors():
+                result = await handle.result()
         except ModelConnectionError as exc:
             _logger.warning(
                 "Model provider connection failed for session %s", session_id, exc_info=True

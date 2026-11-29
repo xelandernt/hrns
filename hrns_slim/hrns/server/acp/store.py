@@ -52,6 +52,8 @@ class StoredSession:
     todos: tuple[TodoItem, ...] = ()
     #: Skill ids a person invoked in this session, so ``session/load`` restores them.
     skills: tuple[str, ...] = ()
+    #: Explicit user-set session title, taking precedence over ``title_from_updates``.
+    title: str | None = None
 
 
 class SessionStoreError(RuntimeError):
@@ -116,6 +118,12 @@ class DeletableSessionStore(SessionStore[PrincipalT_contra], Protocol[PrincipalT
 _PAGE_SIZE = 100
 
 
+def normalize_title(text: str) -> str | None:
+    """Collapse whitespace in a title and return ``None`` when blank."""
+    title = " ".join(text.split())
+    return title[:80] if title else None
+
+
 def title_from_updates(updates: Sequence[object]) -> str | None:
     """Derive a session title from the first user text in its transcript."""
     for update in updates:
@@ -123,10 +131,15 @@ def title_from_updates(updates: Sequence[object]) -> str | None:
             continue
         content = update.content
         if isinstance(content, schema.TextContentBlock):
-            title = " ".join(content.text.split())
+            title = normalize_title(content.text)
             if title:
-                return title[:80]
+                return title
     return None
+
+
+def session_title(session: StoredSession) -> str | None:
+    """Return a session's explicit title when set, otherwise derive one from its transcript."""
+    return session.title or title_from_updates(session.updates)
 
 
 def _cursor_offset(cursor: str | None) -> int:
@@ -156,8 +169,7 @@ class InMemorySessionStore(
         self._summaries[session_id] = SessionSummary(
             session_id=session_id,
             cwd=session.cwd,
-            title=title_from_updates(session.updates)
-            or (previous.title if previous is not None else None),
+            title=session_title(session) or (previous.title if previous is not None else None),
             updated_at=datetime.now(UTC),
         )
 

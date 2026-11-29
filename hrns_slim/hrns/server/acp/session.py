@@ -176,6 +176,8 @@ class SessionState(Generic[AgentDepsT]):
     invoked_skills: set[str] = field(default_factory=set[str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])
+    # Explicit user-set session title (from ``/rename``); ``None`` falls back to the first prompt.
+    title: str | None = None
     # Session-cumulative spend in USD, as priced by genai-prices across turns. ``None``
     # until a turn is priced, so "unpriced" stays distinct from a genuine zero.
     cost: Decimal | None = None

@@ -135,6 +135,7 @@ from .session import (
 from .store import (
     SessionPersistence,
     StoredSession,
+    normalize_title,
     title_from_updates,
 )
 from .toolsets import AttachmentToolset
@@ -211,7 +212,7 @@ class SessionRuntime(
         self._mcp_caller: McpOverAcpCaller | None = None
         self._mcp_channel: AcpChannel | None = None
         self._state: SessionState[AgentDepsT] | None = None
-        #: The session title the attached client has been told, derived from the transcript.
+        #: The session title the attached client has been told (explicit or derived).
         self._title: str | None = None
         #: The last usage gauge sent, so a turn that changes nothing does not repeat it.
         self._usage_update: schema.UsageUpdate | schema.SessionInfoUpdate | None = None
@@ -221,13 +222,29 @@ class SessionRuntime(
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.compaction is not None
 
+    def _builtin_slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
+        return (
+            SlashCommand[AgentDepsT](
+                name="rename",
+                description="Rename the current session",
+                input_hint="new title",
+            ),
+        )
+
     def _slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
         extra = (
             self._state.config.capabilities
             if self._state is not None and self._state.config.capabilities
             else ()
         )
-        return find_slash_commands(self._agent, extra)
+        commands = find_slash_commands(self._agent, extra)
+        seen = {command.name.lower() for command in commands}
+        builtins = tuple(
+            command
+            for command in self._builtin_slash_commands()
+            if command.name.lower() not in seen
+        )
+        return (*commands, *builtins)
 
     def _replayable_update(self, update: SessionUpdate) -> SessionUpdate | None:
         """Translate persisted compaction updates for clients without compaction support."""
@@ -292,8 +309,9 @@ class SessionRuntime(
             permission_mode=stored.permission_mode,
             todos=TodoStore(items=stored.todos),
             invoked_skills=set(stored.skills),
+            title=stored.title,
         )
-        self._title = title_from_updates(self.state.transcript)
+        self._title = self.state.title or title_from_updates(self.state.transcript)
         model_changed = self._reconcile_model(self.state)
         settings_changed = self._reconcile_setting_selections(self.state)
         permissions_changed = self._reconcile_permission_mode(self.state)
@@ -313,6 +331,7 @@ class SessionRuntime(
             permission_mode=state.permission_mode,
             todos=state.todos.items,
             skills=tuple(sorted(state.invoked_skills)),
+            title=state.title,
         )
 
     def snapshot(self) -> StoredSession:
@@ -559,6 +578,65 @@ class SessionRuntime(
             else:
                 await self._send_update(turn, update)
 
+    def match_builtin_command(self, prompt: Sequence[PromptContentBlock]) -> tuple[str, str] | None:
+        """Return ``(name, arguments)`` if ``prompt`` invokes a built-in slash command."""
+        matched = self._find_slash_command(prompt)
+        if matched is None or matched[0].handler is not None:
+            return None
+        name = matched[0].name.lower()
+        if any(command.name.lower() == name for command in self._builtin_slash_commands()):
+            return name, matched[1]
+        return None
+
+    async def _handle_rename_command(
+        self,
+        state: SessionState[AgentDepsT],
+        prompt: Sequence[PromptContentBlock],
+        arguments: str,
+    ) -> schema.PromptResponse:
+        if not (self._conn is self.prompt_origin and self.prompt_origin is not None):
+            for block in prompt:
+                await self._deliver_update(updates.update_user_message(block))
+        title = normalize_title(arguments)
+        if title is None:
+            current = state.title or self._title
+            message = (
+                f'Current session title: "{current}". Use /rename <title> to change it.'
+                if current
+                else "Use /rename <title> to name this session."
+            )
+            await self._deliver_text(message)
+            return schema.PromptResponse(stop_reason="end_turn")
+
+        previous_title = state.title
+        state.title = title
+        save = asyncio.create_task(self._save(state))
+        cancelled = False
+        try:
+            await asyncio.shield(save)
+        except asyncio.CancelledError:
+            cancelled = True
+            try:
+                await save
+            except Exception:
+                state.title = previous_title
+                raise
+        except Exception:
+            state.title = previous_title
+            raise
+        if self._title != title:
+            self._title = title
+            await self._deliver_update(schema.SessionInfoUpdate(title=title))
+        if cancelled:
+            raise asyncio.CancelledError
+        await self._deliver_text(f'Renamed session to "{title}".')
+        return schema.PromptResponse(stop_reason="end_turn")
+
+    async def _deliver_text(self, text: str) -> None:
+        """Deliver a live-only agent message without recording it in the transcript."""
+        for chunk in chunk_text(text):
+            await self._deliver_update(updates.update_agent_message_text(chunk))
+
     async def _dispatch_slash_command(
         self,
         state: SessionState[AgentDepsT],
@@ -639,6 +717,12 @@ class SessionRuntime(
         return None, None
 
     async def execute(self, prompt: list[PromptContentBlock]) -> schema.PromptResponse:
+        builtin = self.match_builtin_command(prompt)
+        if builtin is not None and builtin[0] == "rename":
+            try:
+                return await self._handle_rename_command(self.state, prompt, builtin[1])
+            except (asyncio.CancelledError, _TurnCancelled):
+                return schema.PromptResponse(stop_reason="cancelled")
         try:
             return await self._run_turn(self.state, prompt, prompt_blocks_to_user_content(prompt))
         except _TurnCancelled:
@@ -913,14 +997,14 @@ class SessionRuntime(
             raise
 
     async def _announce_title(self, state: SessionState[AgentDepsT]) -> None:
-        """Name the session from its first user text, the same way ``session/list`` does.
+        """Name the session from its explicit title or first user text, matching ``session/list``.
 
         A client that only sees ``session/list`` for stored sessions would otherwise keep
         showing the session id in its status band while the list shows a title. The update
-        is not recorded in the transcript: the title is a function of it, so a fresh
-        runtime derives the same name when it restores and announces it on attach.
+        is not recorded in the transcript: the title is stored on the session (or derived
+        from the transcript), so a fresh runtime restores and announces it on attach.
         """
-        title = title_from_updates(state.transcript)
+        title = state.title or title_from_updates(state.transcript)
         if title is None or title == self._title:
             return
         self._title = title

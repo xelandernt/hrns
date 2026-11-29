@@ -86,7 +86,7 @@ The adapter calls these methods on the connected client:
 
 | Method | Sent when |
 | --- | --- |
-| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), `available_commands_update` (from capabilities implementing `SupportsSlashCommands`), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
+| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), `available_commands_update` (built-in `/rename` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
 | `session/request_permission` | A tool call that is `unapproved` (see [approval](capabilities.md#approval)) needs a decision; one request per batch for `apply_changes` |
 | `fs/read_text_file` | Only when the agent uses `AcpFileSystemToolset` / `acp_filesystem`, and the client advertises `fs.readTextFile` |
 | `fs/write_text_file` | Same, when the client also advertises `fs.writeTextFile`; otherwise writes fall back to a local `FileSystem` bounded by the session `cwd` |
@@ -153,7 +153,15 @@ The adapter advertises them when a
   `permission_modes=()` to disable the option or pass a subset containing `"ask"` to restrict
   it.
 
-## Capability slash commands and compaction
+## Built-in and capability slash commands
+
+Every `hrns.server.acp` session advertises the built-in `/rename <title>` slash command via
+`available_commands_update` (unless overridden by a capability). Sending `/rename <title>`
+through `session/prompt` persists an explicit title on the active session (`StoredSession.title`),
+emits a standard `session_info_update` with the new title, and replies with a live confirmation
+without recording the command in the persisted transcript or model history. Subsequent turns
+keep the explicit title rather than overwriting it with `title_from_updates`, and `session/list`,
+`session/load`, and `session/fork` preserve it.
 
 Capabilities attached to an agent (or to per-session `AcpSessionConfig.capabilities`)
 can implement `SupportsSlashCommands` (or use `SlashCommands`) to advertise ACP slash
