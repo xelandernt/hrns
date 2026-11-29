@@ -39,11 +39,7 @@ impl Transcript {
                     push_tool_section(&mut out, entry);
                     wrote_any = true;
                 }
-                Role::Compaction
-                | Role::Command(_)
-                | Role::Note
-                | Role::Warning
-                | Role::Error => {}
+                Role::Compaction | Role::Command(_) | Role::Note | Role::Warning | Role::Error => {}
             }
         }
 

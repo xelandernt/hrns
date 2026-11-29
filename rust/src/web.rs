@@ -205,7 +205,7 @@ fn apply_effect(app: &mut App, requests: &mpsc::UnboundedSender<Connection>, eff
             let _ = requests.unbounded_send(Connection::Switch(target));
         }
         LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
-        LocalEffect::Copy(_) | LocalEffect::Attach(_) => {}
+        LocalEffect::Copy(_) | LocalEffect::Export { .. } | LocalEffect::Attach(_) => {}
     }
 }
 

@@ -35,7 +35,8 @@ impl App {
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
-                    "Transcript  /details · /thoughts · /find <text> · /copy · /todo".to_owned(),
+                    "Transcript  /details · /thoughts · /find <text> · /copy · /export [path] · /todo"
+                        .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /yolo · /theme · /sidebar".to_owned(),
                     "Agent  /skills · /subagents · /agent <command>".to_owned(),
@@ -395,6 +396,27 @@ impl App {
                     self.command_status = Some("No completed response to copy".into());
                 }
             }
+            command if command == "/export" || command.starts_with("/export ") => {
+                self.draft.submit();
+                let path = command["/export".len()..].trim();
+                let path = (!path.is_empty()).then(|| path.to_owned());
+                if let Some(content) = self
+                    .transcript
+                    .export_markdown(self.session_title.as_deref())
+                {
+                    let default_name = default_export_filename(
+                        self.session_title.as_deref(),
+                        self.session.as_deref(),
+                    );
+                    self.local_effect = Some(LocalEffect::Export {
+                        path,
+                        default_name,
+                        content,
+                    });
+                } else {
+                    self.command_status = Some("No conversation to export".into());
+                }
+            }
             text if text.starts_with("/find ") => {
                 self.draft.submit();
                 if !self.transcript.find(text["/find ".len()..].trim()) {
@@ -622,6 +644,37 @@ impl App {
 
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
+}
+
+fn default_export_filename(title: Option<&str>, session: Option<&str>) -> String {
+    let slug = title
+        .and_then(slugify)
+        .or_else(|| session.and_then(slugify));
+    match slug {
+        Some(slug) => format!("hrns-{slug}.md"),
+        None => "hrns-conversation.md".to_owned(),
+    }
+}
+
+fn slugify(text: &str) -> Option<String> {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in text.chars() {
+        if slug.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    (!slug.is_empty()).then_some(slug)
 }
 
 fn parse_on_off(value: &str) -> Option<bool> {

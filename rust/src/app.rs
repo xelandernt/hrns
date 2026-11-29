@@ -42,6 +42,11 @@ use completion::{is_local_command, slash_command};
 
 pub enum LocalEffect {
     Copy(String),
+    Export {
+        path: Option<String>,
+        default_name: String,
+        content: String,
+    },
     Attach(String),
     Reconnect,
     Switch(SessionTarget),
@@ -244,6 +249,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/todo", "Show the current plan"),
     ("/find", "Find transcript text"),
     ("/copy", "Copy the latest reply"),
+    ("/export", "Export the conversation as Markdown"),
     ("/connect", "Connect to an ACP endpoint"),
     ("/reconnect", "Reconnect the transport"),
     ("/queue", "Queue a follow-up"),

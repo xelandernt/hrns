@@ -392,6 +392,24 @@ fn local_effect(
                 )));
             }
         }
+        LocalEffect::Export {
+            path,
+            default_name,
+            content,
+        } => {
+            let target = resolve_export_path(app, path.as_deref(), &default_name);
+            let events = events.clone();
+            std::thread::spawn(move || {
+                let result = write_export_file(&target, &content);
+                let event = match result {
+                    Ok(()) => Event::CommandStatus(format!("Exported to {}", target.display())),
+                    Err(error) => {
+                        Event::Error(format!("Could not export to {}: {error}", target.display()))
+                    }
+                };
+                let _ = events.unbounded_send(event);
+            });
+        }
         LocalEffect::Attach(path) if path.is_empty() => {
             app.event(Event::Warning("Use /attach <path> to select a file".into()));
         }
@@ -413,6 +431,64 @@ fn local_effect(
             });
         }
     }
+}
+
+fn resolve_export_path(app: &App, explicit: Option<&str>, default_name: &str) -> PathBuf {
+    let base = match explicit {
+        Some(path) => {
+            let expanded = expand_home(path);
+            let path = app.local_attachment_path(expanded);
+            if path.is_dir() {
+                return unique_export_path(path.join(default_name));
+            }
+            return path;
+        }
+        None => app.local_attachment_path(PathBuf::from(default_name)),
+    };
+    unique_export_path(base)
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(relative) = path.strip_prefix("~/")
+        && let Some(home) = env::var_os("HOME")
+    {
+        PathBuf::from(home).join(relative)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn unique_export_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hrns-conversation");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for index in 2u32..=10_000 {
+        let name = match ext {
+            Some(ext) => format!("{stem}-{index}.{ext}"),
+            None => format!("{stem}-{index}"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path
+}
+
+fn write_export_file(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
 }
 
 fn copy_to_clipboard(text: &str) -> io::Result<()> {
