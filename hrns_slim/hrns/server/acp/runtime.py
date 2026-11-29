@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Sequence
+from dataclasses import replace
 from decimal import Decimal
 from inspect import isawaitable
 from typing import Generic
@@ -25,7 +26,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import AbstractAgent, ModelRequestNode
-from pydantic_ai.capabilities import AgentNode, Hooks
+from pydantic_ai.capabilities import AgentNode, CapabilityOrdering, Hooks
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -49,6 +50,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
     repair_messages,
 )
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.output import OutputDataT, OutputSpec
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.settings import merge_model_settings
@@ -152,6 +154,13 @@ __all__ = [
 
 _logger = logging.getLogger(__name__)
 
+_BTW_PROMPT_PREFIX = (
+    "The user is asking a quick, one-shot side question grounded in the conversation so far. "
+    "Answer directly and concisely from the existing context without calling tools or taking "
+    "actions. Do not continue or execute work from the main conversation.\n\n"
+    "Side question:\n"
+)
+
 
 class SessionRuntime(
     _SessionConfigMixin[AgentDepsT, OutputDataT],
@@ -224,6 +233,11 @@ class SessionRuntime(
 
     def _builtin_slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
         return (
+            SlashCommand[AgentDepsT](
+                name="btw",
+                description="Ask a quick, tool-free side question using session context",
+                input_hint="question",
+            ),
             SlashCommand[AgentDepsT](
                 name="rename",
                 description="Rename the current session",
@@ -632,6 +646,80 @@ class SessionRuntime(
         await self._deliver_text(f'Renamed session to "{title}".')
         return schema.PromptResponse(stop_reason="end_turn")
 
+    async def _handle_btw_command(
+        self,
+        state: SessionState[AgentDepsT],
+        prompt: Sequence[PromptContentBlock],
+        arguments: str,
+    ) -> schema.PromptResponse:
+        if not (self._conn is self.prompt_origin and self.prompt_origin is not None):
+            for block in prompt:
+                await self._deliver_update(updates.update_user_message(block))
+        question = arguments.strip()
+        if not question:
+            await self._deliver_text("Use /btw <question> to ask a side question.")
+            return schema.PromptResponse(stop_reason="end_turn")
+
+        await self._ensure_model_ready(state.model)
+        resolved_model = self._resolve_run_model(state.model)
+        config = state.config
+        # Snapshot committed history without mutating state.history or state.transcript.
+        history = list(state.history)
+        run_input = f"{_BTW_PROMPT_PREFIX}{question}"
+
+        async def strip_tools(
+            _ctx: RunContext[AgentDepsT], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            params = replace(
+                request_context.model_request_parameters,
+                function_tools=[],
+                native_tools=[],
+                output_tools=[],
+                allow_text_output=True,
+            )
+            return replace(request_context, model_request_parameters=params)
+
+        tool_free = Hooks[AgentDepsT](
+            prepare_model_request=strip_tools,
+            ordering=CapabilityOrdering(position="innermost"),
+        )
+        result = None
+        native_run_id = uuid4().hex
+        with (
+            _bind_todo_store(TodoStore(items=state.todos.items)),
+            bind_invoked_skills(set(state.invoked_skills)),
+        ):
+            async with self._agent.run_stream_events(
+                run_input,
+                message_history=history,
+                conversation_id=state.session_id,
+                run_id=native_run_id,
+                output_type=str,
+                deps=config.deps,
+                capabilities=[*(config.capabilities or ()), tool_free],
+                workspace=config.workspace,
+                model=resolved_model.model if resolved_model is not None else None,
+                model_settings=self._run_settings(state, resolved_model),
+                usage_limits=UsageLimits(request_limit=1),
+            ) as stream:
+                async for event in stream:
+                    if isinstance(event, AgentRunResultEvent):
+                        result = event.result
+                    elif isinstance(event, PartStartEvent):
+                        part = event.part
+                        if isinstance(part, TextPart) and part.content:
+                            await self._deliver_text(part.content)
+                    elif isinstance(event, PartDeltaEvent):
+                        delta = event.delta
+                        if isinstance(delta, TextPartDelta) and delta.content_delta:
+                            await self._deliver_text(delta.content_delta)
+
+        assert result is not None, "run_stream_events always yields a final result event"
+        if result.usage.cost is not None:
+            state.cost = (state.cost or Decimal(0)) + result.usage.cost
+        stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
+        return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(result.usage))
+
     async def _deliver_text(self, text: str) -> None:
         """Deliver a live-only agent message without recording it in the transcript."""
         for chunk in chunk_text(text):
@@ -718,9 +806,12 @@ class SessionRuntime(
 
     async def execute(self, prompt: list[PromptContentBlock]) -> schema.PromptResponse:
         builtin = self.match_builtin_command(prompt)
-        if builtin is not None and builtin[0] == "rename":
+        if builtin is not None:
             try:
-                return await self._handle_rename_command(self.state, prompt, builtin[1])
+                if builtin[0] == "rename":
+                    return await self._handle_rename_command(self.state, prompt, builtin[1])
+                if builtin[0] == "btw":
+                    return await self._handle_btw_command(self.state, prompt, builtin[1])
             except (asyncio.CancelledError, _TurnCancelled):
                 return schema.PromptResponse(stop_reason="cancelled")
         try:
