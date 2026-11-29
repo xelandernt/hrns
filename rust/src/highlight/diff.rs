@@ -195,14 +195,14 @@ pub(crate) fn render_detail_blocks(
     out
 }
 
-enum DiffEntry {
+pub(crate) enum DiffEntry {
     Context(String),
     Delete(String),
     Insert(String),
     Separator,
 }
 
-fn unified_diff_rows(old: Option<&str>, new: &str) -> Vec<DiffEntry> {
+pub(crate) fn unified_diff_rows(old: Option<&str>, new: &str) -> Vec<DiffEntry> {
     let Some(old) = old.filter(|text| !text.is_empty()) else {
         return new
             .split_inclusive('\n')
