@@ -941,14 +941,17 @@ to the persisted transcript or model history. `session/load`, reconnects, and
 `title_from_updates` when unset). A title that has not changed is not repeated on later
 turns.
 
-Running `/btw <question>` executes a one-shot, strictly tool-free model request against a
-snapshot of the session's committed `history` using the session's current model and
-settings (`UsageLimits(request_limit=1)` plus an innermost `prepare_model_request` hook
-that clears `function_tools`, `native_tools`, and `output_tools` while keeping
-`allow_text_output=True`). It streams `agent_message_chunk` updates live without
-mutating `state.history` or `state.transcript` and without persisting to the session
-store. Any standard ACP client can invoke `/btw <question>` directly on a session, or run
-it concurrently mid-turn on a temporary `session/fork` (as `hrns` TUI does).
+Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a
+one-shot, strictly tool-free model request against a snapshot of the session's committed
+`history` using the session's current model and settings (`UsageLimits(request_limit=1)`
+plus an innermost hook setting `tool_choice="none"`, clearing `output_tools` with
+`allow_text_output=True`, and blocking `tool_execute` as defense-in-depth while keeping
+declared function tool schemas intact so Bedrock Converse accepts historical tool blocks
+and Anthropic/OpenAI preserve the prompt cache prefix). It streams `agent_message_chunk`
+updates live without mutating `state.history`, `state.transcript`, or `state.cost` and
+without persisting to the session store. Any standard ACP client can invoke
+`/btw <question>` directly on a session, or run it concurrently mid-turn on a temporary
+`session/fork` (as `hrns` TUI does).
 
 ## Connection identity in the TUI
 
