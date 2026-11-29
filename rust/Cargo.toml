@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 agent-client-protocol = { version = "=5.4.0", features = ["unstable_llm_providers"] }
 base64 = "0.22"
+diffy = "0.4"
 futures = "0.3"
 mime_guess = "2"
 percent-encoding = "2"
@@ -20,6 +21,8 @@ ratatui = { version = "0.30", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 web-time = "1"

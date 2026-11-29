@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ratatui::style::{Color, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::highlight;
 use crate::theme::Palette;
 
 use super::Transcript;
@@ -321,14 +322,17 @@ impl Transcript {
         if width == 0 || height == 0 {
             return visible;
         }
-        let reflow = self.width != width || self.measured < self.entries.len();
+        let reflow = self.width != width
+            || self.is_light != palette.is_light
+            || self.measured < self.entries.len();
         let anchor = if reflow && !self.following {
             self.anchor()
         } else {
             None
         };
-        if self.width != width {
+        if self.width != width || self.is_light != palette.is_light {
             self.width = width;
+            self.is_light = palette.is_light;
             self.measured = 0;
         }
         self.viewport_height = usize::from(height);
@@ -448,13 +452,15 @@ impl Transcript {
                     + entry.preview_prefix_width(viewport_width),
             );
             entry.table_rows.clear();
+            entry.highlighted_rows.clear();
             if entry.role == Role::Thought && !entry.expanded {
                 entry.rows.clear();
                 entry.code_rows.clear();
             } else if matches!(entry.role, Role::Agent | Role::Thought) {
-                let layout = MarkdownLayout::new(&entry.text, width);
+                let layout = MarkdownLayout::new(&entry.text, width, self.is_light);
                 entry.rows = layout.rows;
                 entry.code_rows = layout.code_rows;
+                entry.highlighted_rows = layout.highlighted_rows;
                 entry.table_rows = layout.table_rows;
             } else {
                 let indent = match entry.role {
@@ -507,16 +513,17 @@ pub struct VisibleTranscript<'a> {
 pub(super) struct MarkdownLayout {
     rows: Vec<Range<usize>>,
     code_rows: Vec<bool>,
+    highlighted_rows: BTreeMap<usize, Line<'static>>,
     table_rows: BTreeMap<usize, Line<'static>>,
 }
 
 impl MarkdownLayout {
-    fn new(text: &str, width: usize) -> Self {
+    fn new(text: &str, width: usize, is_light: bool) -> Self {
         let width = width.max(1);
         let mut layout = Self::default();
         let mut start = 0;
         for table in table::parse(text) {
-            layout.push_text(&text[start..table.source.start], start, width);
+            layout.push_text(&text[start..table.source.start], start, width, is_light);
             for (source, line) in table.lines(width) {
                 layout.table_rows.insert(layout.rows.len(), line);
                 layout.rows.push(source);
@@ -524,25 +531,163 @@ impl MarkdownLayout {
             }
             start = table.source.end;
         }
-        layout.push_text(&text[start..], start, width);
+        layout.push_text(&text[start..], start, width, is_light);
         layout
     }
 
-    fn push_text(&mut self, text: &str, mut start: usize, width: usize) {
-        let mut fence = false;
+    fn push_text(&mut self, text: &str, mut start: usize, width: usize, is_light: bool) {
+        let mut fence: Option<CodeFence> = None;
         for line in text.split_inclusive('\n') {
-            let marker = line.trim_start().starts_with("```");
-            let code = fence || marker;
-            for range in wrap(line, width) {
-                self.rows.push(start + range.start..start + range.end);
-                self.code_rows.push(code);
-            }
-            if marker {
-                fence = !fence;
-            }
+            let line_start = start;
             start += line.len();
+
+            if let Some(active) = fence.as_mut() {
+                if is_closing_fence(line, active.ch, active.len) {
+                    if let Some(completed) = fence.take() {
+                        self.flush_code_block(completed, width, is_light);
+                    }
+                    let row_range = line_start..line_start + trim_line_ending(line).len();
+                    self.highlighted_rows
+                        .insert(self.rows.len(), Line::default());
+                    self.rows.push(row_range);
+                    self.code_rows.push(false);
+                } else {
+                    let trimmed_len = trim_line_ending(line).len();
+                    active.code.push_str(line);
+                    active
+                        .line_ranges
+                        .push(line_start..line_start + trimmed_len);
+                }
+                continue;
+            }
+
+            if let Some((ch, len, lang)) = parse_opening_fence(line) {
+                let row_range = line_start..line_start + trim_line_ending(line).len();
+                let label = lang.trim();
+                if !label.is_empty() {
+                    self.highlighted_rows.insert(
+                        self.rows.len(),
+                        Line::from(Span::styled(
+                            label.to_owned(),
+                            Style::default().fg(fence_label_color(is_light)),
+                        )),
+                    );
+                } else {
+                    self.highlighted_rows
+                        .insert(self.rows.len(), Line::default());
+                }
+                self.rows.push(row_range);
+                self.code_rows.push(false);
+                fence = Some(CodeFence {
+                    ch,
+                    len,
+                    lang: label.to_owned(),
+                    code: String::new(),
+                    line_ranges: Vec::new(),
+                });
+                continue;
+            }
+
+            for range in wrap(line, width) {
+                self.rows
+                    .push(line_start + range.start..line_start + range.end);
+                self.code_rows.push(false);
+            }
+        }
+
+        if let Some(unclosed) = fence {
+            self.flush_code_block(unclosed, width, is_light);
         }
     }
+
+    fn flush_code_block(&mut self, block: CodeFence, width: usize, is_light: bool) {
+        let highlighted = (!block.lang.is_empty())
+            .then(|| highlight::find_syntax_by_lang(&block.lang))
+            .flatten()
+            .and_then(|syntax| highlight::highlight_lines(&block.code, syntax, is_light));
+
+        if let Some(lines) = highlighted
+            && lines.len() == block.line_ranges.len()
+        {
+            for (source_range, spans) in block.line_ranges.into_iter().zip(lines) {
+                for wrapped in highlight::wrap_spans(&spans, width) {
+                    self.highlighted_rows
+                        .insert(self.rows.len(), Line::from(wrapped));
+                    self.rows.push(source_range.clone());
+                    self.code_rows.push(true);
+                }
+            }
+            return;
+        }
+
+        for (line, source_range) in block.code.split_inclusive('\n').zip(block.line_ranges) {
+            let trimmed = trim_line_ending(line);
+            let wrapped = wrap(trimmed, width);
+            if wrapped.is_empty() {
+                self.rows.push(source_range.start..source_range.start);
+                self.code_rows.push(true);
+            } else {
+                for range in wrapped {
+                    self.rows
+                        .push(source_range.start + range.start..source_range.start + range.end);
+                    self.code_rows.push(true);
+                }
+            }
+        }
+    }
+}
+
+struct CodeFence {
+    ch: char,
+    len: usize,
+    lang: String,
+    code: String,
+    line_ranges: Vec<Range<usize>>,
+}
+
+fn fence_label_color(is_light: bool) -> Color {
+    if is_light {
+        Color::Rgb(0x67, 0x61, 0x73)
+    } else {
+        Color::Rgb(0x8d, 0x87, 0x98)
+    }
+}
+
+fn trim_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .or_else(|| line.strip_suffix('\r'))
+        .unwrap_or(line)
+}
+
+fn parse_opening_fence(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = trim_line_ending(line);
+    let leading_spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &trimmed[leading_spaces..];
+    let fence_char = rest.chars().next().filter(|ch| matches!(ch, '`' | '~'))?;
+    let fence_len = rest.chars().take_while(|&ch| ch == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &rest[fence_len * fence_char.len_utf8()..];
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    Some((fence_char, fence_len, info))
+}
+
+fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
+    let trimmed = trim_line_ending(line);
+    let leading_spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &trimmed[leading_spaces..];
+    let count = rest.chars().take_while(|&c| c == ch).count();
+    count >= min_len && rest[count * ch.len_utf8()..].trim().is_empty()
 }
 
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<Range<usize>> {

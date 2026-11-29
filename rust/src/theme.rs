@@ -2,6 +2,7 @@ use ratatui::style::Color;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub is_light: bool,
     pub background: Color,
     pub foreground: Color,
     pub surface: Color,
@@ -17,6 +18,10 @@ pub struct Palette {
     pub warning: Color,
     pub error: Color,
     pub border: Color,
+    #[expect(dead_code, reason = "used by diff highlighting in the next slice")]
+    pub diff_add_bg: Color,
+    #[expect(dead_code, reason = "used by diff highlighting in the next slice")]
+    pub diff_del_bg: Color,
 }
 
 pub const DEFAULT: &str = "dark";
@@ -25,6 +30,7 @@ pub const NAMES: [&str; 2] = ["dark", "light"];
 pub fn palette(name: &str) -> Palette {
     match name {
         "light" => Palette {
+            is_light: true,
             background: rgb(0xf8, 0xf7, 0xfb),
             foreground: rgb(0x1f, 0x1c, 0x26),
             surface: rgb(0xf0, 0xee, 0xf6),
@@ -40,8 +46,11 @@ pub fn palette(name: &str) -> Palette {
             warning: rgb(0xa3, 0x68, 0x16),
             error: rgb(0xb8, 0x3b, 0x3b),
             border: rgb(0xd4, 0xce, 0xe0),
+            diff_add_bg: rgb(0xda, 0xfb, 0xe1),
+            diff_del_bg: rgb(0xff, 0xeb, 0xe9),
         },
         _ => Palette {
+            is_light: false,
             background: rgb(0x0c, 0x0b, 0x0f),
             foreground: rgb(0xe4, 0xe0, 0xea),
             surface: rgb(0x14, 0x12, 0x18),
@@ -57,6 +66,8 @@ pub fn palette(name: &str) -> Palette {
             warning: rgb(0xd9, 0xa5, 0x61),
             error: rgb(0xd4, 0x7c, 0x7c),
             border: rgb(0x2d, 0x29, 0x33),
+            diff_add_bg: rgb(0x1d, 0x33, 0x26),
+            diff_del_bg: rgb(0x3f, 0x1e, 0x1c),
         },
     }
 }

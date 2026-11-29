@@ -161,6 +161,7 @@ pub(super) struct Entry {
     pub(super) text: String,
     pub(super) rows: Vec<Range<usize>>,
     pub(super) code_rows: Vec<bool>,
+    pub(super) highlighted_rows: BTreeMap<usize, Line<'static>>,
     pub(super) table_rows: BTreeMap<usize, Line<'static>>,
     pub(super) detail: Option<String>,
     pub(super) detail_rows: Vec<Range<usize>>,
@@ -343,11 +344,21 @@ impl Entry {
                 }
                 return Line::from(spans);
             }
-            if text.trim_start().starts_with("```") {
-                return Line::default();
+            if let Some(line) = self.highlighted_rows.get(&row) {
+                let spans: Vec<Span<'_>> = line
+                    .spans
+                    .iter()
+                    .map(|span| Span::styled(span.content.as_ref(), span.style))
+                    .collect();
+                let mut styled = Line::from(spans).style(line.style);
+                if self.code_rows.get(row).copied().unwrap_or(false) && styled.style.bg.is_none() {
+                    styled = styled.bg(palette.surface);
+                }
+                return styled;
             }
             if self.code_rows.get(row).copied().unwrap_or(false) {
-                return Line::styled(text, Style::default().fg(Color::Yellow));
+                return Line::styled(text, Style::default().fg(palette.foreground))
+                    .bg(palette.surface);
             }
             if matches!(self.role, Role::Agent | Role::Thought) {
                 let at_line_start = range.start == 0 || self.text[..range.start].ends_with('\n');

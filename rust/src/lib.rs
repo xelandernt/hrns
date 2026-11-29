@@ -3,6 +3,7 @@ mod app;
 mod attachments;
 mod composer;
 mod elicitation;
+mod highlight;
 mod mcp_types;
 mod options;
 mod preferences;
