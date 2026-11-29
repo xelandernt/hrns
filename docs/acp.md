@@ -59,7 +59,7 @@ Every method in `acp.AGENT_METHODS`, in wire order.
 | `mcp/message` | request | **Conditional** | The stateless binding routes registered provider requests; client-provided servers are consumed through `McpOverAcpCaller` |
 | `session/list` | request | **Conditional** | Requires a `ListableSessionStore`; supports `cwd` filter and cursor paging |
 | `session/delete` | request | **Conditional** | Requires a `DeletableSessionStore`; closes live state first |
-| `session/fork` | request | **Yes** | Clones an idle session's committed history, transcript, model/settings, permissions, todos, and invoked skills into a new session ID without replaying history; rejects in-flight turns with `invalid_params` |
+| `session/fork` | request | **Yes** | Clones a session's committed history, transcript, model/settings, permissions, todos, and invoked skills into a new session ID without replaying history; works even while a turn is running by snapshotting committed state |
 | `session/resume` | request | **No** | Restore saved sessions with `session/load` |
 | `session/close` | request | **Yes** | Cancels any active turn and discards session state |
 | `logout` | request | **Yes** | Returns `null` |
@@ -86,7 +86,7 @@ The adapter calls these methods on the connected client:
 
 | Method | Sent when |
 | --- | --- |
-| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), `available_commands_update` (built-in `/rename` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
+| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), `available_commands_update` (built-in `/btw` and `/rename` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
 | `session/request_permission` | A tool call that is `unapproved` (see [approval](capabilities.md#approval)) needs a decision; one request per batch for `apply_changes` |
 | `fs/read_text_file` | Only when the agent uses `AcpFileSystemToolset` / `acp_filesystem`, and the client advertises `fs.readTextFile` |
 | `fs/write_text_file` | Same, when the client also advertises `fs.writeTextFile`; otherwise writes fall back to a local `FileSystem` bounded by the session `cwd` |
@@ -155,13 +155,23 @@ The adapter advertises them when a
 
 ## Built-in and capability slash commands
 
-Every `hrns.server.acp` session advertises the built-in `/rename <title>` slash command via
-`available_commands_update` (unless overridden by a capability). Sending `/rename <title>`
-through `session/prompt` persists an explicit title on the active session (`StoredSession.title`),
-emits a standard `session_info_update` with the new title, and replies with a live confirmation
-without recording the command in the persisted transcript or model history. Subsequent turns
-keep the explicit title rather than overwriting it with `title_from_updates`, and `session/list`,
-`session/load`, and `session/fork` preserve it.
+Every `hrns.server.acp` session advertises the built-in `/btw <question>` and
+`/rename <title>` slash commands via `available_commands_update` (unless overridden by a
+capability):
+
+- Sending `/btw <question>` through `session/prompt` runs a one-shot, strictly tool-free
+  answer against a snapshot of the session's committed model history using the session's
+  current model, streaming live `agent_message_chunk` updates without recording the
+  question or answer in the persisted transcript or model history. Clients that want to
+  ask `/btw` while a main turn is running can follow the standard ACP `session/fork`
+  pattern: fork the session (which snapshots committed history even mid-turn), send
+  `/btw <question>` on the fork, and call `session/close` + `session/delete` when done.
+- Sending `/rename <title>` through `session/prompt` persists an explicit title on the
+  active session (`StoredSession.title`), emits a standard `session_info_update` with the
+  new title, and replies with a live confirmation without recording the command in the
+  persisted transcript or model history. Subsequent turns keep the explicit title rather
+  than overwriting it with `title_from_updates`, and `session/list`, `session/load`, and
+  `session/fork` preserve it.
 
 Capabilities attached to an agent (or to per-session `AcpSessionConfig.capabilities`)
 can implement `SupportsSlashCommands` (or use `SlashCommands`) to advertise ACP slash

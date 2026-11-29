@@ -92,9 +92,19 @@ is running. It rebinds session routing and native client I/O in-place to the
 returned session ID without reconnecting or clearing the transcript, leaving the
 original session intact in the store. On the server, `session/fork` copies the
 source session's committed `StoredSession` state into a new session ID (accepting
-any valid workspace `cwd` under the server root), rejects non-idle sessions,
-attaches the fork without replaying history, and leaves the source session
-untouched.
+any valid workspace `cwd` under the server root), snapshots committed history even
+while a turn is running on the source session, attaches the fork without replaying
+history, and leaves the source session untouched.
+
+When the connected ACP server advertises both `sessionCapabilities.fork` and the
+`/btw` slash command, submitting `/btw <question>` in the TUI opens a dismissible
+modal overlay (`rust/src/app/btw.rs`) and runs the question on an ephemeral
+`session/fork` (`rust/src/acp/btw.rs`) using standard ACP primitives only
+(`session/fork` → `session/prompt("/btw ...")` → `session/update` → `session/close`
+and `session/delete`). Because the fork has its own `sessionId`, `/btw` streams
+cleanly while a main turn is active without interleaving output or disrupting the
+main turn; pressing `Esc` cancels and cleans up the fork, `c` copies the completed
+reply, and `↑`/`↓`/`j`/`k`/`PgUp`/`PgDn` scroll.
 
 Native advertises `clientCapabilities` from one mode: `off` offers nothing,
 `read` serves `fs/read_text_file`, and `all` also serves writes and the
@@ -393,7 +403,7 @@ session-scoped requests. Provider methods and extension requests use the SDK's
 untyped message type because the stable schema does not expose them.
 
 The built-in server supplies session titles through `session_info_update` and
-advertises built-in (`/rename`) and capability-declared slash commands through
+advertises built-in (`/btw`, `/rename`) and capability-declared slash commands through
 `available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
@@ -920,15 +930,25 @@ session is called. A session with neither an explicit title nor user text — be
 prompt, or one that carried only attachments — is untitled in both places rather than named
 after its id.
 
-`/rename <title>` is advertised automatically by `SessionRuntime` via standard ACP
-`available_commands_update` (strictly standard ACP v1, with no custom extension methods or
-`_meta` fields; a capability defining its own `rename` command takes precedence). Running
-`/rename <title>` on the active session persists `StoredSession.title`, emits
-`session_info_update` when changed, and sends a live-only confirmation (or usage text on
-blank input) without appending the command or confirmation to the persisted transcript or
-model history. `session/load`, reconnects, and `session/fork` restore and re-announce the
-title from `StoredSession.title` (or `title_from_updates` when unset). A title that has not
-changed is not repeated on later turns.
+`/rename <title>` and `/btw <question>` are advertised automatically by `SessionRuntime`
+via standard ACP `available_commands_update` (strictly standard ACP v1, with no custom
+extension methods or `_meta` fields; a capability defining the same command name takes
+precedence). Running `/rename <title>` on the active session persists
+`StoredSession.title`, emits `session_info_update` when changed, and sends a live-only
+confirmation (or usage text on blank input) without appending the command or confirmation
+to the persisted transcript or model history. `session/load`, reconnects, and
+`session/fork` restore and re-announce the title from `StoredSession.title` (or
+`title_from_updates` when unset). A title that has not changed is not repeated on later
+turns.
+
+Running `/btw <question>` executes a one-shot, strictly tool-free model request against a
+snapshot of the session's committed `history` using the session's current model and
+settings (`UsageLimits(request_limit=1)` plus an innermost `prepare_model_request` hook
+that clears `function_tools`, `native_tools`, and `output_tools` while keeping
+`allow_text_output=True`). It streams `agent_message_chunk` updates live without
+mutating `state.history` or `state.transcript` and without persisting to the session
+store. Any standard ACP client can invoke `/btw <question>` directly on a session, or run
+it concurrently mid-turn on a temporary `session/fork` (as `hrns` TUI does).
 
 ## Connection identity in the TUI
 
