@@ -30,13 +30,17 @@ from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_per
 from .presentation import ToolCallPresenter
 from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt
 from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
-from .store import InMemorySessionStore, SessionStore
+from .store import DeletableSessionStore, InMemorySessionStore, SessionStore
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from ..fastapi import Authenticator
     from .adapter import PydanticAIACPAgent
+
+
+class SessionBusyError(RuntimeError):
+    """Raised when an operation requires an idle session."""
 
 
 @dataclass(frozen=True)
@@ -380,6 +384,41 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 SessionContext(agent_id=self.agent_id, session_id=session_id, cwd=cwd)
             )
             await runtime.restore(session_id, replace(stored, cwd=cwd))
+            return self._remember(runtime)
+
+    async def fork_session(
+        self, session_id: str, *, cwd: str, principal: PrincipalT | None = None
+    ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
+        self._server._require_running()
+        workspace = self.workspace_path(cwd)
+        async with self._lock:
+            self._server._require_running()
+            stored = await self.store.load(
+                session_id, principal=principal, operation="session/fork"
+            )
+            if stored is None:
+                raise KeyError(session_id)
+            live = self._sessions.get(session_id)
+            if live is not None:
+                if live.execution_status() != "idle":
+                    raise SessionBusyError("Stop the running turn before forking this session")
+                snapshot = live._runtime.snapshot()
+            else:
+                snapshot = stored
+            new_id = uuid4().hex
+            await self.store.create(new_id, cwd=workspace, principal=principal)
+            try:
+                runtime = await self._make_runtime(
+                    SessionContext(agent_id=self.agent_id, session_id=new_id, cwd=workspace)
+                )
+                await runtime.restore(new_id, replace(snapshot, cwd=workspace), persist=True)
+            except BaseException:
+                if isinstance(self.store, DeletableSessionStore):
+                    try:
+                        await self.store.delete(new_id, principal=principal)
+                    except Exception:
+                        pass
+                raise
             return self._remember(runtime)
 
     async def cancel_session(self, session_id: str) -> None:

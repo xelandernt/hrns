@@ -12,14 +12,18 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities,
-    CreateElicitationRequest, CreateElicitationResponse, ElicitationCapabilities,
-    ElicitationContentValue, ElicitationFormCapabilities, FileSystemCapabilities, Implementation,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer, NewSessionRequest,
-    RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionId,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationCapabilities,
+    ElicitationContentValue, ElicitationFormCapabilities, FileSystemCapabilities,
+    ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, RequestPermissionRequest,
+    RequestPermissionResponse, SessionConfigOption, SessionId,
 };
-use agent_client_protocol::v1::{ActiveSession, ConnectionTo};
-use agent_client_protocol::{Agent, Client, Error, ErrorCode, Responder, schema::ProtocolVersion};
-use futures::channel::oneshot;
+use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
+use agent_client_protocol::{
+    Agent, Client, Dispatch, DynamicHandlerGuard, Error, ErrorCode, HandleDispatchFrom, Handled,
+    Responder, schema::ProtocolVersion, util::MatchDispatchFrom,
+};
+use futures::channel::{mpsc, oneshot};
 use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, select_biased};
@@ -64,16 +68,146 @@ type McpJobFuture = LocalBoxFuture<'static, Event>;
 
 struct SessionFeatures {
     list_supported: bool,
+    fork_supported: bool,
     close_supported: bool,
     delete_supported: bool,
     provider_editor: bool,
     provider_routing: bool,
 }
 
+enum SessionHandle<'a> {
+    Active(ActiveSession<'a, Agent>),
+    Forked {
+        session_id: SessionId,
+        connection: ConnectionTo<Agent>,
+        update_rx: mpsc::UnboundedReceiver<SessionMessage>,
+        update_tx: mpsc::UnboundedSender<SessionMessage>,
+        _handler_guard: DynamicHandlerGuard<Agent>,
+    },
+}
+
+impl SessionHandle<'_> {
+    fn session_id(&self) -> &SessionId {
+        match self {
+            Self::Active(session) => session.session_id(),
+            Self::Forked { session_id, .. } => session_id,
+        }
+    }
+
+    fn connection(&self) -> &ConnectionTo<Agent> {
+        match self {
+            Self::Active(session) => session.connection(),
+            Self::Forked { connection, .. } => connection,
+        }
+    }
+
+    fn send_prompt_blocks(&mut self, prompt: Vec<ContentBlock>) -> Result<(), Error> {
+        match self {
+            Self::Active(session) => session.send_prompt_blocks(prompt),
+            Self::Forked {
+                session_id,
+                connection,
+                update_tx,
+                ..
+            } => {
+                let update_tx = update_tx.clone();
+                connection
+                    .prepare_request(PromptRequest::new(session_id.clone(), prompt))
+                    .on_receiving_result(async move |result| {
+                        let _ = update_tx.unbounded_send(SessionMessage::PromptResponse(result));
+                        Ok(())
+                    })
+            }
+        }
+    }
+
+    async fn read_update(&mut self) -> Result<SessionMessage, Error> {
+        match self {
+            Self::Active(session) => session.read_update().await,
+            Self::Forked { update_rx, .. } => update_rx
+                .next()
+                .await
+                .ok_or_else(|| Error::internal_error().data("session channel closed unexpectedly")),
+        }
+    }
+}
+
+struct ForkedSessionHandler {
+    session_id: SessionId,
+    update_tx: mpsc::UnboundedSender<SessionMessage>,
+}
+
+impl HandleDispatchFrom<Agent> for ForkedSessionHandler {
+    async fn handle_dispatch_from(
+        &mut self,
+        message: Dispatch,
+        cx: agent_client_protocol::ConnectionTo<Agent>,
+    ) -> Result<Handled<Dispatch>, Error> {
+        MatchDispatchFrom::new(message, &cx)
+            .if_dispatch_from(Agent, async |message: Dispatch| {
+                let target_session = message
+                    .message()
+                    .and_then(|msg| msg.params().get("sessionId"))
+                    .and_then(Value::as_str);
+                if target_session == Some(self.session_id.0.as_ref()) {
+                    self.update_tx
+                        .unbounded_send(SessionMessage::Message(message.into_protocol()?))
+                        .map_err(|_| {
+                            Error::internal_error().data("forked session channel closed")
+                        })?;
+                    return Ok(Handled::Yes);
+                }
+                Ok(Handled::No {
+                    message,
+                    retry: false,
+                })
+            })
+            .await
+            .done()
+    }
+
+    fn describe_chain(&self) -> impl std::fmt::Debug {
+        format!("ForkedSessionHandler({})", self.session_id)
+    }
+}
+
+async fn send_fork_request(
+    connection: &ConnectionTo<Agent>,
+    request: ForkSessionRequest,
+) -> Result<(SessionHandle<'static>, ForkSessionResponse), Error> {
+    let (done_tx, done_rx) = oneshot::channel();
+    let conn = connection.clone();
+    connection
+        .prepare_request(request)
+        .on_receiving_result(async move |result| {
+            let outcome = result.and_then(|response| {
+                let (update_tx, update_rx) = mpsc::unbounded();
+                let handler = ForkedSessionHandler {
+                    session_id: response.session_id.clone(),
+                    update_tx: update_tx.clone(),
+                };
+                let guard = conn.add_dynamic_handler(handler)?;
+                let handle = SessionHandle::Forked {
+                    session_id: response.session_id.clone(),
+                    connection: conn,
+                    update_rx,
+                    update_tx,
+                    _handler_guard: guard,
+                };
+                Ok((handle, response))
+            });
+            let _ = done_tx.send(outcome);
+            Ok(())
+        })?;
+    done_rx
+        .await
+        .map_err(|_| Error::internal_error().data("fork session response channel closed"))?
+}
+
 struct SessionRunner<'a> {
-    session: ActiveSession<'a, Agent>,
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    session: SessionHandle<'a>,
     cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
     events: Events,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     services: Services,
@@ -195,6 +329,7 @@ async fn run_connection(
     let caps = initialized.agent_capabilities;
     let features = SessionFeatures {
         list_supported: caps.session_capabilities.list.is_some(),
+        fork_supported: caps.session_capabilities.fork.is_some(),
         close_supported: caps.session_capabilities.close.is_some(),
         delete_supported: caps.session_capabilities.delete.is_some(),
         provider_editor,
@@ -214,7 +349,7 @@ async fn run_connection(
 
     let loaded = target.session.is_some();
     let (session, cwd, options, meta) =
-        open_session(&connection, target, &caps, mcp_servers).await?;
+        open_session(&connection, target, &caps, mcp_servers.clone()).await?;
 
     #[cfg(not(target_family = "wasm"))]
     let io = Arc::new(Mutex::new(ClientIo::new(
@@ -253,8 +388,9 @@ async fn run_connection(
     );
 
     let mut runner = SessionRunner {
-        session,
+        session: SessionHandle::Active(session),
         cwd,
+        mcp_servers,
         events,
         services,
         features,
@@ -390,6 +526,7 @@ fn emit_ready(
         attachments_supported: caps.prompt_capabilities.embedded_context,
         loaded,
         load_supported: caps.load_session,
+        fork_supported: features.fork_supported,
         close_supported: features.close_supported,
         delete_supported: features.delete_supported,
         managed_sessions,

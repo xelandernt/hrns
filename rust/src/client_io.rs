@@ -86,6 +86,16 @@ impl ClientIo {
         }
     }
 
+    /// Rebind client I/O to a new session in the same workspace, releasing any old terminals.
+    pub fn reset_session(&mut self, session: String) {
+        for terminal in self.terminals.values_mut() {
+            terminate(terminal);
+        }
+        self.terminals.clear();
+        self.next_terminal = 0;
+        self.session = session;
+    }
+
     pub fn read(
         &self,
         session: &str,

@@ -86,6 +86,16 @@ the event loop (auto-naming a non-colliding `.md` file when no path is given)
 and reports the written path in the command status bar. The browser triggers a
 `.md` Blob download with the chosen or auto-generated filename.
 
+The shared `/fork` command (no arguments) sends native ACP `session/fork` on the
+open connection when the agent advertises `sessionCapabilities.fork` and no turn
+is running. It rebinds session routing and native client I/O in-place to the
+returned session ID without reconnecting or clearing the transcript, leaving the
+original session intact in the store. On the server, `session/fork` copies the
+source session's committed `StoredSession` state into a new session ID (accepting
+any valid workspace `cwd` under the server root), rejects non-idle sessions,
+attaches the fork without replaying history, and leaves the source session
+untouched.
+
 Native advertises `clientCapabilities` from one mode: `off` offers nothing,
 `read` serves `fs/read_text_file`, and `all` also serves writes and the
 `terminal/*` lifecycle. Elicitation form support is always advertised on both

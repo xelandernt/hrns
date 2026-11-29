@@ -150,6 +150,7 @@ pub enum Action {
     },
     CloseSession(String),
     DeleteSession(String),
+    ForkSession,
     ListProviders,
     ListProviderRoutes,
     SetProviderRoute(SetProviderRequest),
@@ -309,6 +310,7 @@ pub enum Event {
         attachments_supported: bool,
         loaded: bool,
         load_supported: bool,
+        fork_supported: bool,
         close_supported: bool,
         delete_supported: bool,
         managed_sessions: bool,
@@ -361,6 +363,14 @@ pub enum Event {
         id: String,
         result: Result<(), String>,
     },
+    SessionForked {
+        session: String,
+        options: Option<Vec<SessionConfigOption>>,
+        skills: Vec<Skill>,
+        subagents: Vec<SubAgent>,
+        execution: Option<ExecutionState>,
+    },
+    SessionForkFailed(String),
     Tool {
         id: String,
         display: ToolDisplay,
@@ -456,19 +466,24 @@ impl SessionConnection {
     }
 
     pub fn forward(&mut self, event: Event, events: &Events) {
-        if let Event::Ready {
-            session,
-            workspace,
-            load_supported,
-            ..
-        } = &event
-        {
-            if *load_supported {
-                self.target.cwd = Some(workspace.clone());
+        match &event {
+            Event::Ready {
+                session,
+                workspace,
+                load_supported,
+                ..
+            } => {
+                if *load_supported {
+                    self.target.cwd = Some(workspace.clone());
+                    self.target.session = Some(session.clone());
+                }
+                self.ready = true;
+                self.previous = None;
+            }
+            Event::SessionForked { session, .. } if self.target.session.is_some() => {
                 self.target.session = Some(session.clone());
             }
-            self.ready = true;
-            self.previous = None;
+            _ => {}
         }
         let _ = events.unbounded_send(event);
         if self.ready

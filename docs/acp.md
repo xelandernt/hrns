@@ -33,6 +33,7 @@ Both transports enable unstable protocol methods with `use_unstable_protocol=Tru
 | --- | --- | --- |
 | `loadSession` | a `session_store` is configured | every registration supplies one |
 | `sessionCapabilities.close` | always | `session/close` works |
+| `sessionCapabilities.fork` | always | `session/fork` works |
 | `sessionCapabilities.list` | the store implements `ListableSessionStore` | `InMemorySessionStore` does |
 | `sessionCapabilities.delete` | the store also implements `DeletableSessionStore` | `InMemorySessionStore` does |
 | `providers` | a `model_resolver` was passed | Enables the `model` config option and `providers/*` |
@@ -58,7 +59,7 @@ Every method in `acp.AGENT_METHODS`, in wire order.
 | `mcp/message` | request | **Conditional** | The stateless binding routes registered provider requests; client-provided servers are consumed through `McpOverAcpCaller` |
 | `session/list` | request | **Conditional** | Requires a `ListableSessionStore`; supports `cwd` filter and cursor paging |
 | `session/delete` | request | **Conditional** | Requires a `DeletableSessionStore`; closes live state first |
-| `session/fork` | request | **No** | Returns `method_not_found` |
+| `session/fork` | request | **Yes** | Clones an idle session's committed history, transcript, model/settings, permissions, todos, and invoked skills into a new session ID without replaying history; rejects in-flight turns with `invalid_params` |
 | `session/resume` | request | **No** | Restore saved sessions with `session/load` |
 | `session/close` | request | **Yes** | Cancels any active turn and discards session state |
 | `logout` | request | **Yes** | Returns `null` |

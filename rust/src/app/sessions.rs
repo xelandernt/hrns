@@ -62,6 +62,48 @@ impl App {
         });
     }
 
+    pub fn fork_session(&mut self) {
+        if !self.ready || self.preparing_switch || self.forking {
+            self.transcript.push(
+                Role::Warning,
+                "Wait for the current session to connect".into(),
+            );
+            return;
+        }
+        if self.attachment_reads > 0 {
+            self.transcript.push(
+                Role::Warning,
+                "Wait for the attachment to finish loading".into(),
+            );
+            return;
+        }
+        if self.turns > 0 || self.remote_busy() {
+            self.transcript.push(
+                Role::Warning,
+                "Stop the running turn before forking the session".into(),
+            );
+            return;
+        }
+        if !self.fork_supported {
+            self.transcript.push(
+                Role::Warning,
+                "The agent does not advertise session/fork".into(),
+            );
+            return;
+        }
+        if self.session.is_none() {
+            self.command_status = Some("There is no current session to fork".into());
+            return;
+        }
+        if self.actions.unbounded_send(Action::ForkSession).is_ok() {
+            self.forking = true;
+            self.status = "Forking";
+        } else {
+            self.transcript
+                .push(Role::Warning, "The agent disconnected.".into());
+        }
+    }
+
     pub fn load_session(&mut self, id: String) {
         self.load_session_at(id, None);
     }
@@ -118,7 +160,7 @@ impl App {
     }
 
     pub(super) fn session_switch_blocker(&self) -> Option<&'static str> {
-        if self.preparing_switch || (self.transcript.replaying() && !self.ready) {
+        if self.preparing_switch || self.forking || (self.transcript.replaying() && !self.ready) {
             Some("Wait for the current session to connect")
         } else if self.attachment_reads > 0 {
             Some("Wait for the attachment to finish loading")
@@ -573,7 +615,7 @@ impl App {
     }
 
     pub(super) fn send_prompt(&mut self, prompt: Prompt) -> Result<(), Prompt> {
-        if self.preparing_switch {
+        if self.preparing_switch || self.forking {
             return Err(prompt);
         }
         let mut displayed = prompt.text.clone();

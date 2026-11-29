@@ -20,6 +20,7 @@ PrincipalT_contra = TypeVar("PrincipalT_contra", contravariant=True)
 
 SessionAccess: TypeAlias = Literal[
     "session/load",
+    "session/fork",
     "session/prompt",
     "session/cancel",
     "session/close",

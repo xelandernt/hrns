@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CloseSessionRequest, ListProvidersRequest, ListSessionsRequest,
-    SessionConfigId, SessionConfigOptionCategory, SessionConfigOptionValue,
+    CancelNotification, CloseSessionRequest, ForkSessionRequest, ListProvidersRequest,
+    ListSessionsRequest, SessionConfigId, SessionConfigOptionCategory, SessionConfigOptionValue,
     SetSessionConfigOptionRequest,
 };
 #[cfg(not(target_family = "wasm"))]
@@ -14,7 +14,7 @@ use super::rpc::{delete_session, flush_prompts, provider_call, request_error};
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{only_active_session, prune_for_quit};
 use super::types::ProviderList;
-use super::{Action, Event, ModelChange, SessionPage, SessionRunner};
+use super::{Action, Event, ModelChange, SessionPage, SessionRunner, send_fork_request};
 
 impl SessionRunner<'_> {
     pub(super) async fn handle_action(&mut self, action: Action) -> Result<(), Error> {
@@ -80,6 +80,7 @@ impl SessionRunner<'_> {
             }
             Action::CloseSession(id) => self.handle_close_session(id).await,
             Action::DeleteSession(id) => self.handle_delete_session(id).await,
+            Action::ForkSession => self.handle_fork_session().await,
             Action::ListProviderRoutes
             | Action::SetProviderRoute(_)
             | Action::DisableProviderRoute(_)
@@ -253,6 +254,54 @@ impl SessionRunner<'_> {
             Err("The agent does not advertise session/delete".into())
         };
         self.send_event(Event::SessionDeleteResult { id, result });
+    }
+
+    async fn handle_fork_session(&mut self) {
+        if !self.features.fork_supported {
+            self.send_event(Event::SessionForkFailed(
+                "The agent does not advertise session/fork".into(),
+            ));
+            return;
+        }
+        let request = ForkSessionRequest::new(self.session.session_id().clone(), &self.cwd)
+            .mcp_servers(self.mcp_servers.clone());
+        match send_fork_request(self.session.connection(), request).await {
+            Ok((handle, response)) => {
+                let session_id = response.session_id.to_string();
+                self.session = handle;
+                self.tools.clear();
+                self.permissions.clear();
+                self.elicitations.clear();
+                #[cfg(not(target_family = "wasm"))]
+                if let Ok(mut io) = self.io.lock() {
+                    io.reset_session(session_id.clone());
+                }
+                let skills = response
+                    .meta
+                    .as_ref()
+                    .map(crate::skills::catalog)
+                    .unwrap_or_default();
+                let subagents = response
+                    .meta
+                    .as_ref()
+                    .map(crate::subagents::catalog)
+                    .unwrap_or_default();
+                let execution = response
+                    .meta
+                    .and_then(|mut meta| meta.remove("hrns/session/state"))
+                    .and_then(|state| serde_json::from_value(state).ok());
+                self.send_event(Event::SessionForked {
+                    session: session_id,
+                    options: response.config_options,
+                    skills,
+                    subagents,
+                    execution,
+                });
+            }
+            Err(error) => {
+                self.send_event(Event::SessionForkFailed(request_error(&error)));
+            }
+        }
     }
 
     async fn handle_provider_route_action(&self, action: Action) {

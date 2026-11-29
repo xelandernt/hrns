@@ -32,6 +32,7 @@ impl App {
                 attachments_supported,
                 loaded,
                 load_supported,
+                fork_supported,
                 close_supported,
                 delete_supported,
                 managed_sessions,
@@ -40,6 +41,7 @@ impl App {
                 execution,
             } => {
                 let key = ApprovalKey::new(&approval_scope, &session);
+                self.approval_scope = Some(approval_scope);
                 self.approval_mode = if let Some(mode) =
                     crate::options::permissions_value(&self.options).and_then(ApprovalMode::parse)
                 {
@@ -53,8 +55,10 @@ impl App {
                 self.transcript.commit_replay();
                 self.attachments_supported = attachments_supported;
                 self.load_supported = load_supported;
+                self.fork_supported = fork_supported;
                 self.close_supported = close_supported;
                 self.delete_supported = delete_supported;
+                self.forking = false;
                 self.managed_sessions = managed_sessions;
                 self.provider_editor = provider_editor;
                 self.provider_routing = provider_routing;
@@ -233,6 +237,64 @@ impl App {
                 }
             }
             Event::SessionDeleteResult { id, result } => self.session_delete_result(id, result),
+            Event::SessionForked {
+                session,
+                options,
+                skills,
+                subagents,
+                execution,
+            } => {
+                self.forking = false;
+                if let Some(options) = options {
+                    self.update_options(options);
+                }
+                if let Some(scope) = &self.approval_scope {
+                    let key = ApprovalKey::new(scope, &session);
+                    if let Some(mode) = crate::options::permissions_value(&self.options)
+                        .and_then(ApprovalMode::parse)
+                    {
+                        self.approval_mode = mode;
+                    }
+                    self.approval_preference = Some(key);
+                }
+                if !skills.is_empty() {
+                    self.skills = skills;
+                }
+                if !subagents.is_empty() {
+                    self.subagents = subagents;
+                }
+                if self.managed_sessions {
+                    self.restore_session_input(&session);
+                } else {
+                    self.clear_queue_for_switch();
+                }
+                self.reasoning_tokens = None;
+                self.selected_provider = None;
+                self.loaded = true;
+                self.session = Some(session.clone());
+                self.execution = None;
+                self.status = "Connected";
+                if let Some(state) = execution {
+                    self.event(Event::Execution(state));
+                }
+                self.transcript.push(
+                    Role::Note,
+                    format!("Forked session ({session}). You can continue here."),
+                );
+                self.activity.push_back("forked session".into());
+                self.trim_activity();
+                self.refresh_completion();
+                self.update_execution();
+            }
+            Event::SessionForkFailed(error) => {
+                self.forking = false;
+                if self.ready {
+                    self.status = "Connected";
+                    self.update_execution();
+                }
+                self.transcript
+                    .push(Role::Error, format!("Could not fork session: {error}"));
+            }
             Event::Tool { id, display } => {
                 self.activity.push_back(format!(
                     "{} · {}",
@@ -275,6 +337,7 @@ impl App {
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
                 self.preparing_switch = false;
+                self.forking = false;
                 self.model_change_pending = false;
                 self.agents_delete_interrupted();
                 self.sessions_received(
@@ -328,8 +391,11 @@ impl App {
                     self.mcp_authentication = None;
                 }
                 self.load_supported = false;
+                self.fork_supported = false;
                 self.close_supported = false;
                 self.delete_supported = false;
+                self.forking = false;
+                self.approval_scope = None;
                 self.managed_sessions = false;
                 self.session_inputs.clear();
                 self.provider_editor = false;
@@ -347,6 +413,7 @@ impl App {
                 }
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
+                self.forking = false;
                 self.model_change_pending = false;
                 self.ready = false;
                 self.prompted = false;

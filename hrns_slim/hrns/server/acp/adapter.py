@@ -19,7 +19,7 @@ from hrns.shared.acp_mcp import McpOverAcpCaller, bind_caller
 
 from .._types import PrincipalT
 from .content import PromptContentBlock
-from .host import RegisteredAgent, Session
+from .host import RegisteredAgent, Session, SessionBusyError
 from .models import ModelChoice
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
 from .session import McpServers
@@ -103,12 +103,21 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         return session
 
     async def _attach(
-        self, session: Session[PrincipalT, AgentDepsT, OutputDataT], mcp_servers: McpServers
+        self,
+        session: Session[PrincipalT, AgentDepsT, OutputDataT],
+        mcp_servers: McpServers,
+        *,
+        replay: bool = True,
     ) -> None:
         if self._conn is None:
             raise RuntimeError("ACP connection has not initialized")
         await session._runtime.attach(
-            self._conn, self._client_capabilities, mcp_servers, self._mcp_caller, self._mcp_channel
+            self._conn,
+            self._client_capabilities,
+            mcp_servers,
+            self._mcp_caller,
+            self._mcp_channel,
+            replay=replay,
         )
         self._sessions[session.session_id] = session
 
@@ -260,7 +269,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             negotiated_version = protocol_version
         else:
             negotiated_version = acp.PROTOCOL_VERSION
-        session_capabilities = schema.SessionCapabilities(close=schema.SessionCloseCapabilities())
+        session_capabilities = schema.SessionCapabilities(
+            close=schema.SessionCloseCapabilities(),
+            fork=schema.SessionForkCapabilities(),
+        )
         if self._listable_store is not None:
             session_capabilities.list = schema.SessionListCapabilities()
             if self._deletable_store is not None:
@@ -353,8 +365,34 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         mcp_servers: McpServers = None,
         **kwargs: object,
     ) -> schema.ForkSessionResponse:
-        """Forking is not implemented by this adapter."""
-        raise acp.RequestError.method_not_found("session/fork")
+        try:
+            with _store_errors():
+                session = await self._registration.fork_session(
+                    session_id, cwd=cwd, principal=self._principal
+                )
+        except KeyError as exc:
+            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+        except (ValueError, SessionBusyError) as exc:
+            raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
+        runtime = session._runtime
+        try:
+            config_options = runtime._config_options(runtime.state)
+            meta = await runtime._session_meta()
+            await self._attach(session, mcp_servers, replay=False)
+            return schema.ForkSessionResponse(
+                session_id=session.session_id,
+                config_options=config_options,
+                field_meta={**meta, "hrns/session/state": session.status()},
+            )
+        except BaseException:
+            await session.close()
+            store = self._deletable_store
+            if store is not None:
+                try:
+                    await store.delete(session.session_id, principal=self._principal)
+                except Exception:
+                    pass
+            raise
 
     async def resume_session(
         self,

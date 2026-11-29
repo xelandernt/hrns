@@ -277,7 +277,9 @@ class SessionRuntime(
         )
         await self._persist(self.state)
 
-    async def restore(self, session_id: str, stored: StoredSession) -> None:
+    async def restore(
+        self, session_id: str, stored: StoredSession, *, persist: bool = False
+    ) -> None:
         config = await self._build_config(session_id, stored.cwd)
         self._state = SessionState(
             session_id=session_id,
@@ -295,31 +297,42 @@ class SessionRuntime(
         model_changed = self._reconcile_model(self.state)
         settings_changed = self._reconcile_setting_selections(self.state)
         permissions_changed = self._reconcile_permission_mode(self.state)
-        if model_changed or settings_changed or permissions_changed:
+        if persist:
+            await self._save(self.state)
+        elif model_changed or settings_changed or permissions_changed:
             await self._persist(self.state)
+
+    @staticmethod
+    def _snapshot(state: SessionState[AgentDepsT]) -> StoredSession:
+        return StoredSession(
+            cwd=state.cwd,
+            messages=list(state.history),
+            updates=list(state.transcript),
+            model=state.model,
+            setting_selections=dict(state.setting_selections),
+            permission_mode=state.permission_mode,
+            todos=state.todos.items,
+            skills=tuple(sorted(state.invoked_skills)),
+        )
+
+    def snapshot(self) -> StoredSession:
+        """Return a detached copy of this session's committed state."""
+        return self._snapshot(self.state)
+
+    async def _save(self, state: SessionState[AgentDepsT]) -> None:
+        """Persist committed state, propagating store errors to callers."""
+        async with self._persist_lock:
+            await self._session_store.save(state.session_id, self._snapshot(state))
 
     async def _persist(self, state: SessionState[AgentDepsT]) -> None:
         """Save a session's committed state, if a store is configured."""
-        async with self._persist_lock:
-            try:
-                await self._session_store.save(
-                    state.session_id,
-                    StoredSession(
-                        cwd=state.cwd,
-                        messages=list(state.history),
-                        updates=list(state.transcript),
-                        model=state.model,
-                        setting_selections=dict(state.setting_selections),
-                        permission_mode=state.permission_mode,
-                        todos=state.todos.items,
-                        skills=tuple(sorted(state.invoked_skills)),
-                    ),
-                )
-            except Exception:
-                _logger.exception(
-                    "failed to persist ACP session %s; durable state is now behind",
-                    state.session_id,
-                )
+        try:
+            await self._save(state)
+        except Exception:
+            _logger.exception(
+                "failed to persist ACP session %s; durable state is now behind",
+                state.session_id,
+            )
 
     async def _build_config(self, session_id: str, cwd: str) -> AcpSessionConfig[AgentDepsT]:
         if self._session_config is None:
@@ -342,9 +355,11 @@ class SessionRuntime(
         mcp_servers: McpServers,
         caller: McpOverAcpCaller,
         channel: AcpChannel | None,
+        *,
+        replay: bool = True,
     ) -> None:
         async with self._attachment_lock:
-            await self._attach(conn, capabilities, mcp_servers, caller, channel)
+            await self._attach(conn, capabilities, mcp_servers, caller, channel, replay=replay)
 
     async def _attach(
         self,
@@ -353,6 +368,8 @@ class SessionRuntime(
         mcp_servers: McpServers,
         caller: McpOverAcpCaller,
         channel: AcpChannel | None,
+        *,
+        replay: bool = True,
     ) -> None:
         if self._conn is not None and self._conn is not conn:
             raise acp.RequestError.invalid_params({"reason": "session already has an ACP client"})
@@ -389,7 +406,9 @@ class SessionRuntime(
                     )
                     for toolset in config.toolsets or ()
                 )
-            await self._replay_attachment(conn, prepared_toolsets, reconnect=reconnect)
+            await self._replay_attachment(
+                conn, prepared_toolsets, reconnect=reconnect, replay_history=replay
+            )
         except BaseException:
             self.detach()
             raise
@@ -400,9 +419,10 @@ class SessionRuntime(
         prepared_toolsets: Sequence[AbstractToolset[AgentDepsT]],
         *,
         reconnect: bool,
+        replay_history: bool = True,
     ) -> None:
         delivery = self._delivery
-        replay = [*self.state.transcript, *self.live_updates]
+        replay = [*self.state.transcript, *self.live_updates] if replay_history else []
         outbox: asyncio.Queue[SessionUpdate | dict[str, object]] = asyncio.Queue()
         self._outbox = outbox
         if delivery is not None:
@@ -419,25 +439,28 @@ class SessionRuntime(
                         await conn.session_update(
                             session_id=self.state.session_id, update=translated
                         )
+                post_replay: list[SessionUpdate] = []
                 commands = self._slash_commands()
                 if commands:
-                    await conn.session_update(
-                        session_id=self.state.session_id,
-                        update=updates.update_available_commands(
+                    post_replay.append(
+                        updates.update_available_commands(
                             [command.to_acp() for command in commands]
-                        ),
+                        )
                     )
                 if self._title is not None:
-                    await conn.session_update(
-                        session_id=self.state.session_id,
-                        update=schema.SessionInfoUpdate(title=self._title),
-                    )
+                    post_replay.append(schema.SessionInfoUpdate(title=self._title))
+                if replay_history:
+                    for update in post_replay:
+                        await conn.session_update(session_id=self.state.session_id, update=update)
                 if self._conn is not conn:
                     raise ConnectionError("attachment ended during replay")
                 self.attachment_toolsets = prepared_toolsets
                 ready.set_result(None)
                 if reconnect:
                     self.interactions.attach(conn)
+                if not replay_history:
+                    for update in post_replay:
+                        self._enqueue(update)
                 self.on_state()
                 while True:
                     update = await outbox.get()

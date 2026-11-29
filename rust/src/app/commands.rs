@@ -31,7 +31,7 @@ impl App {
             "/help" => {
                 self.draft.submit();
                 let mut commands = vec![
-                    "Sessions  /agents · /new [path] · /load <id> · /close · /delete <id>"
+                    "Sessions  /agents · /new [path] · /fork · /load <id> · /close · /delete <id>"
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
@@ -75,6 +75,15 @@ impl App {
             text if text.starts_with("/new ") => {
                 self.draft.submit();
                 self.new_session_at(Some(&text["/new ".len()..]));
+            }
+            "/fork" => {
+                self.draft.submit();
+                self.fork_session();
+            }
+            text if text.starts_with("/fork ") => {
+                self.draft.submit();
+                self.transcript
+                    .push(Role::Warning, "Use /fork with no arguments".into());
             }
             "/sidebar" => {
                 self.draft.submit();
@@ -362,11 +371,13 @@ impl App {
             }
             text if text.starts_with("/connect ") => {
                 self.draft.set_text("");
-                if self.turns > 0 || self.remote_busy() || self.preparing_switch {
-                    self.transcript.push(
-                        Role::Error,
-                        "Stop the running turn before changing the connection".into(),
-                    );
+                if self.turns > 0 || self.remote_busy() || self.preparing_switch || self.forking {
+                    let message = if self.forking {
+                        "Wait for the session fork to finish before changing the connection"
+                    } else {
+                        "Stop the running turn before changing the connection"
+                    };
+                    self.transcript.push(Role::Error, message.into());
                     return;
                 }
                 let (endpoint, workspace) = text["/connect ".len()..]
