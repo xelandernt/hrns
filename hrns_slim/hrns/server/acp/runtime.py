@@ -57,6 +57,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import resolve_context_window
+from pydantic_ai_harness.shell import CommandFinishedEvent
 
 from hrns.server.capabilities import (
     CompactionCompleted,
@@ -110,6 +111,8 @@ from .runtime_types import (
     _finish_reason_to_stop_reason,
     _last_response,
     _LiveUsage,
+    _shell_tool_result,
+    _ShellOutcome,
     _to_acp_usage,
     _ToolCallFields,
     _TurnCancelled,
@@ -954,6 +957,7 @@ class SessionRuntime(
         )
         return _ToolCallFields(
             title=presentation.title or call.tool_name,
+            name=call.tool_name,
             kind=presentation.kind or default_kind,
             content=list(presentation.content) or None,
             locations=list(presentation.locations) or None,
@@ -1020,6 +1024,11 @@ class SessionRuntime(
                     ],
                 ),
             )
+        elif isinstance(event, CommandFinishedEvent):
+            if event.tool_call_id is not None:
+                turn.shell_outcomes[event.tool_call_id] = _ShellOutcome(
+                    pid=event.pid, exit_code=event.exit_code
+                )
         elif isinstance(event, PartStartEvent):
             part = event.part
             if isinstance(part, TextPart) and part.content:
@@ -1047,6 +1056,7 @@ class SessionRuntime(
                 updates.start_tool_call(
                     tool_call_id=call.tool_call_id,
                     title=fields.title,
+                    name=fields.name,
                     kind=fields.kind,
                     status=status,
                     content=fields.content,
@@ -1056,14 +1066,20 @@ class SessionRuntime(
             )
         elif isinstance(event, FunctionToolResultEvent):
             part = event.part
+            shell_outcome = turn.shell_outcomes.pop(part.tool_call_id, None)
+            content: list[updates.ToolCallContent] | None = None
+            meta: dict[str, object] | None = None
             if isinstance(part, RetryPromptPart):
                 status, raw_output = "failed", part.model_response()
             elif part.tool_call_id in turn.denied:
                 status, raw_output = "failed", part.content
+            elif shell_outcome is not None:
+                raw_output = part.content
+                status, content, meta = _shell_tool_result(shell_outcome, raw_output)
             else:
                 status, raw_output = "completed", part.content
+                content = final_subagent_content(turn, part.tool_call_id, raw_output)
             turn.resulted.add(part.tool_call_id)
-            content = final_subagent_content(turn, part.tool_call_id, raw_output)
             await self._send_update(
                 turn,
                 updates.update_tool_call(
@@ -1075,5 +1091,6 @@ class SessionRuntime(
                         if part.tool_name == "shell" and isinstance(raw_output, str)
                         else bounded_jsonable(raw_output)
                     ),
+                    meta=meta,
                 ),
             )

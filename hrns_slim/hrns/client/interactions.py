@@ -43,6 +43,7 @@ class PermissionRequest:
     title: str
     kind: str
     status: str
+    name: str | None = None
     options: tuple[dict[str, str], ...] = ()
     raw_input: Any = None
     detail: str = ""

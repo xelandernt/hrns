@@ -46,23 +46,27 @@ def start_tool_call(
     tool_call_id: str,
     title: str,
     *,
+    name: str | None = None,
     kind: schema.ToolKind | None = None,
     status: schema.ToolCallStatus | None = None,
     content: Sequence[ToolCallContent] | None = None,
     locations: Sequence[schema.ToolCallLocation] | None = None,
     raw_input: object | None = None,
     raw_output: object | None = None,
+    meta: dict[str, object] | None = None,
 ) -> schema.ToolCallStart:
     return schema.ToolCallStart(
         session_update="tool_call",
         tool_call_id=tool_call_id,
         title=title,
+        name=name,
         kind=kind,
         status=status,
         content=list(content) if content is not None else None,
         locations=list(locations) if locations is not None else None,
         raw_input=raw_input,
         raw_output=raw_output,
+        field_meta=meta,
     )
 
 
@@ -70,23 +74,27 @@ def update_tool_call(
     tool_call_id: str,
     *,
     title: str | None = None,
+    name: str | None = None,
     kind: schema.ToolKind | None = None,
     status: schema.ToolCallStatus | None = None,
     content: Sequence[ToolCallContent] | None = None,
     locations: Sequence[schema.ToolCallLocation] | None = None,
     raw_input: object | None = None,
     raw_output: object | None = None,
+    meta: dict[str, object] | None = None,
 ) -> schema.ToolCallProgress:
     return schema.ToolCallProgress(
         session_update="tool_call_update",
         tool_call_id=tool_call_id,
         title=title,
+        name=name,
         kind=kind,
         status=status,
         content=list(content) if content is not None else None,
         locations=list(locations) if locations is not None else None,
         raw_input=raw_input,
         raw_output=raw_output,
+        field_meta=meta,
     )
 
 

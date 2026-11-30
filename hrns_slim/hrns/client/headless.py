@@ -149,6 +149,8 @@ class HeadlessRun:
                     "detail": "",
                 },
             )
+            if event.name:
+                entry["name"] = event.name
             if event.title:
                 entry["title"] = event.title
             if event.kind:
@@ -287,7 +289,7 @@ def _tool_detail(event: ToolEvent) -> str:
             parts.append(f"diff {block.get('path', '')}")
         elif kind == "terminal":
             parts.append(f"terminal {block.get('terminalId', '')}")
-    if event.raw_output is not None:
+    if not parts and event.raw_output is not None:
         try:
             rendered = json.dumps(event.raw_output, ensure_ascii=False, default=str)
         except Exception:

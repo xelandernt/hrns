@@ -23,8 +23,10 @@ from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.usage import RunUsage
 
+from . import updates
 from .content import PromptContentBlock
 from .presentation import ToolCallContent
+from .serialize import bounded_shell_output
 from .session import SessionUpdate
 
 _MODEL_CONFIG_ID = "model"
@@ -198,6 +200,39 @@ class _TurnCancelled(Exception):
     """Raised internally to unwind a turn the client cancelled mid-flight."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ShellOutcome:
+    """Exit metadata captured from ``CommandFinishedEvent`` for a ``shell`` tool call."""
+
+    pid: int
+    exit_code: int | None
+
+
+def _shell_tool_result(
+    outcome: _ShellOutcome,
+    raw_output: object,
+) -> tuple[schema.ToolCallStatus, list[updates.ToolCallContent] | None, dict[str, object] | None]:
+    """Derive ACP status, display content, and exit-code metadata for a ``shell`` result."""
+    status: schema.ToolCallStatus = "failed" if outcome.exit_code not in (None, 0) else "completed"
+    if not isinstance(raw_output, str):
+        meta: dict[str, object] | None = (
+            {"hrns/shell/exit_code": outcome.exit_code} if outcome.exit_code is not None else None
+        )
+        return status, None, meta
+    if outcome.exit_code is None:
+        # Background or timed-out command: keep the supervisor handles so PID/log paths stay visible.
+        return status, [updates.tool_text_content(bounded_shell_output(raw_output))], None
+    cleaned, marker, _ = raw_output.rpartition(f"PID: {outcome.pid} (")
+    if marker:
+        cleaned = cleaned.rstrip("\n")
+        content: list[updates.ToolCallContent] | None = (
+            [updates.tool_text_content(bounded_shell_output(cleaned))] if cleaned else []
+        )
+    else:
+        content = None
+    return status, content, {"hrns/shell/exit_code": outcome.exit_code}
+
+
 @dataclass(kw_only=True)
 class _TurnState:
     """Per-turn state shared by the stream handlers."""
@@ -212,6 +247,7 @@ class _TurnState:
     announced_status: dict[str, schema.ToolCallStatus] = field(
         default_factory=dict[str, schema.ToolCallStatus]
     )
+    shell_outcomes: dict[str, _ShellOutcome] = field(default_factory=dict[str, _ShellOutcome])
     subagent_logs: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
     subagent_step_index: dict[str, dict[str, int]] = field(
         default_factory=dict[str, dict[str, int]]
@@ -222,6 +258,7 @@ class _TurnState:
 @dataclass(frozen=True, kw_only=True)
 class _ToolCallFields:
     title: str
+    name: str
     kind: schema.ToolKind | None
     content: list[ToolCallContent] | None
     locations: list[schema.ToolCallLocation] | None

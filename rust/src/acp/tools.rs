@@ -95,14 +95,19 @@ pub(super) fn text_update(
         }
         SessionUpdate::ToolCall(call) => {
             let id = call.tool_call_id.to_string();
+            let exit_code = shell_exit_code(call.meta.as_ref());
+            let has_content = !call.content.is_empty();
             let state = ToolState {
                 title: call.title,
+                name: call.name,
                 status: call.status,
                 kind: Some(call.kind),
                 content: call.content,
+                has_content,
                 locations: call.locations,
                 raw_input: call.raw_input,
                 raw_output: call.raw_output,
+                exit_code,
             };
             let event = state.event(&id);
             tools.insert(id, state);
@@ -244,18 +249,27 @@ impl ToolDisplay {
 #[derive(Clone, Default)]
 pub(super) struct ToolState {
     title: String,
+    name: Option<String>,
     status: ToolCallStatus,
     kind: Option<ToolKind>,
     content: Vec<ToolCallContent>,
+    has_content: bool,
     locations: Vec<ToolCallLocation>,
     raw_input: Option<serde_json::Value>,
     raw_output: Option<serde_json::Value>,
+    exit_code: Option<i64>,
 }
 
 impl ToolState {
     pub(super) fn apply(&mut self, update: &agent_client_protocol::v1::schema::ToolCallUpdate) {
-        if let Some(title) = update.fields.title.clone() {
-            self.title = title;
+        if let Some(title) = &update.fields.title {
+            self.title.clone_from(title);
+        }
+        if let Some(name) = &update.fields.name {
+            match &mut self.name {
+                Some(existing) => existing.clone_from(name),
+                None => self.name = Some(name.clone()),
+            }
         }
         if let Some(status) = update.fields.status {
             self.status = status;
@@ -266,15 +280,26 @@ impl ToolState {
         if let Some(locations) = &update.fields.locations {
             self.locations.clone_from(locations);
         }
-        if let Some(content) = update.fields.content.clone() {
-            self.content = content;
+        if let Some(content) = &update.fields.content {
+            self.content.clone_from(content);
+            self.has_content = true;
         }
-        if let Some(raw_input) = update.fields.raw_input.clone() {
-            self.raw_input = Some(raw_input);
+        if let Some(raw_input) = &update.fields.raw_input {
+            self.raw_input = Some(raw_input.clone());
         }
-        if let Some(raw_output) = update.fields.raw_output.clone() {
-            self.raw_output = Some(raw_output);
+        if let Some(raw_output) = &update.fields.raw_output {
+            self.raw_output = Some(raw_output.clone());
         }
+        if let Some(exit_code) = shell_exit_code(update.meta.as_ref()) {
+            self.exit_code = Some(exit_code);
+        }
+    }
+
+    fn tool_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.title)
     }
 
     fn event(&self, id: &str) -> Event {
@@ -291,7 +316,8 @@ impl ToolState {
             .content
             .iter()
             .any(|part| matches!(part, ToolCallContent::Diff(_)));
-        let presentation = tool_input::present(&self.title, input, has_diff);
+        let tool_name = self.tool_name();
+        let presentation = tool_input::present(tool_name, input, has_diff);
         if presentation.is_none() && self.is_shell(input) {
             return self.shell_display(input);
         }
@@ -328,7 +354,7 @@ impl ToolState {
             preview_output: self.status == ToolCallStatus::Failed
                 || matches!(self.kind, Some(ToolKind::Read | ToolKind::Search))
                 || matches!(
-                    self.title.as_str(),
+                    tool_name,
                     "read_file"
                         | "read_text_file"
                         | "list_files"
@@ -348,10 +374,11 @@ impl ToolState {
 
     fn is_shell(&self, input: &serde_json::Value) -> bool {
         matches!(
-            self.title.as_str(),
+            self.tool_name(),
             "shell" | "bash" | "terminal" | "execute" | "run_command"
         ) || (self.kind == Some(ToolKind::Execute)
-            && (tool_input::text(input, "command").is_some() || self.title.starts_with("Run ")))
+            && (tool_input::text(input, "command").is_some()
+                || (self.name.is_none() && self.title.starts_with("Run "))))
     }
 
     fn shell_display(&self, input: &serde_json::Value) -> ToolDisplay {
@@ -378,27 +405,21 @@ impl ToolState {
                 _ => None,
             })
             .collect();
-        let raw = self.raw_output.as_ref();
-        let detail = if content.is_empty() {
-            raw.map_or_else(String::new, tool_input::pretty_value)
-        } else {
+        let output = if self.has_content {
             content.join("\n")
-        };
-        let (output, exit_code) = shell_result(&detail);
-        let status = if self.status == ToolCallStatus::Completed
-            && exit_code.is_some_and(|code| code != 0)
-        {
-            ToolCallStatus::Failed
         } else {
-            self.status
+            self.raw_output
+                .as_ref()
+                .map_or_else(String::new, tool_input::pretty_value)
         };
+        let status = self.status;
         let title = match status {
             ToolCallStatus::Pending => "Queued",
             ToolCallStatus::InProgress => "Running",
-            ToolCallStatus::Failed if exit_code.is_none() => "Failed",
+            ToolCallStatus::Failed if self.exit_code.is_none() => "Failed",
             _ => "Ran",
         };
-        let subject = match exit_code {
+        let subject = match self.exit_code {
             Some(code) if code != 0 => format!("{summary}  (exit {code})"),
             _ => summary,
         };
@@ -408,7 +429,7 @@ impl ToolState {
             status,
             detail: arguments,
             detail_blocks: Vec::new(),
-            output: output.to_owned(),
+            output,
             preview_output: true,
             shell: true,
         }
@@ -449,9 +470,11 @@ impl ToolState {
         ]
         .into_iter()
         .find_map(|key| tool_input::text(arguments, key));
-        let inferred = match self.title.as_str() {
+        let inferred = match self.tool_name() {
             "read_file" | "read_text_file" => "Read",
-            "write_file" | "write_text_file" | "edit_file" | "apply_patch" => "Edit",
+            "write_file" | "write_text_file" | "edit_file" | "apply_patch" | "apply_changes" => {
+                "Edit"
+            }
             "list_files" | "list_directory" => "List",
             "grep" | "glob" | "search_files" | "find_files" => "Search",
             "shell" | "bash" | "terminal" | "execute" | "run_command" => "Run",
@@ -470,26 +493,24 @@ impl ToolState {
                     .unwrap_or_default(),
             )
         } else {
-            let subject =
-                if !self.title.is_empty() && inferred.is_empty() && self.title.contains(' ') {
-                    let (leading, remainder) =
-                        self.title.split_once(' ').unwrap_or((&self.title, ""));
-                    if leading.eq_ignore_ascii_case(verb) {
-                        remainder.to_owned()
-                    } else {
-                        self.title.clone()
-                    }
+            let subject = if !self.title.is_empty() && self.title.contains(' ') {
+                let (leading, remainder) = self.title.split_once(' ').unwrap_or((&self.title, ""));
+                if leading.eq_ignore_ascii_case(verb) {
+                    remainder.to_owned()
                 } else {
-                    location
-                        .or_else(|| input.map(str::to_owned))
-                        .or_else(|| {
-                            (inferred.is_empty()
-                                && !self.title.is_empty()
-                                && !self.title.eq_ignore_ascii_case(verb))
-                            .then(|| self.title.clone())
-                        })
-                        .unwrap_or_default()
-                };
+                    self.title.clone()
+                }
+            } else {
+                location
+                    .or_else(|| input.map(str::to_owned))
+                    .or_else(|| {
+                        (inferred.is_empty()
+                            && !self.title.is_empty()
+                            && !self.title.eq_ignore_ascii_case(verb))
+                        .then(|| self.title.clone())
+                    })
+                    .unwrap_or_default()
+            };
             (verb.into(), subject)
         }
     }
@@ -537,37 +558,8 @@ impl ToolState {
     }
 }
 
-// The workspace shell ends a completed result with its supervisor handles and exit record.
-fn shell_result(text: &str) -> (&str, Option<i64>) {
-    let text = text.trim_end();
-    let Some((handles, exit)) = text.rsplit_once('\n') else {
-        return (text, None);
-    };
-    let Some(exit) = serde_json::from_str::<serde_json::Value>(exit).ok() else {
-        return (text, None);
-    };
-    let (output, trailer) = handles
-        .rsplit_once("\nPID: ")
-        .unwrap_or(("", handles.strip_prefix("PID: ").unwrap_or("")));
-    let mut lines = trailer.lines();
-    let pid = lines
-        .next()
-        .and_then(|line| line.split_once(" (supervisor; use `"))
-        .and_then(|(pid, _)| pid.parse::<u64>().ok());
-    if pid.is_some()
-        && exit.get("pid").and_then(serde_json::Value::as_u64) == pid
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("Output: "))
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("Status: "))
-        && lines.next().is_none()
-        && let Some(code) = exit.get("exit_code").and_then(serde_json::Value::as_i64)
-    {
-        return (output, Some(code));
-    }
-    (text, None)
+fn shell_exit_code(meta: Option<&agent_client_protocol::v1::schema::Meta>) -> Option<i64> {
+    meta?.get("hrns/shell/exit_code")?.as_i64()
 }
 
 pub fn status_label(status: ToolCallStatus) -> &'static str {

@@ -266,7 +266,15 @@ highlighted slash commands share the theme's system, warning, or error color
 according to severity. The rest of the body uses the normal text color.
 
 ACP tool calls are keyed by `tool_call_id`, merged from start and progress updates, and
-shown as compact rows with status markers and disclosure arrows. Click a tool
+shown as compact rows with status markers and disclosure arrows. The server populates
+ACP's `ToolCall.name` (`name=call.tool_name`) on every `tool_call` start and
+`session/request_permission` payload alongside a human-readable `title`, `kind`,
+`locations`, and `diff` content (including `apply_changes` batches and capability tools).
+For `shell` calls, the server consumes `CommandFinishedEvent` to mark non-zero exits
+`status="failed"`, strip the supervisor handle trailer into clean text `content`, and
+attach `_meta["hrns/shell/exit_code"]`; the Rust TUI matches built-in renderers against
+`name` (falling back to `title` for third-party ACP agents) and relies on the server's
+status and metadata rather than parsing raw output text. Click a tool
 header to expand or collapse its output. `Ctrl-O` toggles details in bulk for
 the current transcript. New tool calls start collapsed. Shell, read, list,
 search, and failed calls show up to two output rows and an indicator when

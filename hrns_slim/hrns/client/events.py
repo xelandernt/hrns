@@ -57,6 +57,7 @@ class ToolEvent:
     kind: str
     status: str
     is_new: bool
+    name: str | None = None
     content: tuple[dict[str, Any], ...] = ()
     locations: tuple[dict[str, str], ...] = ()
     raw_input: Any = None

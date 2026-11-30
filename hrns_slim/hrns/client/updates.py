@@ -61,6 +61,8 @@ def tool_event(
     title = getattr(update, "title", "") or ""
     if is_new and not title:
         title = getattr(update, "tool_call_id", "") or "tool"
+    raw_name = getattr(update, "name", None)
+    name = raw_name if isinstance(raw_name, str) and raw_name else None
     return ToolEvent(
         session_id=session_id,
         tool_call_id=getattr(update, "tool_call_id", "") or "",
@@ -68,6 +70,7 @@ def tool_event(
         kind=str(getattr(update, "kind", "") or ""),
         status=str(getattr(update, "status", "") or ""),
         is_new=is_new,
+        name=name,
         content=tuple(content),
         locations=locations,
         raw_input=_raw_arguments(getattr(update, "raw_input", None)),
