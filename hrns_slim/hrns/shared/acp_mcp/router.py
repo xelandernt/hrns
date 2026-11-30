@@ -65,15 +65,17 @@ class SdkAcpChannel(AcpChannel):
     def install(
         self,
         *,
+        router: MessageRouter | None = None,
         request_handler: Callable[[object], Awaitable[object | None]] | None = None,
         notification_handler: Callable[[object], Awaitable[object | None]] | None = None,
     ) -> None:
-        handler = getattr(self._raw, "_handler", None)
-        add_route = getattr(handler, "add_route", None)
-        if not isinstance(handler, MessageRouter) or not callable(add_route):
-            raise TypeError("the ACP connection was not built with the SDK's MessageRouter")
+        if router is None:
+            handler = getattr(self._raw, "_handler", None)
+            if not isinstance(handler, MessageRouter):
+                raise TypeError("the ACP connection was not built with the SDK's MessageRouter")
+            router = handler
         if request_handler is not None:
-            add_route(
+            router.add_route(
                 Route(
                     method=MCP_MESSAGE_METHOD,
                     func=request_handler,
@@ -81,7 +83,7 @@ class SdkAcpChannel(AcpChannel):
                 )
             )
         if notification_handler is not None:
-            add_route(
+            router.add_route(
                 Route(
                     method=MCP_MESSAGE_METHOD,
                     func=notification_handler,
@@ -107,12 +109,14 @@ def bind_provider(connection: object, provider: McpOverAcpProvider) -> SdkAcpCha
     return channel
 
 
-def bind_caller(connection: object, caller: McpOverAcpCaller) -> SdkAcpChannel:
+def bind_caller(
+    connection: object, caller: McpOverAcpCaller, *, router: MessageRouter
+) -> SdkAcpChannel:
     """Install ``caller`` as the ``mcp/message`` notification handler."""
     channel = SdkAcpChannel(connection)
 
     async def notification_route(params: object) -> None:
         caller.handle_notification(channel, params)
 
-    channel.install(notification_handler=notification_route)
+    channel.install(router=router, notification_handler=notification_route)
     return channel

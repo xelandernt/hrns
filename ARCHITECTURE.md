@@ -973,7 +973,9 @@ selects a version per connection at `initialize` and hands the connection to eit
 `AgentProtocolRouter` because that router attaches the v1 side without
 `use_unstable_protocol`, which turns every unstable v1 method — providers, session
 titles, fork, archive, compaction — into `method_not_found`. The v1 leg here keeps
-them.
+them. The version selector passes the SDK's v1 message router to the adapter after
+attaching the connection so the adapter can register its stateless `mcp/message`
+notification handler on the router that handles v1 messages.
 
 `server/acp/v2_bridge.py` is the v2 leg while the runtime is still v1-shaped. It
 hands the v1 adapter a client connection whose sink is the v2 connection, so the

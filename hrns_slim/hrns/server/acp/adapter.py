@@ -12,6 +12,7 @@ from typing import Generic, Literal
 import acp
 from acp import schema
 from acp.interfaces import Client
+from acp.router import MessageRouter
 from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
@@ -76,7 +77,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
 
     def on_connect(self, conn: Client) -> None:
         self.attach_client(conn)
-        self._mcp_channel = bind_caller(conn, self._mcp_caller)
+
+    def bind_v1_mcp(self, conn: Client, router: MessageRouter) -> None:
+        self._mcp_channel = bind_caller(conn, self._mcp_caller, router=router)
 
     def attach_client(self, conn: Client) -> None:
         """Adopt a client connection without the MCP-over-ACP binding.
