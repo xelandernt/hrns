@@ -78,10 +78,10 @@ from hrns.server.capabilities import (
     CommandHandled,
     CommandPrompt,
     Compaction,
+    Plan,
     Skills,
     SlashCommand,
     SlashCommands,
-    Todo,
 )
 from hrns.server.reasoning import native_efforts
 
@@ -369,15 +369,15 @@ _EXAMPLE_COMMANDS = SlashCommands[None](
 
 
 def agent_factory(session: SessionContext) -> AbstractAgent[None, str]:
-    # Todo emits native ACP plan updates for the client's Todos panel; AskUser
-    # travels as a form elicitation whenever the client advertises one. Skills
-    # advertises the two programmatic skills on ``session/new`` and expands a
+    # Plan emits native ACP plan_update / plan_removed updates for the client's Plan
+    # panel; AskUser travels as a form elicitation whenever the client advertises one.
+    # Skills advertises the two programmatic skills on ``session/new`` and expands a
     # ``$release-notes`` reference without a model round trip. Compaction opts
     # this agent into automatic tiered compaction plus ``/compact``, and
     # _EXAMPLE_COMMANDS advertises ``/status`` and ``/review`` over ACP.
     return Agent(
         deps_type=type(None),
-        capabilities=[Todo(), AskUser(), _EXAMPLE_SKILLS, Compaction(), _EXAMPLE_COMMANDS],
+        capabilities=[Plan(), AskUser(), _EXAMPLE_SKILLS, Compaction(), _EXAMPLE_COMMANDS],
     )
 
 

@@ -110,6 +110,23 @@ def tool_diff_content(
     )
 
 
+def update_plan_items(
+    plan_id: str,
+    entries: Sequence[schema.PlanEntry],
+) -> schema.AgentPlanContentUpdate:
+    return schema.AgentPlanContentUpdate(
+        session_update="plan_update",
+        plan=schema.PlanUpdateItems(plan_id=plan_id, entries=list(entries)),
+    )
+
+
+def update_plan_removed(plan_id: str) -> schema.AgentPlanRemovedUpdate:
+    return schema.AgentPlanRemovedUpdate(
+        session_update="plan_removed",
+        plan_id=plan_id,
+    )
+
+
 def update_available_commands(
     commands: Sequence[schema.AvailableCommand],
 ) -> schema.AvailableCommandsUpdate:

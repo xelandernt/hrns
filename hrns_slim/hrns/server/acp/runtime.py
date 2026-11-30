@@ -64,17 +64,17 @@ from hrns.server.capabilities import (
     CompactionFailed,
     CompactionStarted,
     CompactionSummaryChunkEvent,
+    PlanStore,
+    PlanUpdated,
     SubAgentModelContext,
-    TodoStore,
-    TodoUpdated,
     bind_invoked_skills,
+    bind_plan_store,
     bind_subagent_event_handler,
     bind_subagent_model_context,
     find_skills,
     find_subagents,
 )
 from hrns.server.capabilities.compaction import COMPACTION_META_KEY, _compaction_meta
-from hrns.server.capabilities.todo import _bind_todo_store
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
@@ -148,6 +148,7 @@ __all__ = [
 ]
 
 _logger = logging.getLogger(__name__)
+_DEFAULT_PLAN_ID = "plan"
 
 
 class SessionRuntime(
@@ -220,8 +221,14 @@ class SessionRuntime(
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.compaction is not None
 
+    def _supports_plan_updates(self) -> bool:
+        caps = self._client_capabilities
+        return caps is not None and caps.plan is not None
+
     def _replayable_update(self, update: SessionUpdate) -> SessionUpdate | None:
-        """Translate persisted compaction updates for clients without compaction support."""
+        """Translate or gate persisted updates for the attached client's capabilities."""
+        if isinstance(update, (schema.AgentPlanContentUpdate, schema.AgentPlanRemovedUpdate)):
+            return update if self._supports_plan_updates() else None
         if self._supports_compaction_updates():
             return update
         if isinstance(update, schema.SessionUpdateCompactionSummaryChunk):
@@ -281,7 +288,7 @@ class SessionRuntime(
             model=stored.model,
             setting_selections=dict(stored.setting_selections),
             permission_mode=stored.permission_mode,
-            todos=TodoStore(items=stored.todos),
+            plan=PlanStore(items=stored.plan),
             invoked_skills=set(stored.skills),
             title=stored.title,
         )
@@ -303,7 +310,7 @@ class SessionRuntime(
             model=state.model,
             setting_selections=dict(state.setting_selections),
             permission_mode=state.permission_mode,
-            todos=state.todos.items,
+            plan=state.plan.items,
             skills=tuple(sorted(state.invoked_skills)),
             title=state.title,
         )
@@ -664,7 +671,7 @@ class SessionRuntime(
                     else None
                 )
                 with (
-                    _bind_todo_store(state.todos),
+                    bind_plan_store(state.plan),
                     bind_invoked_skills(state.invoked_skills),
                     bind_subagent_event_handler(handle_subagent_stream),
                     bind_subagent_model_context(subagent_models),
@@ -792,7 +799,7 @@ class SessionRuntime(
             if self.observer is not None:
                 self.observer.interrupted(captured)
             await self._fail_outstanding_tool_calls(turn)
-            await self._persist_interrupted_todos(state, turn)
+            await self._persist_interrupted_plan(state, turn)
             raise
 
         if usage.cost is not None:
@@ -843,11 +850,15 @@ class SessionRuntime(
         self._title = title
         await self._deliver_update(schema.SessionInfoUpdate(title=title))
 
-    async def _persist_interrupted_todos(
+    async def _persist_interrupted_plan(
         self, state: SessionState[AgentDepsT], turn: _TurnState
     ) -> None:
-        """Retain published todo changes even when the turn does not commit history."""
-        plans = [update for update in turn.updates if isinstance(update, schema.AgentPlanUpdate)]
+        """Retain published plan changes even when the turn does not commit history."""
+        plans = [
+            update
+            for update in turn.updates
+            if isinstance(update, (schema.AgentPlanContentUpdate, schema.AgentPlanRemovedUpdate))
+        ]
         if plans:
             state.transcript.append(plans[-1])
             self.live_updates = []
@@ -1011,19 +1022,21 @@ class SessionRuntime(
                     meta=_compaction_meta(mode=event.mode),
                 ),
             )
-        elif isinstance(event, TodoUpdated):
-            await self._send_update(
-                turn,
-                schema.AgentPlanUpdate(
-                    session_update="plan",
-                    entries=[
+        elif isinstance(event, PlanUpdated):
+            plan_update: SessionUpdate = (
+                updates.update_plan_items(
+                    _DEFAULT_PLAN_ID,
+                    [
                         schema.PlanEntry(
                             content=item.content, priority=item.priority, status=item.status
                         )
                         for item in event.items
                     ],
-                ),
+                )
+                if event.items
+                else updates.update_plan_removed(_DEFAULT_PLAN_ID)
             )
+            await self._send_update(turn, plan_update)
         elif isinstance(event, CommandFinishedEvent):
             if event.tool_call_id is not None:
                 turn.shell_outcomes[event.tool_call_id] = _ShellOutcome(

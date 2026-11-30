@@ -13,6 +13,7 @@ use self::actions::ActionBlocks;
 use crate::acp::{CompactionEvent, CompactionPhase, PermissionRequest, ToolDisplay};
 use entry::{CompactionMeta, Entry};
 pub use entry::{ManualApproval, Role};
+pub(crate) use entry::{inline as inline_markdown, markdown_heading};
 pub(crate) use layout::{wrap, wrap_up_to};
 
 #[derive(Default)]

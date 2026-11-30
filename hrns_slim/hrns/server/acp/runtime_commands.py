@@ -32,14 +32,14 @@ from hrns.server.capabilities import (
     CommandContext,
     CommandHandled,
     CommandPrompt,
+    PlanStore,
     SlashCommand,
-    TodoStore,
     bind_invoked_skills,
+    bind_plan_store,
     find_slash_commands,
     parse_slash_command,
 )
 from hrns.server.capabilities.commands import run_command_handler
-from hrns.server.capabilities.todo import _bind_todo_store
 
 from . import updates
 from .content import PromptContentBlock
@@ -212,7 +212,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         native_run_id = uuid4().hex
         try:
             with (
-                _bind_todo_store(TodoStore(items=state.todos.items)),
+                bind_plan_store(PlanStore(items=state.plan.items)),
                 bind_invoked_skills(set(state.invoked_skills)),
             ):
                 async with self._agent.run_stream_events(

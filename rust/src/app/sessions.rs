@@ -1,10 +1,8 @@
 use std::path::PathBuf;
 
-use agent_client_protocol::v1::schema::{
-    PlanEntry, SessionConfigOption, SessionConfigOptionCategory,
-};
+use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigOptionCategory};
 
-use crate::acp::{Action, ExecutionStatus, ModelChange, SessionTarget};
+use crate::acp::{Action, ExecutionStatus, ModelChange, PlanUpdateEvent, SessionTarget};
 use crate::attachments::{MAX_PROMPT_BYTES, Prompt};
 use crate::options;
 use crate::preferences::ApprovalMode;
@@ -375,23 +373,36 @@ impl App {
         }
     }
 
-    pub(super) fn update_plan(&mut self, plan: Vec<PlanEntry>) {
-        if !plan.is_empty() && !self.todo_auto_opened {
-            self.todo_auto_opened = true;
-            self.todo_open = true;
-        }
-        self.plan = plan;
+    pub(super) fn reset_plans(&mut self) {
+        self.plans.clear();
+        self.plan_open = false;
+        self.plan_auto_opened = false;
+        self.plan_scroll = None;
     }
 
-    pub(super) fn show_todos(&mut self) {
-        self.todo_open = true;
-        self.todo_scroll = Some(0);
+    pub(super) fn update_plan(&mut self, update: PlanUpdateEvent) {
+        let non_empty = self.plans.apply(update);
+        if non_empty && !self.plan_auto_opened {
+            self.plan_auto_opened = true;
+            self.plan_open = true;
+        }
+        if self.plans.is_empty() {
+            self.plan_auto_opened = false;
+            if self.plan_scroll.is_none() {
+                self.plan_open = false;
+            }
+        }
+    }
+
+    pub(super) fn show_plan(&mut self) {
+        self.plan_open = true;
+        self.plan_scroll = Some(0);
     }
 
     pub fn toggle_sidebar(&mut self) {
-        if self.todo_open {
-            self.todo_open = false;
-            self.todo_scroll = None;
+        if self.plan_open {
+            self.plan_open = false;
+            self.plan_scroll = None;
             self.preferences.sidebar = false;
             self.save_preferences();
             return;

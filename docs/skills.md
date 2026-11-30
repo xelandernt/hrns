@@ -244,6 +244,6 @@ the dedicated bundled-file tools require a model-loadable capability.
 | The ACP catalog and prompt reference | `hrns.server.acp.adapter` |
 | The client-side `$name` scanner | `hrns.client.skills` |
 
-`Skills` is a capability in the same sense as [`Coder` and `Todo`](capabilities.md): if
+`Skills` is a capability in the same sense as [`Coder` and `Plan`](capabilities.md): if
 you build your own agent, add it to the capability list and the adapter finds it, so the
 adapter advertises the catalog and supports `$name` invocation.

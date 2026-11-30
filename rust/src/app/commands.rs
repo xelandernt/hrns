@@ -35,7 +35,7 @@ impl App {
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
-                    "Transcript  /details · /thoughts · /find <text> · /copy · /export [path] · /todo"
+                    "Transcript  /details · /thoughts · /find <text> · /copy · /export [path] · /plan"
                         .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /yolo · /theme · /sidebar".to_owned(),
@@ -140,9 +140,9 @@ impl App {
                 self.draft.submit();
                 self.show_mcp();
             }
-            "/todo" | "/todos" => {
+            "/plan" => {
                 self.draft.submit();
-                self.show_todos();
+                self.show_plan();
             }
             "/providers" | "/provider" => {
                 self.draft.submit();
@@ -605,8 +605,8 @@ impl App {
             ("sidebar", Some(value)) => {
                 if let Some(value) = parse_on_off(value) {
                     self.preferences.sidebar = value;
-                    self.todo_open = false;
-                    self.todo_scroll = None;
+                    self.plan_open = false;
+                    self.plan_scroll = None;
                     self.save_preferences();
                 }
             }

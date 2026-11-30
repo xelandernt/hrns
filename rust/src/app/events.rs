@@ -1,6 +1,6 @@
 use agent_client_protocol::v1::schema::ToolKind;
 
-use crate::acp::{Event, PermissionRequest};
+use crate::acp::{Event, PermissionRequest, PlanUpdateEvent};
 use crate::attachments::MAX_PROMPT_BYTES;
 use crate::elicitation::FormState;
 use crate::mcp_types::ConsentDecision;
@@ -18,7 +18,7 @@ impl App {
                 | Event::Chunk(_)
                 | Event::Thought(_)
                 | Event::Tool { .. }
-                | Event::Plan(_)
+                | Event::Plan(PlanUpdateEvent::Upsert { .. })
         ) {
             self.prompted = true;
         }
@@ -84,12 +84,17 @@ impl App {
                     } else if self.session.is_some() {
                         self.clear_queue_for_switch();
                     }
-                    self.plan.clear();
-                    self.todo_auto_opened = false;
-                    self.todo_scroll = self.todo_scroll.map(|_| 0);
+                    self.reset_plans();
+                } else if loaded {
+                    self.plans.clear();
                 }
-                if let Some(plan) = self.replay_plan.take() {
-                    self.update_plan(plan);
+                let replay_plans = std::mem::take(&mut self.replay_plans);
+                for update in replay_plans {
+                    self.update_plan(update);
+                }
+                if loaded && self.plans.is_empty() && self.plan_scroll.is_none() {
+                    self.plan_open = false;
+                    self.plan_auto_opened = false;
                 }
                 self.session = Some(session);
                 if let Some(state) = execution {
@@ -226,11 +231,11 @@ impl App {
                     self.command_status = Some(format!("{} is already attached", attachment.name));
                 }
             }
-            Event::Plan(plan) => {
+            Event::Plan(update) => {
                 if self.ready {
-                    self.update_plan(plan);
+                    self.update_plan(update);
                 } else {
-                    self.replay_plan = Some(plan);
+                    self.replay_plans.push(update);
                 }
             }
             Event::Usage { context, cost } => {
@@ -364,7 +369,7 @@ impl App {
                     self.session_request,
                     Err("Disconnected from the agent".into()),
                 );
-                self.replay_plan = None;
+                self.replay_plans.clear();
                 self.providers = None;
                 if let Some(modal) = &mut self.btw
                     && modal.streaming
@@ -399,9 +404,8 @@ impl App {
                 self.prompted = false;
                 self.ready = false;
                 self.transcript.begin_replay();
-                self.replay_plan = None;
-                self.plan.clear();
-                self.todo_auto_opened = false;
+                self.replay_plans.clear();
+                self.reset_plans();
                 self.usage = None;
                 self.usage_cost = None;
                 self.last_usage_tokens = None;
@@ -466,7 +470,7 @@ impl App {
             }
             Event::SwitchReplayReset => {
                 self.transcript.retry_replay();
-                self.replay_plan = None;
+                self.replay_plans.clear();
                 self.event(Event::Connecting);
             }
             Event::McpConsent {

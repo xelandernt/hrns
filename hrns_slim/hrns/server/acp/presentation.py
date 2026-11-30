@@ -230,18 +230,20 @@ def _present_ask_user(args: Mapping[str, object]) -> ToolCallPresentation:
     return ToolCallPresentation(kind="other", title=title)
 
 
-def _present_read_todos(_args: Mapping[str, object]) -> ToolCallPresentation:
-    return ToolCallPresentation(kind="read", title="Read todos")
+def _present_read_plan(_args: Mapping[str, object]) -> ToolCallPresentation:
+    return ToolCallPresentation(kind="read", title="Read plan")
 
 
-def _present_write_todos(args: Mapping[str, object]) -> ToolCallPresentation:
+def _present_write_plan(args: Mapping[str, object]) -> ToolCallPresentation:
     items = args.get("items")
     if isinstance(items, list):
         title = (
-            "Clear todos" if not items else f"Update {_count_label(len(items), 'todo', 'todos')}"
+            "Clear plan"
+            if not items
+            else f"Update plan ({_count_label(len(items), 'step', 'steps')})"
         )
     else:
-        title = "Update todos"
+        title = "Update plan"
     return ToolCallPresentation(kind="think", title=title)
 
 
@@ -322,8 +324,8 @@ _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | Non
     "delegate_task": _present_delegate,
     "list_models": _present_list_models,
     "ask_user_question": _present_ask_user,
-    "read_todos": _present_read_todos,
-    "write_todos": _present_write_todos,
+    "read_plan": _present_read_plan,
+    "write_plan": _present_write_plan,
     "load_capability": _present_load_capability,
     "read_skill_resource": _present_read_skill_resource,
     "run_skill_script": _present_run_skill_script,

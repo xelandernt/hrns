@@ -11,9 +11,10 @@ use unicode_width::UnicodeWidthStr;
 use super::super::picker::{Picker, Row, Source, context_tier};
 use super::super::{App, DETAILS_CHOICES};
 use super::overlays::draw_choice_list;
+use crate::acp::PlanContent;
 use crate::options;
 use crate::theme::Palette;
-use crate::transcript::wrap_up_to;
+use crate::transcript::{inline_markdown, markdown_heading, wrap_up_to};
 
 impl App {
     pub(super) fn draw_picker(
@@ -434,13 +435,19 @@ impl App {
             .map_or_else(Line::default, Line::from)
     }
 
-    pub(super) fn draw_todos(&mut self, frame: &mut Frame, area: Rect, palette: &Palette) {
-        let focused = self.todo_scroll.is_some();
+    pub(super) fn draw_plan(&mut self, frame: &mut Frame, area: Rect, palette: &Palette) {
+        let focused = self.plan_scroll.is_some();
+        let active_count = self.plans.non_empty_count();
+        let title = if active_count > 1 {
+            format!(" Plan ({active_count}) ")
+        } else {
+            " Plan ".into()
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(palette.accent))
             .style(Style::default().bg(palette.panel))
-            .title(" Todos ")
+            .title(title)
             .title_style(Style::default().fg(palette.accent).bold());
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
@@ -451,39 +458,69 @@ impl App {
             Constraint::Length(u16::from(focused)),
         ])
         .areas(inner);
-        let done = self
-            .plan
-            .iter()
-            .filter(|item| item.status == PlanEntryStatus::Completed)
-            .count();
-        let summary_text = if self.plan.is_empty() {
-            "No plan yet.".into()
-        } else {
-            format!("{done} of {} done", self.plan.len())
+        let (summary_text, all_lines): (String, Vec<Line<'_>>) = match self.plans.active() {
+            None => ("No plan yet.".into(), Vec::new()),
+            Some((_, PlanContent::Items(items))) => {
+                let done = items
+                    .iter()
+                    .filter(|item| item.status == PlanEntryStatus::Completed)
+                    .count();
+                let lines = items
+                    .iter()
+                    .map(|item| {
+                        let (marker, content) = match item.status {
+                            PlanEntryStatus::Completed => {
+                                ("●", item.content.as_str().fg(palette.muted))
+                            }
+                            PlanEntryStatus::InProgress => ("◐", item.content.as_str().bold()),
+                            _ => ("○", item.content.as_str().fg(palette.foreground)),
+                        };
+                        let mut line =
+                            Line::from(vec![marker.fg(palette.muted), " ".into(), content]);
+                        if item.priority == PlanEntryPriority::High {
+                            line.push_span("  high".fg(palette.warning).bold());
+                        }
+                        line
+                    })
+                    .collect();
+                (format!("{done} of {} done", items.len()), lines)
+            }
+            Some((id, PlanContent::Markdown { content, path })) => {
+                let summary_label = path.as_deref().map_or_else(
+                    || id.chars().filter(|ch| !ch.is_control()).collect(),
+                    str::to_owned,
+                );
+                let mut in_code_fence = false;
+                let lines = content
+                    .lines()
+                    .map(|raw| {
+                        let trimmed = raw.trim_start();
+                        if trimmed.starts_with("```") {
+                            in_code_fence = !in_code_fence;
+                            return Line::from(raw.fg(palette.muted));
+                        }
+                        if in_code_fence {
+                            return Line::from(raw.fg(palette.foreground)).bg(palette.surface);
+                        }
+                        if let Some(heading) = markdown_heading(raw) {
+                            return Line::from(heading.fg(palette.accent).bold());
+                        }
+                        Line::from(inline_markdown(raw))
+                    })
+                    .collect();
+                (summary_label, lines)
+            }
         };
         frame.render_widget(Paragraph::new(summary_text).fg(palette.muted), summary);
-        if let Some(offset) = &mut self.todo_scroll {
-            *offset =
-                (*offset).min(u16::try_from(self.plan.len().saturating_sub(1)).unwrap_or(u16::MAX));
+        let max_scroll = u16::try_from(all_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+        if let Some(offset) = &mut self.plan_scroll {
+            *offset = (*offset).min(max_scroll);
         }
-        let lines = self
-            .plan
-            .iter()
-            .skip(usize::from(self.todo_scroll.unwrap_or(0)))
-            .map(|item| {
-                let (marker, content) = match item.status {
-                    PlanEntryStatus::Completed => ("●", item.content.as_str().fg(palette.muted)),
-                    PlanEntryStatus::InProgress => ("◐", item.content.as_str().bold()),
-                    _ => ("○", item.content.as_str().fg(palette.foreground)),
-                };
-                let mut line = Line::from(vec![marker.fg(palette.muted), " ".into(), content]);
-                if item.priority == PlanEntryPriority::High {
-                    line.push_span("  high".fg(palette.warning).bold());
-                }
-                line
-            })
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), entries);
+        let visible: Vec<Line<'_>> = all_lines
+            .into_iter()
+            .skip(usize::from(self.plan_scroll.unwrap_or(0)))
+            .collect();
+        frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), entries);
         if focused {
             frame.render_widget(
                 Paragraph::new("PgUp/PgDn scroll · Esc close").fg(palette.muted),

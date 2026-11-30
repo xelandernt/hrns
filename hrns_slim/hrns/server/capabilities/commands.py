@@ -76,7 +76,8 @@ class CommandContext(Generic[AgentDepsT]):
             | schema.AgentThoughtChunk
             | schema.ToolCallStart
             | schema.ToolCallProgress
-            | schema.AgentPlanUpdate
+            | schema.AgentPlanContentUpdate
+            | schema.AgentPlanRemovedUpdate
             | schema.AvailableCommandsUpdate
             | schema.CurrentModeUpdate
             | schema.ConfigOptionUpdate

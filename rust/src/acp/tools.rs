@@ -3,17 +3,27 @@ use std::collections::HashMap;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    AvailableCommandInput, CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent,
-    ToolCallLocation, ToolCallStatus, ToolKind,
+    AvailableCommandInput, CompactionStatus, ContentBlock, PlanUpdateContent, SessionUpdate,
+    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolKind,
 };
 
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use crate::tool_input;
 
-use super::{AgentCommand, CompactionEvent, CompactionPhase, Event};
+use super::{AgentCommand, CompactionEvent, CompactionPhase, Event, PlanContent, PlanUpdateEvent};
 
 fn estimated_cost(amount: f64) -> String {
     format!("est. {amount:.6} USD")
+}
+
+fn sanitize_single_line(mut text: String) -> String {
+    text.retain(|ch| !ch.is_control());
+    text
+}
+
+fn sanitize_multiline(mut text: String) -> String {
+    text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
+    text.replace('\t', "    ")
 }
 
 pub(super) fn text_update(
@@ -74,7 +84,30 @@ pub(super) fn text_update(
         SessionUpdate::CurrentModeUpdate(update) => {
             Some(Event::Mode(update.current_mode_id.to_string()))
         }
-        SessionUpdate::Plan(plan) => Some(Event::Plan(plan.entries)),
+        SessionUpdate::PlanUpdate(update) => match update.plan {
+            PlanUpdateContent::Items(mut items) => {
+                for entry in &mut items.entries {
+                    entry.content = sanitize_single_line(std::mem::take(&mut entry.content));
+                }
+                Some(Event::Plan(PlanUpdateEvent::Upsert {
+                    id: items.plan_id.to_string(),
+                    content: PlanContent::Items(items.entries),
+                }))
+            }
+            PlanUpdateContent::Markdown(markdown) => Some(Event::Plan(PlanUpdateEvent::Upsert {
+                id: markdown.plan_id.to_string(),
+                content: PlanContent::Markdown {
+                    content: sanitize_multiline(markdown.content),
+                    path: markdown
+                        .path
+                        .map(|path| sanitize_single_line(path.to_string_lossy().into_owned())),
+                },
+            })),
+            _ => None,
+        },
+        SessionUpdate::PlanRemoved(removed) => Some(Event::Plan(PlanUpdateEvent::Removed(
+            removed.plan_id.to_string(),
+        ))),
         SessionUpdate::UsageUpdate(usage) => {
             let estimated = usage
                 .meta

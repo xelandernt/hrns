@@ -16,8 +16,8 @@ use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationCapabilities,
     ElicitationContentValue, ElicitationFormCapabilities, FileSystemCapabilities,
     ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    RequestPermissionResponse, SessionConfigOption, SessionId,
+    LoadSessionRequest, McpServer, NewSessionRequest, PlanCapabilities, PromptRequest,
+    RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionId,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -41,8 +41,9 @@ pub use tools::{ToolDisplay, status_label};
 pub use types::{
     Action, Actions, AgentCommand, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget,
     Connection, Event, Events, ExecutionState, ExecutionStatus, LoginMethod, ModelChange,
-    PermissionChoice, PermissionRequest, ProviderEdit, ProviderInfo, ProviderLoginState, Services,
-    SessionActivity, SessionConnection, SessionPage, SessionTarget, session_activity,
+    PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo,
+    ProviderLoginState, Services, SessionActivity, SessionConnection, SessionPage, SessionTarget,
+    session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -430,6 +431,7 @@ async fn initialize_connection(
             .write_text_file(services.client_io.writes()))
         .terminal(services.client_io.terminal())
         .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
+        .plan(PlanCapabilities::new())
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     connection
         .send_request(

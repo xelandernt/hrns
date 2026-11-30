@@ -159,7 +159,7 @@ impl App {
         let framed_composer =
             composer.width >= 6 && (composer.height >= 3 || (approval_active && area.height >= 6));
 
-        let sidebar_width = if (self.preferences.sidebar || self.todo_open) && area.width >= 96 {
+        let sidebar_width = if (self.preferences.sidebar || self.plan_open) && area.width >= 96 {
             self.preferences.sidebar_width(area.width)
         } else {
             0
@@ -167,7 +167,7 @@ impl App {
         let [transcript, mut sidebar] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(sidebar_width)])
                 .areas(transcript);
-        if self.todo_open && sidebar.width == 0 {
+        if self.plan_open && sidebar.width == 0 {
             let width = (transcript.width / 2).max(36).min(transcript.width);
             sidebar = Rect::new(
                 transcript.right() - width,
@@ -464,8 +464,8 @@ impl App {
             &palette,
         );
         if sidebar.width > 0 {
-            if self.todo_open {
-                self.draw_todos(frame, sidebar, &palette);
+            if self.plan_open {
+                self.draw_plan(frame, sidebar, &palette);
             } else {
                 self.draw_sidebar(frame, sidebar, &palette);
             }

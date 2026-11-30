@@ -8,11 +8,12 @@ from acp.schema import (
     AgentMessageChunk,
     AgentPlanContentUpdate,
     AgentPlanRemovedUpdate,
-    AgentPlanUpdate,
     AgentThoughtChunk,
     AvailableCommandsUpdate,
     ConfigOptionUpdate,
     CurrentModeUpdate,
+    PlanUpdateItems,
+    PlanUpdateMarkdown,
     SessionInfoUpdate,
     SessionUpdateCompactionSummaryChunk,
     SessionUpdateCompactionUpdate,
@@ -124,24 +125,23 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
     if isinstance(update, ToolCallProgress):
         bus.publish(tool_event(session_id, update, is_new=False))
         return
-    if isinstance(update, AgentPlanUpdate):
-        entries = tuple((entry.content, entry.priority, entry.status) for entry in update.entries)
-        bus.publish(PlanChanged(session_id=session_id, entries=entries))
-        return
     if isinstance(update, AgentPlanContentUpdate):
         plan = update.plan
-        if getattr(plan, "type", "") == "items":
+        if isinstance(plan, PlanUpdateItems):
             entries = tuple((entry.content, entry.priority, entry.status) for entry in plan.entries)
-            bus.publish(PlanChanged(session_id=session_id, entries=entries))
-        elif getattr(plan, "type", "") == "markdown":
-            content = str(getattr(plan, "content", ""))
-            entries = tuple(
-                (line.strip(), "medium", "pending") for line in content.splitlines() if line.strip()
+            bus.publish(PlanChanged(session_id=session_id, plan_id=plan.plan_id, entries=entries))
+        elif isinstance(plan, PlanUpdateMarkdown):
+            bus.publish(
+                PlanChanged(
+                    session_id=session_id,
+                    plan_id=plan.plan_id,
+                    markdown=plan.content,
+                    path=plan.path,
+                )
             )
-            bus.publish(PlanChanged(session_id=session_id, entries=entries))
         return
     if isinstance(update, AgentPlanRemovedUpdate):
-        bus.publish(PlanChanged(session_id=session_id, cleared=True))
+        bus.publish(PlanChanged(session_id=session_id, plan_id=update.plan_id, cleared=True))
         return
     if isinstance(update, AvailableCommandsUpdate):
         commands = tuple(

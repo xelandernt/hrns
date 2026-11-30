@@ -510,7 +510,7 @@ pub(super) fn notice_line(
     Line::from(spans)
 }
 
-pub(super) fn inline(text: &str) -> Vec<Span<'_>> {
+pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
@@ -565,7 +565,7 @@ pub(super) fn inline(text: &str) -> Vec<Span<'_>> {
     spans
 }
 
-fn markdown_heading(text: &str) -> Option<&str> {
+pub(crate) fn markdown_heading(text: &str) -> Option<&str> {
     let trimmed = text.trim_start();
     let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
     ((1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' '))

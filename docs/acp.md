@@ -59,7 +59,7 @@ Every method in `acp.AGENT_METHODS`, in wire order.
 | `mcp/message` | request | **Conditional** | The stateless binding routes registered provider requests; client-provided servers are consumed through `McpOverAcpCaller` |
 | `session/list` | request | **Conditional** | Requires a `ListableSessionStore`; supports `cwd` filter and cursor paging |
 | `session/delete` | request | **Conditional** | Requires a `DeletableSessionStore`; closes live state first |
-| `session/fork` | request | **Yes** | Clones a session's committed history, transcript, model/settings, permissions, todos, and invoked skills into a new session ID without replaying history; works even while a turn is running by snapshotting committed state |
+| `session/fork` | request | **Yes** | Clones a session's committed history, transcript, model/settings, permissions, plan, and invoked skills into a new session ID without replaying history; works even while a turn is running by snapshotting committed state |
 | `session/set_title` | request | **Yes** | Normalizes and persists an explicit title on a loaded or stored session (including mid-turn), returns `{ "title": ... }`, and emits `session_info_update` when loaded; returns `-32602` on blank titles and `-32002` on unknown sessions |
 | `session/resume` | request | **No** | Restore saved sessions with `session/load` |
 | `session/close` | request | **Yes** | Cancels any active turn and discards session state |
@@ -73,7 +73,7 @@ The adapter calls these methods on the connected client:
 
 | Method | Sent when |
 | --- | --- |
-| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), `available_commands_update` (built-in `/btw` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
+| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, `plan_update` / `plan_removed` (from `Plan`, when the client advertises `plan`), `available_commands_update` (built-in `/btw` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
 | `session/request_permission` | A tool call that is `unapproved` (see [approval](capabilities.md#approval)) needs a decision; one request per batch for `apply_changes` |
 | `fs/read_text_file` | Only when the agent uses `AcpFileSystemToolset` / `acp_filesystem`, and the client advertises `fs.readTextFile` |
 | `fs/write_text_file` | Same, when the client also advertises `fs.writeTextFile`; otherwise writes fall back to a local `FileSystem` bounded by the session `cwd` |

@@ -253,15 +253,15 @@ impl App {
             Key::End => self.draft.end(),
             Key::HistoryUp => self.draft.recall(true),
             Key::HistoryDown => self.draft.recall(false),
-            Key::ScrollUp if let Some(scroll) = &mut self.todo_scroll => {
+            Key::ScrollUp if let Some(scroll) = &mut self.plan_scroll => {
                 *scroll = scroll.saturating_sub(3);
             }
-            Key::ScrollDown if let Some(scroll) = &mut self.todo_scroll => {
+            Key::ScrollDown if let Some(scroll) = &mut self.plan_scroll => {
                 *scroll = scroll.saturating_add(3);
             }
-            Key::Escape if self.todo_scroll.is_some() => {
-                self.todo_open = false;
-                self.todo_scroll = None;
+            Key::Escape if self.plan_scroll.is_some() => {
+                self.plan_open = false;
+                self.plan_scroll = None;
             }
             Key::Escape
                 if !self.transcript.following() && self.turns == 0 && !self.remote_busy() =>

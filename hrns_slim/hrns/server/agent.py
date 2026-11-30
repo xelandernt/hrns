@@ -13,7 +13,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
 
-from hrns.server.capabilities import AskUser, Coder, Compaction, Skills, SubAgents, Todo
+from hrns.server.capabilities import AskUser, Coder, Compaction, Plan, Skills, SubAgents
 from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings
 
 from .approvals import require_approval
@@ -83,7 +83,7 @@ def build_agent(
                 store=WorkspaceOverflowStore(workspace=LocalWorkspaceBackend(workspace.working_dir))
             ),
             Compaction(),
-            Todo(),
+            Plan(),
             AskUser(),
             *([resolved_subagents] if resolved_subagents is not None else []),
             *([resolved_skills] if resolved_skills is not None else []),

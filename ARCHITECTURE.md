@@ -375,9 +375,13 @@ change visibility for the current session. `/details always-on` and
 `/details always-off` save the client default in the TUI state. The initial
 default is on. Bare `/details` opens a picker for the four visibility options.
 
-ACP plan snapshots populate the Todos panel with completion counts, item
-status and priority. The first nonempty snapshot for a session opens Todos.
-`/todo` focuses it for scrolling, and narrow layouts render it as a drawer.
+ACP `plan_update` (`items` and `markdown`, with optional `path`) and `plan_removed`
+notifications populate the Plan panel. Plans are tracked by `planId`, displaying
+the most recently updated non-empty plan with completion counts, item status and
+priority for checklists or formatted Markdown (with `path` in the header when set)
+for Markdown plans. The first non-empty plan update for a session opens the Plan
+panel, and removing all plans closes it unless focused. `/plan` focuses it for
+scrolling, and narrow layouts render it as a drawer.
 
 Form elicitation uses a question dock with a tab per field and a confirmation
 view for multiple questions. Harness choice fields and their `_text` companions
@@ -396,13 +400,14 @@ provider-routing capability expose their routes through `providers/list`,
 ### ACP SDK pin and extension surface
 
 The Rust client pins `agent-client-protocol = 5.4.0` (schema 1.19.0) and uses
-the stable v1 types plus the unstable `session.compaction` client capability and the
-`unstable_llm_providers`, `unstable_session_fork`, and `unstable_session_set_title`
-Cargo features. It sends
-`clientCapabilities` (including `session.compaction`) and reads the agent's
-`loadSession`, prompt, MCP and session capabilities at initialize. It handles
+the stable v1 types plus the unstable `session.compaction` and `plan` client
+capabilities and the `unstable_llm_providers`, `unstable_plan_operations`,
+`unstable_session_fork`, and `unstable_session_set_title` Cargo features. It sends
+`clientCapabilities` (including `session.compaction` and `plan: {}`) and reads the
+agent's `loadSession`, prompt, MCP and session capabilities at initialize. It handles
 `session/update` for user, agent and thought chunks (including non-text blocks
-as labels), tool calls and updates, plans, session titles, current mode, config
+as labels), tool calls and updates, `plan_update` (`items` and `markdown`) and
+`plan_removed`, session titles, current mode, config
 options, available commands, compaction updates (`compaction_update` and
 `compaction_summary_chunk`) and usage with cost. It reads `_hrns/session/state`
 as a notification and from the `session/new` or `session/load` `_meta`, along
@@ -1048,44 +1053,50 @@ against the stored cwd. If listing is unavailable or the session is absent from
 the listing, the client asks for `--cwd`. New sessions retain profile and local
 cwd defaults.
 
-## Todos
+## Plan
 
-`hrns.server.capabilities.Todo` is a standalone Pydantic AI capability with two tools:
-`read_todos` reads the ordered list; `write_todos` replaces it completely (an empty
-list clears it). `TodoItem` has content, priority (`high`, `medium`, `low`), and
+`hrns.server.capabilities.Plan` is a standalone Pydantic AI capability with two tools:
+`read_plan` reads the ordered plan; `write_plan` replaces it completely (an empty
+list clears it). `PlanItem` has content, priority (`high`, `medium`, `low`), and
 status (`pending`, `in_progress`, `completed`). Items are immutable snapshots.
 Static instructions explain the workflow; there is no model-request reminder injection.
 
 ```python
 from pydantic_ai import Agent
-from hrns.server.capabilities import Todo, TodoStore
+from hrns.server.capabilities import Plan, PlanStore
 
 # Fresh state per standalone run:
-agent = Agent("provider:model", capabilities=[Todo()])
+agent = Agent("provider:model", capabilities=[Plan()])
 
 # Explicitly share state across standalone runs in one conversation:
-store = TodoStore()
-conversation_agent = Agent("provider:model", capabilities=[Todo(store=store)])
+store = PlanStore()
+conversation_agent = Agent("provider:model", capabilities=[Plan(store=store)])
 ```
 
-Writes emit a typed `TodoUpdated` capability event through `RunContext.emit`.
-Consumers of `agent.run_stream_events()` can inspect `event.items` without ACP.
-The ACP adapter translates these events into standard `AgentPlanUpdate` full
-snapshots through its existing transcript/update path. The client already maps
-these notifications to `PlanChanged` and renders them in the sidebar Plan section.
+Writes emit a typed `PlanUpdated` capability event (`namespace="hrns.plan"`,
+`name="updated"`) through `RunContext.emit`. Consumers of `agent.run_stream_events()`
+can inspect `event.items` without ACP. The ACP v1 adapter translates these events
+into ACP `plan-operations` updates through its existing transcript/update path:
+non-empty writes emit `AgentPlanContentUpdate` (`sessionUpdate: "plan_update"`,
+`type: "items"`, `planId: "plan"`) and clearing emits `AgentPlanRemovedUpdate`
+(`sessionUpdate: "plan_removed"`, `planId: "plan"`). Plan updates are gated on
+`clientCapabilities.plan` (on both live delivery and `session/load` replay) and the
+server never emits legacy `sessionUpdate: "plan"`. Both the Python client and the
+Rust TUI advertise `clientCapabilities.plan: {}` and handle `plan_update` (`items`
+and `markdown`) and `plan_removed`.
 
-The adapter binds a session-owned `TodoStore` during each run using task-local
-context, without mutating the shared agent. That binding takes precedence over
-an explicitly supplied standalone store. Nested runs use separate state. Each
-session retains todos across prompts; `StoredSession.todos` preserves them across
-load/reconnect when a session store is configured. Cancelling a turn saves
-published todo changes alongside its captured history and transcript.
+The adapter binds a session-owned `PlanStore` via public `bind_plan_store` during each
+run using task-local context, without mutating the shared agent. That binding takes
+precedence over an explicitly supplied standalone store. Nested runs use separate
+state. Each session retains its plan across prompts; `StoredSession.plan` preserves
+it across load/reconnect when a session store is configured. Cancelling a turn saves
+published plan changes alongside its captured history and transcript.
 Durability across process restarts depends on the chosen session-store backend;
 the example's `InMemorySessionStore` is process-local.
 
-`build_agent()` and `examples/fastapi_app.py` enable `Todo()`. The default approval
-policy permits both todo tools because they only change planning state. Agents
-without the capability receive no todo tools. The client displays the list;
+`build_agent()` and `examples/fastapi_app.py` enable `Plan()`. The default approval
+policy permits both plan tools because they only change planning state. Agents
+without the capability receive no plan tools. The client displays the plan;
 the agent controls it.
 
 ## Skills

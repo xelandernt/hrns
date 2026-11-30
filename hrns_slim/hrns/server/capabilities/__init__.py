@@ -24,6 +24,7 @@ from .compaction import (
     CompactionSummaryChunkEvent,
     default_file_read_key,
 )
+from .plan import Plan, PlanItem, PlanStore, PlanUpdated, bind_plan_store
 from .skills import SkillInfo, Skills, bind_invoked_skills, find_skills
 from .subagents import (
     LIST_MODELS_TOOL_NAME,
@@ -35,7 +36,6 @@ from .subagents import (
     bind_subagent_model_context,
     find_subagents,
 )
-from .todo import Todo, TodoItem, TodoStore, TodoUpdated
 
 __all__ = [
     "AskUser",
@@ -53,6 +53,10 @@ __all__ = [
     "CompactionStarted",
     "CompactionSummaryChunkEvent",
     "LIST_MODELS_TOOL_NAME",
+    "Plan",
+    "PlanItem",
+    "PlanStore",
+    "PlanUpdated",
     "SkillInfo",
     "Skills",
     "SlashCommand",
@@ -62,11 +66,8 @@ __all__ = [
     "SubAgentModelContext",
     "SubAgents",
     "SupportsSlashCommands",
-    "Todo",
-    "TodoItem",
-    "TodoStore",
-    "TodoUpdated",
     "bind_invoked_skills",
+    "bind_plan_store",
     "bind_subagent_event_handler",
     "bind_subagent_model_context",
     "default_file_read_key",

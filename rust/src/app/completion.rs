@@ -195,7 +195,7 @@ impl App {
 }
 
 pub(super) fn is_local_command(command: &str) -> bool {
-    command == "/todos" || COMMANDS.iter().any(|(name, _)| *name == command)
+    COMMANDS.iter().any(|(name, _)| *name == command)
 }
 
 pub(super) fn slash_command(text: &str) -> Option<&str> {

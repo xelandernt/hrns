@@ -88,10 +88,13 @@ class CompactionSummaryChunk:
 
 @dataclass(frozen=True, slots=True)
 class PlanChanged:
-    """The agent's plan was updated; ``cleared`` marks a removal update."""
+    """The agent's plan was updated or removed (``plan_update`` / ``plan_removed``)."""
 
     session_id: str
+    plan_id: str = ""
     entries: tuple[tuple[str, str, str], ...] = ()  # (content, priority, status)
+    markdown: str | None = None
+    path: str | None = None
     cleared: bool = False
 
 

@@ -168,8 +168,16 @@ class HeadlessRun:
             self.outcome.usage = event.usage
             return
         if isinstance(event, PlanChanged):
-            if event.entries and self.stream:
-                self._status("plan: " + " · ".join(entry[0] for entry in event.entries))
+            if self.stream:
+                if event.entries:
+                    self._status("plan: " + " · ".join(entry[0] for entry in event.entries))
+                elif event.markdown:
+                    first_line = next(
+                        (line.strip() for line in event.markdown.splitlines() if line.strip()),
+                        None,
+                    )
+                    if first_line:
+                        self._status(f"plan: {first_line}")
             return
         if isinstance(event, CompactionEvent):
             entry = self._compactions.setdefault(

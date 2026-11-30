@@ -14,7 +14,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
-from hrns.server.capabilities import TodoStore
+from hrns.server.capabilities import PlanStore
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
@@ -34,7 +34,8 @@ SessionUpdate: TypeAlias = (
     | schema.AgentThoughtChunk
     | schema.ToolCallStart
     | schema.ToolCallProgress
-    | schema.AgentPlanUpdate
+    | schema.AgentPlanContentUpdate
+    | schema.AgentPlanRemovedUpdate
     | schema.AvailableCommandsUpdate
     | schema.CurrentModeUpdate
     | schema.ConfigOptionUpdate
@@ -117,7 +118,7 @@ class SessionState(Generic[AgentDepsT]):
     setting_selections: dict[str, str] = field(default_factory=dict[str, str])
     # Server-owned session permission mode, changed via the ``permissions`` config option.
     permission_mode: PermissionMode = "ask"
-    todos: TodoStore = field(default_factory=TodoStore)
+    plan: PlanStore = field(default_factory=PlanStore)
     # Skills a person invoked with ``$name`` in this session. Kept for the session's
     # lifetime so the instructions stay in force and the bundled-file gate stays open.
     invoked_skills: set[str] = field(default_factory=set[str])

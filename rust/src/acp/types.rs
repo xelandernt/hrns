@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use agent_client_protocol::JsonRpcNotification;
 use agent_client_protocol::v1::schema::{
-    DisableProviderRequest, ElicitationContentValue, PermissionOptionKind, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue, SessionInfo,
-    SetProviderRequest, ToolKind,
+    DisableProviderRequest, ElicitationContentValue, PermissionOptionKind, PlanEntry,
+    SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionInfo, SetProviderRequest, ToolKind,
 };
 use futures::channel::{mpsc, oneshot};
 use serde::{Deserialize, Serialize};
@@ -309,6 +309,30 @@ pub struct CompactionEvent {
     pub focus: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub enum PlanContent {
+    Items(Vec<PlanEntry>),
+    Markdown {
+        content: String,
+        path: Option<String>,
+    },
+}
+
+impl PlanContent {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Items(entries) => entries.is_empty(),
+            Self::Markdown { content, .. } => content.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PlanUpdateEvent {
+    Upsert { id: String, content: PlanContent },
+    Removed(String),
+}
+
 pub enum Event {
     Ready {
         session: String,
@@ -352,7 +376,7 @@ pub enum Event {
     ProviderLoginCancelled,
     LoadingAttachment,
     Attachment(Result<Box<Attachment>, String>),
-    Plan(Vec<agent_client_protocol::v1::schema::PlanEntry>),
+    Plan(PlanUpdateEvent),
     Usage {
         context: Option<(u64, u64)>,
         cost: Option<String>,

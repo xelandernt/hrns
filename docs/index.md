@@ -15,7 +15,7 @@ agent = build_agent("anthropic:claude-sonnet-5-5")
 - [Configuration](configuration.md) — the one `config.toml` both the client and the local
   runtime read: locations, precedence, and every field with an example.
 - [Capabilities](capabilities.md) — coding tools and agent behavior: `Coder`,
-  `apply_changes`, `Todo`, `Skills`, user questions, and approval handling.
+  `apply_changes`, `Plan`, `Skills`, user questions, and approval handling.
 - [Skills](skills.md) — Agent Skills: discovery, model and user invocation, the ACP wire
   format, configuration, and security.
 - [ACP support](acp.md) — the ACP method inventory: supported, conditional on wiring, or
