@@ -45,6 +45,12 @@ pub(super) enum BtwStartOutcome {
 
 pub(super) type BtwStartFuture = LocalBoxFuture<'static, BtwStartOutcome>;
 
+fn is_cancelled(cancelled: &mut oneshot::Receiver<()>) -> bool {
+    // `futures::channel::oneshot::Receiver::try_recv` returns `Ok(None)` while
+    // the sender is still alive and nothing has been sent yet.
+    !matches!(cancelled.try_recv(), Ok(None))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_btw_start(
     request_id: u64,
@@ -61,7 +67,7 @@ pub(super) fn spawn_btw_start(
         let (mut handle, response) = match send_fork_request(&connection, request).await {
             Ok(forked) => forked,
             Err(error) => {
-                if cancelled.try_recv().is_ok() {
+                if is_cancelled(&mut cancelled) {
                     return BtwStartOutcome::Cancelled;
                 }
                 return BtwStartOutcome::Failed {
@@ -70,7 +76,7 @@ pub(super) fn spawn_btw_start(
                 };
             }
         };
-        if cancelled.try_recv().is_ok() {
+        if is_cancelled(&mut cancelled) {
             drop(handle);
             cleanup_fork(
                 connection,
