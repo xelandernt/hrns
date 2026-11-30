@@ -213,8 +213,7 @@ class SessionRuntime(
         #: The session title the attached client has been told (explicit or derived).
         self._title: str | None = None
         #: The last usage gauge sent, so a turn that changes nothing does not repeat it.
-        self._usage_update: schema.UsageUpdate | schema.SessionInfoUpdate | None = None
-        self._reasoning_tokens: int | None = None
+        self._usage_update: schema.UsageUpdate | None = None
 
     def _supports_compaction_updates(self) -> bool:
         caps = self._client_capabilities
@@ -375,7 +374,6 @@ class SessionRuntime(
         reconnect = self._conn is None
         if reconnect:
             self._attachment_generation += 1
-            self._reasoning_tokens = None
             self._usage_update = None
         self._conn = conn
         self._mcp_caller = caller
@@ -525,7 +523,6 @@ class SessionRuntime(
             used=max(used_tokens, 0),
             size=size,
             cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
-            field_meta={"hrns/usage/estimated_cost": True} if amount is not None else None,
         )
         if update == self._usage_update:
             return
@@ -924,42 +921,24 @@ class SessionRuntime(
     ) -> None:
         """Publish context usage and estimated session cost when available.
 
-        ACP usage updates require a context size. A session info update carries
-        the estimate when the model has no known context window. During a turn,
-        ``spent`` includes the committed session cost and completed requests in the run.
+        An ACP usage update needs a context size, so a model with no known context
+        window reports no gauge at all. During a turn, ``spent`` includes the
+        committed session cost and completed requests in the run.
         """
         if response is None:
             return
-        reported_reasoning = response.usage.details.get("reasoning_tokens")
-        reasoning_tokens = (
-            reported_reasoning if reported_reasoning and reported_reasoning > 0 else None
-        )
-        if reasoning_tokens != self._reasoning_tokens:
-            self._reasoning_tokens = reasoning_tokens
-            await self._deliver_update(
-                schema.SessionInfoUpdate(
-                    field_meta={"hrns/usage/reasoning_tokens": reasoning_tokens}
-                )
-            )
         resolved = self._resolve_run_model(state)
         size = _context_window(resolved.model if resolved is not None else self._agent.model)
         used = _context_tokens(response)
+        if size is None or used <= 0:
+            return
         total = state.cost if spent is None else spent
         amount = float(total) if total is not None else None
-        update: schema.UsageUpdate | schema.SessionInfoUpdate
-        if size is not None and used > 0:
-            update = schema.UsageUpdate(
-                used=used,
-                size=size,
-                cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
-                field_meta={"hrns/usage/estimated_cost": True} if amount is not None else None,
-            )
-        else:
-            if amount is None and self._usage_update is None:
-                return
-            update = schema.SessionInfoUpdate(
-                field_meta={"hrns/usage/cost_without_context": amount}
-            )
+        update = schema.UsageUpdate(
+            used=used,
+            size=size,
+            cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
+        )
         if update == self._usage_update:
             return
         self._usage_update = update

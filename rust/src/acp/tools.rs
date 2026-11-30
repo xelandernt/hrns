@@ -12,10 +12,6 @@ use crate::tool_input;
 
 use super::{AgentCommand, CompactionEvent, CompactionPhase, Event, PlanContent, PlanUpdateEvent};
 
-fn estimated_cost(amount: f64) -> String {
-    format!("est. {amount:.6} USD")
-}
-
 fn sanitize_single_line(mut text: String) -> String {
     text.retain(|ch| !ch.is_control());
     text
@@ -60,27 +56,14 @@ pub(super) fn text_update(
                 })
                 .collect(),
         )),
-        SessionUpdate::SessionInfoUpdate(update) => {
-            if let Some(cost) = update
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("hrns/usage/cost_without_context"))
-            {
-                return Some(Event::Usage {
-                    context: None,
-                    cost: cost.as_f64().map(estimated_cost),
-                });
-            }
-            if let Some(tokens) = update
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("hrns/usage/reasoning_tokens"))
-            {
-                Some(Event::ReasoningTokens(tokens.as_u64()))
-            } else {
-                Some(Event::SessionTitle(update.title.take()))
-            }
-        }
+        // Metadata never changes what this update means: a title arriving with
+        // `_meta` still updates the title. An update that omits the title field
+        // leaves the current title alone instead of clearing it.
+        SessionUpdate::SessionInfoUpdate(update) => match update.title {
+            MaybeUndefined::Value(title) => Some(Event::SessionTitle(Some(title))),
+            MaybeUndefined::Null => Some(Event::SessionTitle(None)),
+            MaybeUndefined::Undefined => None,
+        },
         SessionUpdate::CurrentModeUpdate(update) => {
             Some(Event::Mode(update.current_mode_id.to_string()))
         }
@@ -108,24 +91,12 @@ pub(super) fn text_update(
         SessionUpdate::PlanRemoved(removed) => Some(Event::Plan(PlanUpdateEvent::Removed(
             removed.plan_id.to_string(),
         ))),
-        SessionUpdate::UsageUpdate(usage) => {
-            let estimated = usage
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("hrns/usage/estimated_cost"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            Some(Event::Usage {
-                context: (usage.size > 0).then_some((usage.used, usage.size)),
-                cost: usage.cost.map(|cost| {
-                    if estimated && cost.currency == "USD" {
-                        estimated_cost(cost.amount)
-                    } else {
-                        format!("{:.4} {}", cost.amount, cost.currency)
-                    }
-                }),
-            })
-        }
+        SessionUpdate::UsageUpdate(usage) => Some(Event::Usage {
+            context: (usage.size > 0).then_some((usage.used, usage.size)),
+            cost: usage
+                .cost
+                .map(|cost| format!("{:.4} {}", cost.amount, cost.currency)),
+        }),
         SessionUpdate::ToolCall(call) => {
             let id = call.tool_call_id.to_string();
             let exit_code = shell_exit_code(call.meta.as_ref());

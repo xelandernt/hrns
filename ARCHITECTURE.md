@@ -921,9 +921,15 @@ to the one already sent is dropped rather than repeated for every parallel tool 
 `used` is the last request's normalized input plus output tokens. Input already
 includes cached prompt tokens. `size` comes from the resolved model's profile
 `context_window`, which for locally configured Copilot models can come from the
-authenticated catalog. With no known size, the client shows the turn's token total,
-and the adapter can send the cost separately in `session_info_update` metadata
-under `hrns/usage/cost_without_context`.
+authenticated catalog. An unknown size means no gauge: `usage_update` requires one, so
+the adapter sends nothing rather than reporting usage outside the standard field. The
+client falls back to the turn's token total from `PromptResponse.usage`.
+
+Usage and reasoning tokens travel only over the standard fields. Nothing is attached to
+`session_info_update` metadata, so that update always means what the protocol says it
+means: a title. A reasoning-token count is not reported at all, because `usage_update`
+has no token-type breakdown and `PromptResponse.usage.thought_tokens` is the end-of-turn
+field that carries it.
 
 The local Copilot resolver reads prompt limits from the versioned catalog's
 default and long-context tiers. When both limits are available and differ, it
@@ -940,8 +946,8 @@ selecting a model in `/models`.
 The estimated cost sums priced requests in USD through `RunUsage.cost`. The
 official Copilot endpoint uses GitHub's published Gemini 4 Carbon rates, including
 the UTC December 1, 2026 transition from promotional to standard rates. Other
-available token rates come from Pydantic AI's pricing integration. The adapter
-labels the estimate via `hrns/usage/estimated_cost` on standard usage updates.
+available token rates come from Pydantic AI's pricing integration. The
+estimate travels in `UsageUpdate.cost` and nowhere else.
 
 The gauge is sent straight to the connection rather than recorded in the session
 transcript: replaying a stale percentage into a loaded session would describe context

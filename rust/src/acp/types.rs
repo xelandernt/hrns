@@ -367,7 +367,6 @@ pub enum Event {
     Skills(Vec<Skill>),
     SubAgents(Vec<SubAgent>),
     SessionTitle(Option<String>),
-    ReasoningTokens(Option<u64>),
     Mode(String),
     Providers(Result<Vec<ProviderInfo>, String>),
     ProviderRoutes(Result<Vec<agent_client_protocol::v1::schema::ProviderInfo>, String>),

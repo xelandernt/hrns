@@ -64,7 +64,6 @@ impl App {
                 self.managed_sessions = managed_sessions;
                 self.provider_editor = provider_editor;
                 self.provider_routing = provider_routing;
-                self.reasoning_tokens = None;
                 self.loaded = loaded;
                 if !loaded {
                     self.session_title = None;
@@ -197,7 +196,6 @@ impl App {
                 }
                 self.session_title = title;
             }
-            Event::ReasoningTokens(tokens) => self.reasoning_tokens = tokens,
             Event::Mode(mode) => self.mode = Some(mode),
             Event::Providers(result) => self.provider_list(result),
             Event::ProviderRoutes(result) => self.provider_routes(result),
@@ -282,7 +280,6 @@ impl App {
                 } else {
                     self.clear_queue_for_switch();
                 }
-                self.reasoning_tokens = None;
                 self.close_btw();
                 self.selected_provider = None;
                 self.loaded = true;
@@ -409,7 +406,6 @@ impl App {
                 self.usage = None;
                 self.usage_cost = None;
                 self.last_usage_tokens = None;
-                self.reasoning_tokens = None;
                 self.options.clear();
                 self.commands.clear();
                 self.skills.clear();

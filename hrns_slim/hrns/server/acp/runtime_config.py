@@ -62,7 +62,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
     _skills: Skills[AgentDepsT] | None
     _subagents: SubAgents | None
     _remember_model: Callable[[str], Awaitable[None]] | None
-    _usage_update: schema.UsageUpdate | schema.SessionInfoUpdate | None
+    _usage_update: schema.UsageUpdate | None
 
     @property
     def state(self) -> SessionState[AgentDepsT]: ...

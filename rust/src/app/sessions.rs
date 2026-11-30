@@ -602,6 +602,10 @@ impl App {
             }
         };
         self.update_options(options);
+        // The context gauge and the cost estimate describe the model that produced them,
+        // and a model without a known context window reports no gauge to replace them.
+        self.usage = None;
+        self.usage_cost = None;
         if let ModelChange::Explicit { choose_effort } = change {
             if self.provider_model_missing() {
                 self.selected_provider = None;

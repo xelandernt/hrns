@@ -563,9 +563,6 @@ impl App {
         if let Some((used, size)) = self.usage {
             lines.push(Line::from(format!("usage {used}/{size}")).fg(palette.muted));
         }
-        if let Some(tokens) = self.reasoning_tokens {
-            lines.push(Line::from(format!("{tokens} thinking tokens")).fg(palette.muted));
-        }
         if let Some(cost) = &self.usage_cost {
             lines.push(Line::from(format!("cost {cost}")).fg(palette.muted));
         }
