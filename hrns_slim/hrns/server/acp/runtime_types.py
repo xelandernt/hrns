@@ -194,8 +194,13 @@ class _LiveUsage(Protocol):
     def all_messages(self) -> list[ModelMessage]: ...
 
 
-class _TurnCancelled(Exception):
-    """Raised internally to unwind a turn the client cancelled mid-flight."""
+class _TurnCancelled(BaseException):
+    """Raised internally to unwind a turn the client cancelled mid-flight.
+
+    Subclasses ``BaseException`` so an inline cancellation raised inside a child
+    subagent's deferred-tool handler propagates cleanly through ``SubAgents``
+    without being caught as a recoverable child crash.
+    """
 
 
 @dataclass(kw_only=True)

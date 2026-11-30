@@ -300,12 +300,10 @@ Markdown (`.md`) and standalone TOML (`.toml`) role files discovered per session
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` | Enable `delegate_task`, role discovery, and `#name` invocation |
 | `paths` | list of paths | `[]` | Extra role directories read ahead of the defaults. Relative paths resolve against the session working directory; `~` is expanded. Each explicit path must exist |
-| `max_depth` | int | `3` | Maximum delegation depth, counting the top-level session as 1 |
 
 ```toml
 [subagents]
 paths = ["~/shared/agents"]
-max_depth = 3
 ```
 
 ## Local provider setup

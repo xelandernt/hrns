@@ -69,13 +69,19 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         self, operation: Callable[[Client], Awaitable[_InteractionT]]
     ) -> _InteractionT:
         """Mark the session as waiting only while blocked on a human client response."""
-        self.interactions.waiting = True
-        self.on_state()
+        async with self.interactions.lock:
+            return await self._await_interaction_locked(operation)
+
+    async def _await_interaction_locked(
+        self, operation: Callable[[Client], Awaitable[_InteractionT]]
+    ) -> _InteractionT:
+        if self.interactions.begin_wait():
+            self.on_state()
         try:
             return await self.interactions.request(operation)
         finally:
-            self.interactions.waiting = False
-            self.on_state()
+            if self.interactions.end_wait():
+                self.on_state()
 
     def _auto_approved_by_mode(
         self, state: SessionState[AgentDepsT], fields: _ToolCallFields
@@ -96,36 +102,74 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
     ) -> DeferredToolResults:
         tool_names = self._delegate_tool_names()
         flat_requests = delegated_requests(requests, tool_names=tool_names)
+        results = await self._resolve_flat_deferred(turn, state, flat_requests)
+        return delegated_results(requests, results, tool_names=tool_names)
+
+    async def _resolve_subagent_deferred(
+        self,
+        turn: _TurnState,
+        state: SessionState[AgentDepsT],
+        call_id_path: tuple[str, ...],
+        agent_path: tuple[str, ...],
+        requests: DeferredToolRequests,
+    ) -> DeferredToolResults:
+        """Resolve one child subagent's deferred tool calls inline without blocking siblings."""
+        return await self._resolve_flat_deferred(
+            turn,
+            state,
+            requests,
+            call_id_prefix=":".join(call_id_path) if call_id_path else None,
+            default_agent_path=list(agent_path) if agent_path else None,
+        )
+
+    async def _resolve_flat_deferred(
+        self,
+        turn: _TurnState,
+        state: SessionState[AgentDepsT],
+        requests: DeferredToolRequests,
+        *,
+        call_id_prefix: str | None = None,
+        default_agent_path: list[object] | None = None,
+    ) -> DeferredToolResults:
         results = DeferredToolResults()
-        if flat_requests.calls:
+        if requests.calls:
             results.calls.update(
-                await self._resolve_calls(turn, flat_requests.calls, flat_requests.metadata)
+                await self._resolve_calls(
+                    turn,
+                    requests.calls,
+                    requests.metadata,
+                    call_id_prefix=call_id_prefix,
+                    default_agent_path=default_agent_path,
+                )
             )
-        for call in flat_requests.approvals:
-            call_meta = flat_requests.metadata.get(call.tool_call_id)
+        for call in requests.approvals:
+            call_meta = requests.metadata.get(call.tool_call_id)
             agent_path = (
                 call_meta.get("agent_path")
                 if isinstance(call_meta, dict) and isinstance(call_meta.get("agent_path"), list)
-                else None
+                else default_agent_path
+            )
+            acp_call_id = (
+                f"{call_id_prefix}:{call.tool_call_id}" if call_id_prefix else call.tool_call_id
             )
             scope = self._permission_policy(
                 ToolCallPermission(
                     tool_name=call.tool_name,
-                    tool_call_id=call.tool_call_id,
+                    tool_call_id=acp_call_id,
                     args=call.args_as_dict(),
                 )
             )
             if scope in state.always_allow:
                 results.approvals[call.tool_call_id] = True
                 if (
-                    call.tool_call_id in turn.started
-                    and turn.announced_status.get(call.tool_call_id) != "in_progress"
+                    acp_call_id in turn.started
+                    and turn.announced_status.get(acp_call_id) != "in_progress"
                 ):
-                    await self._update_status(turn, call.tool_call_id, "in_progress")
+                    await self._update_status(turn, acp_call_id, "in_progress")
                 continue
             if scope in state.always_reject:
                 results.approvals[call.tool_call_id] = ToolDenied("Rejected by the client.")
-                turn.denied.add(call.tool_call_id)
+                turn.denied.add(acp_call_id)
                 continue
             fields = self._tool_call_fields(call, turn.cwd, default_kind="execute")
             if agent_path:
@@ -139,24 +183,26 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             if self._auto_approved_by_mode(state, fields):
                 results.approvals[call.tool_call_id] = True
                 if (
-                    call.tool_call_id in turn.started
-                    and turn.announced_status.get(call.tool_call_id) != "in_progress"
+                    acp_call_id in turn.started
+                    and turn.announced_status.get(acp_call_id) != "in_progress"
                 ):
-                    await self._update_status(turn, call.tool_call_id, "in_progress")
+                    await self._update_status(turn, acp_call_id, "in_progress")
                 continue
             if (
-                call.tool_call_id in turn.started
-                and turn.announced_status.get(call.tool_call_id) == "in_progress"
+                acp_call_id in turn.started
+                and turn.announced_status.get(acp_call_id) == "in_progress"
                 and call.tool_name not in turn.known_non_approval_names
             ):
-                await self._update_status(turn, call.tool_call_id, "pending")
-            decision = await self._request_permission(turn, state, call, scope, fields)
+                await self._update_status(turn, acp_call_id, "pending")
+            decision = await self._request_permission(
+                turn, state, call, scope, fields, tool_call_id=acp_call_id
+            )
             results.approvals[call.tool_call_id] = decision
             if isinstance(decision, ToolDenied):
-                turn.denied.add(call.tool_call_id)
-            elif call.tool_call_id in turn.started:
-                await self._update_status(turn, call.tool_call_id, "in_progress")
-        return delegated_results(requests, results, tool_names=tool_names)
+                turn.denied.add(acp_call_id)
+            elif acp_call_id in turn.started:
+                await self._update_status(turn, acp_call_id, "in_progress")
+        return results
 
     async def _update_status(
         self, turn: _TurnState, tool_call_id: str, status: schema.ToolCallStatus
@@ -204,6 +250,9 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         turn: _TurnState,
         calls: Sequence[ToolCallPart],
         metadata: dict[str, dict[str, object]] | None = None,
+        *,
+        call_id_prefix: str | None = None,
+        default_agent_path: list[object] | None = None,
     ) -> dict[str, object]:
         """Answer deferred tool calls the adapter knows how to service."""
         resolved: dict[str, object] = {}
@@ -219,9 +268,14 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             agent_path = (
                 call_meta.get("agent_path")
                 if isinstance(call_meta, dict) and isinstance(call_meta.get("agent_path"), list)
-                else None
+                else default_agent_path
             )
-            resolved[call.tool_call_id] = await self._ask_user(turn, call, agent_path=agent_path)
+            acp_call_id = (
+                f"{call_id_prefix}:{call.tool_call_id}" if call_id_prefix else call.tool_call_id
+            )
+            resolved[call.tool_call_id] = await self._ask_user(
+                turn, call, agent_path=agent_path, tool_call_id=acp_call_id
+            )
         return resolved
 
     async def _ask_user(
@@ -230,13 +284,15 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         call: ToolCallPart,
         *,
         agent_path: list[object] | None = None,
+        tool_call_id: str | None = None,
     ) -> object:
         """Put one ``ask_user_question`` call to the client as a form elicitation."""
         request = HarnessAskUserRequest.from_tool_call(call)
-        announced = call.tool_call_id in turn.started
-        elicitation_tool_call_id: str | None = call.tool_call_id if announced else None
-        if not announced and ":" in call.tool_call_id:
-            root_id = call.tool_call_id.partition(":")[0]
+        acp_call_id = tool_call_id or call.tool_call_id
+        announced = acp_call_id in turn.started
+        elicitation_tool_call_id: str | None = acp_call_id if announced else None
+        if not announced and ":" in acp_call_id:
+            root_id = acp_call_id.partition(":")[0]
             if root_id in turn.started:
                 elicitation_tool_call_id = root_id
         message = ask_user_message(request.questions)
@@ -245,7 +301,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
             message = f"[{prefix}] {message}"
 
         if announced:
-            await self._update_status(turn, call.tool_call_id, "pending")
+            await self._update_status(turn, acp_call_id, "pending")
         try:
 
             async def ask(conn: Client) -> schema.CreateElicitationResponse:
@@ -264,7 +320,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         except acp.RequestError as exc:
             _logger.info("client rejected an ask-user elicitation: %s", exc)
             if announced:
-                await self._update_status(turn, call.tool_call_id, "in_progress")
+                await self._update_status(turn, acp_call_id, "in_progress")
             return ASK_USER_UNAVAILABLE
         return ask_user_tool_result(request, ask_user_response(response, request))
 
@@ -275,12 +331,16 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         call: ToolCallPart,
         scope: Hashable,
         fields: _ToolCallFields,
+        *,
+        tool_call_id: str | None = None,
     ) -> bool | ToolDenied:
+        acp_call_id = tool_call_id or call.tool_call_id
+
         async def ask(conn: Client) -> schema.RequestPermissionResponse:
             return await conn.request_permission(
                 session_id=turn.session_id,
                 tool_call=schema.ToolCallUpdate(
-                    tool_call_id=call.tool_call_id,
+                    tool_call_id=acp_call_id,
                     title=fields.title,
                     kind=fields.kind,
                     status="pending",
@@ -304,14 +364,21 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 ],
             )
 
-        response = await self._await_interaction(ask)
-        outcome = response.outcome
-        if isinstance(outcome, schema.DeniedOutcome):
-            raise _TurnCancelled
-        if outcome.option_id == "allow_always":
-            state.always_allow.add(scope)
-        elif outcome.option_id == "reject_always":
-            state.always_reject.add(scope)
-        if outcome.option_id in ("allow_once", "allow_always"):
-            return True
-        return ToolDenied("Rejected by the client.")
+        async with self.interactions.lock:
+            if scope in state.always_allow:
+                return True
+            if scope in state.always_reject:
+                return ToolDenied("Rejected by the client.")
+            if self._auto_approved_by_mode(state, fields):
+                return True
+            response = await self._await_interaction_locked(ask)
+            outcome = response.outcome
+            if isinstance(outcome, schema.DeniedOutcome):
+                raise _TurnCancelled
+            if outcome.option_id == "allow_always":
+                state.always_allow.add(scope)
+            elif outcome.option_id == "reject_always":
+                state.always_reject.add(scope)
+            if outcome.option_id in ("allow_once", "allow_always"):
+                return True
+            return ToolDenied("Rejected by the client.")

@@ -258,11 +258,6 @@ class SubAgentsSettings(BaseModel):
             "resolve against the session working directory; `~` is expanded."
         ),
     )
-    max_depth: int = Field(
-        default=3,
-        ge=1,
-        description="Maximum delegation depth, counting the top-level session as 1.",
-    )
 
     @field_validator("paths")
     @classmethod

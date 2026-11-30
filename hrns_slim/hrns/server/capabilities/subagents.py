@@ -31,7 +31,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from pydantic_ai import ModelRetry
+from pydantic_ai import DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
@@ -52,10 +52,12 @@ from .subagent_roles import CONVENTION_DIRS, _build_role_agent, _discover_roles,
 __all__ = [
     "CONVENTION_DIRS",
     "LIST_MODELS_TOOL_NAME",
+    "SubAgentDeferredHandler",
     "SubAgentEventHandler",
     "SubAgentInfo",
     "SubAgentModelContext",
     "SubAgents",
+    "bind_subagent_deferred_handler",
     "bind_subagent_event_handler",
     "bind_subagent_model_context",
     "find_subagents",
@@ -64,6 +66,8 @@ __all__ = [
 LIST_MODELS_TOOL_NAME = "list_models"
 _EFFORT_OPTION_ID = "effort"
 _EFFORT_DEFAULT = "default"
+# Top-level run = 1, its direct delegates = 2. Subagents never delegate further.
+_SINGLE_LEVEL_MAX_DEPTH = 2
 
 _SELF_DESCRIPTION = (
     "A fresh run of this agent with all tools, instructions, and capabilities for a "
@@ -73,6 +77,11 @@ _SELF_DESCRIPTION = (
 SubAgentEventHandler = Callable[
     [tuple[str, ...], tuple[str, ...], RunContext[object], AsyncIterable[AgentStreamEvent]],
     Awaitable[None],
+]
+
+SubAgentDeferredHandler = Callable[
+    [tuple[str, ...], tuple[str, ...], DeferredToolRequests],
+    Awaitable[DeferredToolResults | None],
 ]
 
 
@@ -106,6 +115,9 @@ class _ChildModelOverride:
 _event_handler: ContextVar[SubAgentEventHandler | None] = ContextVar(
     "hrns_subagent_event_handler", default=None
 )
+_deferred_handler: ContextVar[SubAgentDeferredHandler | None] = ContextVar(
+    "hrns_subagent_deferred_handler", default=None
+)
 _active_delegation: ContextVar[_ActiveDelegation | None] = ContextVar(
     "hrns_active_delegation", default=None
 )
@@ -125,6 +137,22 @@ def bind_subagent_event_handler(handler: SubAgentEventHandler | None) -> Iterato
         yield
     finally:
         _event_handler.reset(token)
+
+
+@contextmanager
+def bind_subagent_deferred_handler(handler: SubAgentDeferredHandler | None) -> Iterator[None]:
+    """Resolve child subagent deferred tool calls inline via ``handler`` for this async context.
+
+    When bound (e.g. during an ACP turn), each child resolves its own approvals and
+    ``ask_user_question`` calls independently without pausing sibling subagents at a
+    parent step barrier. When unbound, child deferrals still bubble up as
+    ``DeferredToolRequests`` for non-ACP callers.
+    """
+    token = _deferred_handler.set(handler)
+    try:
+        yield
+    finally:
+        _deferred_handler.reset(token)
 
 
 @contextmanager
@@ -397,6 +425,29 @@ async def _dispatch_child_stream(
     await handler(call_id_path, agent_path, child_ctx, events)
 
 
+class _ChildDeferredResolutionCapability(AbstractCapability[None]):
+    """Resolve a child subagent's deferred approvals/questions inline when a host handler is bound.
+
+    Attached via ``shared_capabilities`` on the harness ``SubAgents`` capability so
+    parallel subagents never wait at a parent deferral barrier when running under ACP,
+    while preserving standard ``DeferredToolRequests`` bubbling when no handler is bound.
+    """
+
+    async def handle_deferred_tool_calls(
+        self,
+        ctx: RunContext[None],
+        *,
+        requests: DeferredToolRequests,
+    ) -> DeferredToolResults | None:
+        handler = _deferred_handler.get()
+        if handler is None:
+            return None
+        active = _active_delegation.get()
+        call_id_path = active.call_id_path if active is not None else ()
+        agent_path = active.agent_path if active is not None else ()
+        return await handler(call_id_path, agent_path, requests)
+
+
 class _ChildModelRoutingCapability(AbstractCapability[None]):
     """Apply the active delegation's resolved model and settings to child model requests.
 
@@ -486,7 +537,7 @@ class _DelegationController(AbstractCapability[None]):
 
     def get_instructions(self) -> Callable[[RunContext[None]], str | None]:
         def instructions(_ctx: RunContext[None]) -> str | None:
-            if _model_context.get() is None:
+            if _active_delegation.get() is not None or _model_context.get() is None:
                 return None
             return (
                 f"To run a sub-agent on a different model or reasoning effort, pass optional "
@@ -503,36 +554,40 @@ class _DelegationController(AbstractCapability[None]):
         ctx: RunContext[None],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
-        has_model_context = _model_context.get() is not None
+        in_child = _active_delegation.get() is not None
+        has_model_context = not in_child and _model_context.get() is not None
         updated: list[ToolDefinition] = []
         for tool_def in tool_defs:
             if tool_def.name == LIST_MODELS_TOOL_NAME:
                 if has_model_context:
                     updated.append(tool_def)
                 continue
-            if tool_def.name == self._tool_name and has_model_context:
-                schema = {**tool_def.parameters_json_schema}
-                properties: dict[str, object] = {**schema.get("properties", {})}
-                properties["model"] = {
-                    "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "default": None,
-                    "description": (
-                        "Optional `provider:model` id to run the sub-agent on (overrides any "
-                        f"role default). Use `{LIST_MODELS_TOOL_NAME}` to inspect available models."
-                    ),
-                }
-                properties["effort"] = {
-                    "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "default": None,
-                    "description": (
-                        "Optional reasoning effort level for the sub-agent (overrides any role "
-                        f"default; e.g. `default`, `low`, `medium`, `high`). Use "
-                        f"`{LIST_MODELS_TOOL_NAME}` to check supported efforts per model."
-                    ),
-                }
-                schema["properties"] = properties
-                updated.append(replace(tool_def, parameters_json_schema=schema))
-                continue
+            if tool_def.name == self._tool_name:
+                if in_child:
+                    continue
+                if has_model_context:
+                    schema = {**tool_def.parameters_json_schema}
+                    properties: dict[str, object] = {**schema.get("properties", {})}
+                    properties["model"] = {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional `provider:model` id to run the sub-agent on (overrides any "
+                            f"role default). Use `{LIST_MODELS_TOOL_NAME}` to inspect available models."
+                        ),
+                    }
+                    properties["effort"] = {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional reasoning effort level for the sub-agent (overrides any role "
+                            f"default; e.g. `default`, `low`, `medium`, `high`). Use "
+                            f"`{LIST_MODELS_TOOL_NAME}` to check supported efforts per model."
+                        ),
+                    }
+                    schema["properties"] = properties
+                    updated.append(replace(tool_def, parameters_json_schema=schema))
+                    continue
             updated.append(tool_def)
         return updated
 
@@ -648,7 +703,6 @@ class SubAgents(CombinedCapability[None]):
     folders: tuple[Path, ...]
     cwd: Path
     include_self: bool
-    max_depth: int
 
     def __init__(
         self,
@@ -657,14 +711,12 @@ class SubAgents(CombinedCapability[None]):
         cwd: str | Path = ".",
         agents: Sequence[SubAgent[None]] = (),
         include_self: bool = True,
-        max_depth: int = 3,
         approval: bool = True,
         tool_name: str = "delegate_task",
     ) -> None:
         self.cwd = Path(cwd).expanduser().absolute()
         self.folders = tuple(Path(folder) for folder in folders)
         self.include_self = include_self
-        self.max_depth = max_depth
         self._tool_name = tool_name
         self._roles = _discover_roles(self.folders)
 
@@ -680,11 +732,14 @@ class SubAgents(CombinedCapability[None]):
         self._inner = _HarnessSubAgents[None](
             agents=all_agents,
             include_self=include_self,
-            max_depth=max_depth,
+            max_depth=_SINGLE_LEVEL_MAX_DEPTH,
             tool_name=tool_name,
             forward_deferred_calls=True,
             event_stream_handler=_dispatch_child_stream,
-            shared_capabilities=[_ChildModelRoutingCapability()],
+            shared_capabilities=[
+                _ChildModelRoutingCapability(),
+                _ChildDeferredResolutionCapability(),
+            ],
         )
         super().__init__(
             [
@@ -775,7 +830,6 @@ class SubAgents(CombinedCapability[None]):
             folders,
             cwd=base,
             include_self=True,
-            max_depth=settings.max_depth,
             approval=approval,
         )
 

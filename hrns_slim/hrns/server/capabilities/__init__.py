@@ -27,10 +27,12 @@ from .compaction import (
 from .skills import SkillInfo, Skills, bind_invoked_skills, find_skills
 from .subagents import (
     LIST_MODELS_TOOL_NAME,
+    SubAgentDeferredHandler,
     SubAgentEventHandler,
     SubAgentInfo,
     SubAgentModelContext,
     SubAgents,
+    bind_subagent_deferred_handler,
     bind_subagent_event_handler,
     bind_subagent_model_context,
     find_subagents,
@@ -57,6 +59,7 @@ __all__ = [
     "Skills",
     "SlashCommand",
     "SlashCommands",
+    "SubAgentDeferredHandler",
     "SubAgentEventHandler",
     "SubAgentInfo",
     "SubAgentModelContext",
@@ -67,6 +70,7 @@ __all__ = [
     "TodoStore",
     "TodoUpdated",
     "bind_invoked_skills",
+    "bind_subagent_deferred_handler",
     "bind_subagent_event_handler",
     "bind_subagent_model_context",
     "default_file_read_key",

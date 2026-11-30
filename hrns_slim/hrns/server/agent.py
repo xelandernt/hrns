@@ -46,9 +46,9 @@ def build_agent(
 
     Subagents are on by default: ``delegate_task`` delegates to ``self`` or to roles
     discovered under ``.agents/agents``, ``.claude/agents``, and ``.codex/agents`` in
-    the session working directory and ``~``. Pass
-    :class:`~hrns.shared.config.SubAgentsSettings` to add directories, change
-    ``max_depth``, or disable delegation.
+    the session working directory and ``~``. Subagents cannot delegate further. Pass
+    :class:`~hrns.shared.config.SubAgentsSettings` to add directories or disable
+    delegation.
 
     Large tool results are saved to the workspace for bounded retrieval. Context is
     managed by :class:`~hrns.server.capabilities.Compaction` (automatic tiered compaction

@@ -66,6 +66,7 @@ from hrns.server.capabilities import (
     TodoStore,
     TodoUpdated,
     bind_invoked_skills,
+    bind_subagent_deferred_handler,
     bind_subagent_event_handler,
     bind_subagent_model_context,
     find_skills,
@@ -631,6 +632,15 @@ class SessionRuntime(
                     turn, call_id_path, agent_path, events, self._send_update
                 )
 
+            async def handle_subagent_deferred(
+                call_id_path: tuple[str, ...],
+                agent_path: tuple[str, ...],
+                requests: DeferredToolRequests,
+            ) -> DeferredToolResults:
+                return await self._resolve_subagent_deferred(
+                    turn, state, call_id_path, agent_path, requests
+                )
+
             while True:
                 result = None
                 native_run_id = uuid4().hex
@@ -666,6 +676,7 @@ class SessionRuntime(
                     _bind_todo_store(state.todos),
                     bind_invoked_skills(state.invoked_skills),
                     bind_subagent_event_handler(handle_subagent_stream),
+                    bind_subagent_deferred_handler(handle_subagent_deferred),
                     bind_subagent_model_context(subagent_models),
                     capture_run_messages() as captured,
                 ):

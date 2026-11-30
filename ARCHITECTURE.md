@@ -1133,12 +1133,20 @@ and servers interoperate cleanly:
   parent session` (defaulting effort to `"default"` when switching models without an
   explicit effort), and applies the resolved child model/settings via
   `_ChildModelRoutingCapability` (`shared_capabilities`).
-- `forward_deferred_calls=True` is enabled on the harness capability and `build_agent`
-  sets `output_type=[str, DeferredToolRequests]` on both parent and disk-role agents.
-  `SessionRuntime._resolve_approvals` flattens nested approvals with
-  `delegated_requests()` / `delegated_results()`, prefixing `[agent_path]` onto
-  `session/request_permission` titles without emitting stray child `tool_call_update`
-  events.
+- Single-level delegation is enforced unconditionally (`max_depth=2` on the harness
+  capability, with `_DelegationController` hiding `delegate_task`, `list_models`, and
+  delegation routing instructions inside child runs). Subagents cannot delegate further.
+- `_ChildDeferredResolutionCapability` (`shared_capabilities`) binds to the active ACP
+  turn via `bind_subagent_deferred_handler` and implements `handle_deferred_tool_calls`,
+  resolving each child subagent's approvals and `ask_user_question` elicitations inline
+  without waiting at a parent step barrier. Auto-approved tools (`all`, `reads`,
+  `always_allow`) execute immediately, and in `ask` mode `Interactions` serializes
+  concurrent client prompts with a lock and reference-counted `waiting` state while
+  sibling subagents keep running. `forward_deferred_calls=True` and
+  `output_type=[str, DeferredToolRequests]` remain in place so non-ACP callers still
+  receive standard `DeferredToolRequests` when no inline handler is bound. `_TurnCancelled`
+  subclasses `BaseException` so a client-cancelled approval inside a child cleanly unwinds
+  the whole turn and cancels sibling tasks rather than being caught as a child crash.
 - A minimal, optional `_meta["hrns/subagents"]` payload (modeled on `hrns/skills`)
   advertises the session's subagent catalog on `session/new` / `session/load` and
   carries `#name` user mentions on `session/prompt`. The Rust TUI uses it for `#name`

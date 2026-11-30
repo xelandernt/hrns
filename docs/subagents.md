@@ -3,8 +3,9 @@
 Subagents let the session agent delegate self-contained work (codebase exploration,
 specialized reviews, or isolated edits) to a fresh child run with its own context window.
 Each delegation runs locally inside the session's workspace, streams its progress over
-standard ACP tool-call updates, and forwards child tool approvals through the session's
-normal ACP permission flow.
+standard ACP tool-call updates, and resolves child tool approvals and questions inline
+through the session's normal ACP permission and elicitation flow (without blocking
+sibling subagents). Subagents cannot delegate work to further subagents.
 
 ## Discovery and role formats
 
@@ -97,11 +98,12 @@ tool calls (`delegate_task`, `Task`, `task`, `spawn_agent`) from third-party ACP
    server emits standard `tool_call_update` notifications on the parent `tool_call_id`
    containing a text content block of child steps (`◐` running, `✓` done, `✕` failed)
    followed by the final result on completion.
-3. **Approval forwarding.** Child tools that require approval are flattened via
-   `delegated_requests()` and requested through standard `session/request_permission`
-   with the subagent path prefixed onto the title (e.g. `[writer] write_file`). Once
-   answered, `delegated_results()` resumes the child from its saved state without
-   re-running earlier steps.
+3. **Inline approval and question handling.** Child tools that require approval or ask
+   user questions are resolved inline inside each child run through the session's normal
+   ACP `session/request_permission` / `elicitation/create` flow with the subagent name
+   prefixed onto the title (e.g. `[writer] write_file`). Auto-approved tools run
+   immediately without pausing, and in `ask` mode each child prompts independently (queuing
+   behind any currently open prompt) while sibling subagents continue running.
 
 ## User invocation (`#agent`) and `_meta`
 
@@ -177,7 +179,6 @@ Configure subagent discovery under `[subagents]` in `config.toml`:
 [subagents]
 enabled = true
 paths = ["~/shared/agents"]
-max_depth = 3
 ```
 
 See [Configuration](configuration.md#subagents) for every field.
