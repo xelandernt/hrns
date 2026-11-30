@@ -77,6 +77,7 @@ impl App {
                 }
                 if session_changed {
                     self.close_btw();
+                    self.child_sessions.clear();
                     self.selected_provider = None;
                     if self.managed_sessions {
                         self.restore_session_input(&session);
@@ -281,6 +282,7 @@ impl App {
                     self.clear_queue_for_switch();
                 }
                 self.close_btw();
+                self.child_sessions.clear();
                 self.selected_provider = None;
                 self.loaded = true;
                 self.session = Some(session.clone());
@@ -323,7 +325,17 @@ impl App {
                     display.title
                 ));
                 self.trim_activity();
-                self.transcript.tool(id, display, self.turns > 0);
+                if let Some(child_id) = display.subagent_session_id.clone() {
+                    self.child_sessions.link_tool_call(&id, &child_id);
+                    self.transcript.tool(id.clone(), display, self.turns > 0);
+                    self.refresh_inline_subagent_card(&id, &child_id);
+                } else {
+                    self.transcript.tool(id, display, self.turns > 0);
+                }
+            }
+            Event::SubagentUpdated(event) => self.handle_subagent_updated(event),
+            Event::SubagentStream { session_id, event } => {
+                self.handle_subagent_stream(session_id, event);
             }
             Event::UserChunk(text) => self.transcript.append(Role::User, text),
             Event::Chunk(text) => self.transcript.append(Role::Agent, text),
@@ -410,6 +422,7 @@ impl App {
                 self.commands.clear();
                 self.skills.clear();
                 self.subagents.clear();
+                self.child_sessions.clear();
                 self.mcp_health.clear();
                 #[cfg(not(target_family = "wasm"))]
                 {
@@ -456,6 +469,7 @@ impl App {
                 }
                 if self.transcript.replaying() {
                     self.transcript.begin_replay();
+                    self.child_sessions.clear();
                     self.session_title = None;
                     self.usage = None;
                     self.usage_cost = None;
@@ -466,6 +480,7 @@ impl App {
             }
             Event::SwitchReplayReset => {
                 self.transcript.retry_replay();
+                self.child_sessions.clear();
                 self.replay_plans.clear();
                 self.event(Event::Connecting);
             }
@@ -518,8 +533,17 @@ impl App {
             #[cfg(not(target_family = "wasm"))]
             Event::McpTools { name, result } => self.mcp_tools_result(&name, result),
             Event::Permission(request) => self.request_permission(request),
-            Event::Elicitation { form, respond } => {
+            Event::Elicitation {
+                session_id,
+                form,
+                respond,
+            } => {
+                let session_label = session_id
+                    .as_deref()
+                    .filter(|id| self.session.as_deref() != Some(*id))
+                    .map(|id| self.child_sessions.title_for(id).unwrap_or(id).to_owned());
                 self.elicitations.push_back(PendingElicitation {
+                    session_label,
                     state: FormState::new(form),
                     respond,
                 });
@@ -535,9 +559,17 @@ impl App {
             let _ = request.respond.send(answer);
             return;
         }
-        self.transcript.show_pending_approval(&request);
+        let session_label =
+            (self.session.as_deref() != Some(request.session_id.as_str())).then(|| {
+                self.child_sessions
+                    .title_for(&request.session_id)
+                    .unwrap_or(&request.session_id)
+                    .to_owned()
+            });
+        self.show_pending_approval_in_target(&request);
         self.approvals.push_back(PendingApproval {
             request,
+            session_label,
             selected: 0,
             detail_scroll: 0,
             preview_cache: None,
@@ -545,10 +577,15 @@ impl App {
     }
 
     pub(super) fn clear_approvals(&mut self) {
-        for pending in self.approvals.drain(..) {
-            let request = pending.request;
-            self.transcript
-                .resolve_approval(&request.tool_call_id, &request.title, None);
+        let pending: Vec<_> = self.approvals.drain(..).collect();
+        for item in pending {
+            let request = item.request;
+            self.resolve_approval_in_target(
+                &request.session_id,
+                &request.tool_call_id,
+                &request.title,
+                None,
+            );
         }
     }
 

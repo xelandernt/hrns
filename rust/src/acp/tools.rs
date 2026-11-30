@@ -3,14 +3,17 @@ use std::collections::HashMap;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    AvailableCommandInput, CompactionStatus, ContentBlock, PlanUpdateContent, SessionUpdate,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolKind,
+    AvailableCommandInput, CompactionStatus, ContentBlock, IdleStopReason, PlanUpdateContent,
+    SessionUpdate, StateUpdate, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolKind,
 };
 
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use crate::tool_input;
 
-use super::{AgentCommand, CompactionEvent, CompactionPhase, Event, PlanContent, PlanUpdateEvent};
+use super::{
+    AgentCommand, CompactionEvent, CompactionPhase, Event, PlanContent, PlanUpdateEvent,
+    SubagentEvent, SubagentPhase, SubagentStreamEvent,
+};
 
 fn sanitize_single_line(mut text: String) -> String {
     text.retain(|ch| !ch.is_control());
@@ -189,8 +192,143 @@ pub(super) fn text_update(
                 text: text.into_owned(),
             })
         }
+        SessionUpdate::SubagentUpdate(update) => {
+            let title = match update.title {
+                MaybeUndefined::Value(value) if !value.trim().is_empty() => {
+                    Some(sanitize_single_line(value))
+                }
+                _ => None,
+            };
+            let description = match update.description {
+                MaybeUndefined::Value(value) if !value.trim().is_empty() => {
+                    Some(sanitize_single_line(value))
+                }
+                _ => None,
+            };
+            let can_cancel = match update.capabilities {
+                MaybeUndefined::Value(caps) => Some(caps.cancel.is_some()),
+                MaybeUndefined::Null => Some(false),
+                MaybeUndefined::Undefined => None,
+            };
+            let state = match update.state {
+                MaybeUndefined::Value(state) => Some(map_subagent_state(state)),
+                _ => None,
+            };
+            let hrns_meta = match update.meta {
+                MaybeUndefined::Value(meta) => meta.get("hrns/subagent").cloned(),
+                _ => None,
+            };
+            let meta_str = |key: &str| {
+                hrns_meta
+                    .as_ref()
+                    .and_then(|value| value.get(key))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            Some(Event::SubagentUpdated(SubagentEvent {
+                session_id: update.session_id.to_string(),
+                title,
+                description,
+                can_cancel,
+                state,
+                model: meta_str("model"),
+                effort: meta_str("effort"),
+            }))
+        }
         _ => None,
     }
+}
+
+fn map_subagent_state(state: StateUpdate) -> SubagentPhase {
+    match state {
+        StateUpdate::Running(_) => SubagentPhase::Running,
+        StateUpdate::RequiresAction(_) => SubagentPhase::RequiresAction,
+        StateUpdate::Idle(idle) => match idle.stop_reason {
+            Some(IdleStopReason::Cancelled) => SubagentPhase::Cancelled,
+            Some(IdleStopReason::Error(err)) => {
+                SubagentPhase::Failed(err.error.map(|error| sanitize_single_line(error.message)))
+            }
+            _ => SubagentPhase::Idle,
+        },
+        StateUpdate::Unknown(_) | StateUpdate::Other(_) => SubagentPhase::Unknown,
+        _ => SubagentPhase::Unknown,
+    }
+}
+
+pub(super) fn subagent_stream_update(
+    child_session_id: &str,
+    update: SessionUpdate,
+    tools: &mut HashMap<String, ToolState>,
+) -> Option<Event> {
+    let event = match update {
+        SessionUpdate::UserMessageChunk(chunk) => {
+            SubagentStreamEvent::UserChunk(content_text(&chunk.content)?.into_owned())
+        }
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            SubagentStreamEvent::Chunk(content_text(&chunk.content)?.into_owned())
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            SubagentStreamEvent::Thought(content_text(&chunk.content)?.into_owned())
+        }
+        SessionUpdate::SessionMessage(message) => {
+            let MaybeUndefined::Value(blocks) = message.content else {
+                return None;
+            };
+            let text = blocks
+                .iter()
+                .filter_map(content_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.trim().is_empty() {
+                return None;
+            }
+            let incoming = match message.recipient_session_id {
+                MaybeUndefined::Value(recipient) => recipient.0.as_ref() == child_session_id,
+                _ => match message.sender_session_id {
+                    MaybeUndefined::Value(sender) => sender.0.as_ref() != child_session_id,
+                    _ => true,
+                },
+            };
+            SubagentStreamEvent::SessionMessage { incoming, text }
+        }
+        SessionUpdate::SessionMessageChunk(chunk) => {
+            SubagentStreamEvent::Chunk(content_text(&chunk.content)?.into_owned())
+        }
+        SessionUpdate::ToolCall(call) => {
+            let id = call.tool_call_id.to_string();
+            let exit_code = shell_exit_code(call.meta.as_ref());
+            let has_content = !call.content.is_empty();
+            let state = ToolState {
+                title: call.title,
+                name: call.name,
+                status: call.status,
+                kind: Some(call.kind),
+                content: call.content,
+                has_content,
+                locations: call.locations,
+                raw_input: call.raw_input,
+                raw_output: call.raw_output,
+                exit_code,
+            };
+            let display = state.display();
+            tools.insert(id.clone(), state);
+            SubagentStreamEvent::Tool { id, display }
+        }
+        SessionUpdate::ToolCallUpdate(update) => {
+            let id = update.tool_call_id.to_string();
+            let state = tools.entry(id.clone()).or_default();
+            state.apply(&update);
+            SubagentStreamEvent::Tool {
+                id,
+                display: state.display(),
+            }
+        }
+        _ => return None,
+    };
+    Some(Event::SubagentStream {
+        session_id: child_session_id.to_owned(),
+        event,
+    })
 }
 
 pub(super) fn content_text(block: &ContentBlock) -> Option<Cow<'_, str>> {
@@ -213,6 +351,7 @@ pub struct ToolDisplay {
     pub output: String,
     pub preview_output: bool,
     pub shell: bool,
+    pub subagent_session_id: Option<String>,
 }
 
 impl ToolDisplay {
@@ -347,6 +486,10 @@ impl ToolState {
             };
             (title, subject, arguments)
         };
+        let subagent_session_id = self.content.iter().find_map(|part| match part {
+            ToolCallContent::Session(session) => Some(session.session_id.to_string()),
+            _ => None,
+        });
         let (detail_blocks, output) = self.detail(arguments);
         ToolDisplay {
             title,
@@ -373,6 +516,7 @@ impl ToolState {
                         | "spawn_agent"
                 ),
             shell: false,
+            subagent_session_id,
         }
     }
 
@@ -436,6 +580,7 @@ impl ToolState {
             output,
             preview_output: true,
             shell: true,
+            subagent_session_id: None,
         }
     }
 

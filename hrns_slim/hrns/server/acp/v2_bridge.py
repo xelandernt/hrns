@@ -182,10 +182,11 @@ def _client_capabilities(capabilities: _V2.ClientCapabilities | None) -> v1.Clie
     """Translate v2 client capabilities into the v1 shape the runtime reads.
 
     A v2 client has no filesystem or terminal methods, so those stay unset and the
-    runtime serves both from the workspace. Plans are baseline in v2 and elicitation is
-    advertised by the client, so both keep flowing to the v1 runtime.
+    runtime serves both from the workspace. Plans, compaction, and subagent sessions are
+    baseline in v2 and elicitation is advertised by the client, so all keep flowing to the
+    v1 runtime.
     """
-    payload: dict[str, Any] = {"plan": {}, "session": {"compaction": {}}}
+    payload: dict[str, Any] = {"plan": {}, "session": {"compaction": {}}, "subagents": {}}
     if capabilities is None:
         return v1.ClientCapabilities.model_validate(payload)
     if capabilities.elicitation is not None:
@@ -430,6 +431,12 @@ class AcpV2Bridge(AcpClient):
             # A tool call ends the assistant message that ran it.
             self._messages.pop((session_id, "agent"), None)
             self._messages.pop((session_id, "thought"), None)
+        if name == "SessionUpdateSubagentUpdate":
+            child_id = getattr(update, "session_id", None)
+            state_obj = getattr(update, "state", None)
+            if isinstance(child_id, str) and getattr(state_obj, "state", None) == "idle":
+                for key in [key for key in self._messages if key[0] == child_id]:
+                    del self._messages[key]
         role = _CHUNK_ROLES.get(name)
         if role is not None and "messageId" not in payload:
             payload["messageId"] = self._message_id(session_id, role)
@@ -577,14 +584,20 @@ class AcpV2Bridge(AcpClient):
             next_cursor=response.next_cursor,
         )
 
+    def _drop_session_messages(self, session_id: str) -> None:
+        for key in [key for key in self._messages if key[0] == session_id]:
+            del self._messages[key]
+
     async def close_session(self, session_id: str, **kwargs: Any) -> _V2.CloseSessionResponse:
         await self._adapter.close_session(session_id=session_id)
         self._turns.pop(session_id, None)
+        self._drop_session_messages(session_id)
         return _V2.CloseSessionResponse()
 
     async def delete_session(self, session_id: str, **kwargs: Any) -> _V2.DeleteSessionResponse:
         await self._adapter.delete_session(session_id=session_id)
         self._turns.pop(session_id, None)
+        self._drop_session_messages(session_id)
         return _V2.DeleteSessionResponse()
 
     async def set_config_option(

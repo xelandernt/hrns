@@ -32,6 +32,9 @@ from .events import (
     CompactionSummaryChunk,
     ConfigOptionsUpdated,
     PlanChanged,
+    SessionMessageChunkReceived,
+    SessionMessageReceived,
+    SubagentUpdated,
     ToolEvent,
     TurnCompleted,
 )
@@ -58,6 +61,7 @@ class RunOutcome:
     interactions: list[dict[str, Any]] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
     compactions: list[dict[str, Any]] = field(default_factory=list)
+    subagents: list[dict[str, Any]] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -82,6 +86,8 @@ class RunOutcome:
             payload["attachments"] = self.attachments
         if self.compactions:
             payload["compactions"] = self.compactions
+        if self.subagents:
+            payload["subagents"] = self.subagents
         return payload
 
 
@@ -107,6 +113,8 @@ class HeadlessRun:
         self._thought_parts: list[str] = []
         self._tools: dict[str, dict[str, Any]] = {}
         self._compactions: dict[str, dict[str, Any]] = {}
+        self._subagents: dict[str, dict[str, Any]] = {}
+        self._subagent_tools: dict[str, dict[str, dict[str, Any]]] = {}
         self._started = time.monotonic()
         self._subscribers: list[Callable[[], None]] = []
         self._interaction_detected = False
@@ -129,8 +137,67 @@ class HeadlessRun:
         self.stderr.write(f"{text}\n")
         self.stderr.flush()
 
+    def _is_child_session(self, session_id: str) -> bool:
+        return self.outcome.session_id is not None and session_id != self.outcome.session_id
+
+    def _subagent_entry(self, child_session_id: str) -> dict[str, Any]:
+        return self._subagents.setdefault(
+            child_session_id,
+            {
+                "sessionId": child_session_id,
+                "title": child_session_id,
+                "state": "running",
+                "text": "",
+                "tools": [],
+            },
+        )
+
     def _on_event(self, event: Any) -> None:
+        if isinstance(event, SubagentUpdated):
+            is_new = event.child_session_id not in self._subagents
+            entry = self._subagent_entry(event.child_session_id)
+            if event.title is not None:
+                entry["title"] = event.title
+            if event.description is not None:
+                entry["description"] = event.description
+            if event.state is not None:
+                entry["state"] = event.state
+            if event.stop_reason is not None:
+                entry["stopReason"] = event.stop_reason
+            if event.error is not None:
+                entry["error"] = event.error
+            if event.usage is not None:
+                entry["usage"] = event.usage
+            if self.stream:
+                if is_new:
+                    self._status(f"subagent: {entry['title']} (started)")
+                elif event.state == "requires_action":
+                    self._status(f"subagent: {entry['title']} (waiting)")
+                elif event.state == "idle":
+                    suffix = event.stop_reason or "completed"
+                    self._status(f"subagent: {entry['title']} ({suffix})")
+            return
+        if isinstance(event, SessionMessageReceived):
+            if (
+                self._is_child_session(event.session_id)
+                and event.text
+                and event.sender_session_id == event.session_id
+            ):
+                entry = self._subagent_entry(event.session_id)
+                if not str(entry.get("text") or "").strip():
+                    entry["text"] = event.text
+            return
+        if isinstance(event, SessionMessageChunkReceived):
+            if self._is_child_session(event.session_id) and event.text:
+                entry = self._subagent_entry(event.session_id)
+                entry["text"] = str(entry.get("text") or "") + event.text
+            return
         if isinstance(event, AgentTextChunk):
+            if self._is_child_session(event.session_id):
+                if not event.thought:
+                    entry = self._subagent_entry(event.session_id)
+                    entry["text"] = str(entry.get("text") or "") + event.text
+                return
             if event.thought:
                 self._thought_parts.append(event.text)
                 return
@@ -139,6 +206,35 @@ class HeadlessRun:
                 self._emit(event.text)
             return
         if isinstance(event, ToolEvent):
+            if self._is_child_session(event.session_id):
+                child = self._subagent_entry(event.session_id)
+                child_tools = self._subagent_tools.setdefault(event.session_id, {})
+                entry = child_tools.setdefault(
+                    event.tool_call_id,
+                    {
+                        "toolCallId": event.tool_call_id,
+                        "title": event.title,
+                        "kind": event.kind,
+                        "status": event.status,
+                        "detail": "",
+                    },
+                )
+                if event.name:
+                    entry["name"] = event.name
+                if event.title:
+                    entry["title"] = event.title
+                if event.kind:
+                    entry["kind"] = event.kind
+                if event.status:
+                    entry["status"] = event.status
+                detail = _tool_detail(event)
+                if detail:
+                    entry["detail"] = detail
+                if event.is_new and self.stream:
+                    self._status(
+                        f"subagent [{child['title']}]: {entry['title']} ({entry['status'] or 'pending'})"
+                    )
+                return
             entry = self._tools.setdefault(
                 event.tool_call_id,
                 {
@@ -243,6 +339,12 @@ class HeadlessRun:
         self.outcome.thoughts = "".join(self._thought_parts)
         self.outcome.tools = list(self._tools.values())
         self.outcome.compactions = list(self._compactions.values())
+        subagents: list[dict[str, Any]] = []
+        for child_id, entry in self._subagents.items():
+            record = dict(entry)
+            record["tools"] = list(self._subagent_tools.get(child_id, {}).values())
+            subagents.append(record)
+        self.outcome.subagents = subagents
         if error is not None:
             self.outcome.ok = False
             self.outcome.error = {
@@ -297,6 +399,8 @@ def _tool_detail(event: ToolEvent) -> str:
             parts.append(f"diff {block.get('path', '')}")
         elif kind == "terminal":
             parts.append(f"terminal {block.get('terminalId', '')}")
+        elif kind == "session":
+            parts.append(f"session {block.get('sessionId', '')}")
     if not parts and event.raw_output is not None:
         try:
             rendered = json.dumps(event.raw_output, ensure_ascii=False, default=str)

@@ -13,6 +13,7 @@ mod plan;
 mod providers;
 mod render;
 mod sessions;
+mod subagent_sessions;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use render::draw_choice_list;
@@ -166,12 +167,14 @@ struct ScrollBar {
 }
 
 pub struct PendingElicitation {
+    pub session_label: Option<String>,
     pub state: FormState,
     pub respond: oneshot::Sender<Option<BTreeMap<String, ElicitationContentValue>>>,
 }
 
 struct PendingApproval {
     request: PermissionRequest,
+    session_label: Option<String>,
     selected: usize,
     detail_scroll: usize,
     preview_cache: Option<ApprovalPreviewCache>,
@@ -264,7 +267,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/attach", "Stage a file"),
     ("/detach", "Remove a staged file"),
     ("/skills", "Browse and insert skills"),
-    ("/subagents", "Browse and insert subagents"),
+    (
+        "/subagents",
+        "Browse subagent roles or inspect child sessions",
+    ),
+    ("/subagent", "Inspect a subagent child session"),
     ("/sidebar", "Toggle the activity sidebar"),
     ("/thoughts", "Show or collapse reasoning"),
     ("/agent", "Run an advertised agent command"),
@@ -329,6 +336,7 @@ pub struct App {
     commands: Vec<AgentCommand>,
     skills: Vec<Skill>,
     subagents: Vec<SubAgent>,
+    child_sessions: subagent_sessions::SubagentSessions,
     completion: Option<Completion>,
     #[cfg(not(target_family = "wasm"))]
     file_search: file_completion::Search,
@@ -423,6 +431,7 @@ impl App {
             commands: Vec::new(),
             skills: Vec::new(),
             subagents: Vec::new(),
+            child_sessions: subagent_sessions::SubagentSessions::default(),
             completion: None,
             #[cfg(not(target_family = "wasm"))]
             file_search: file_completion::Search::default(),

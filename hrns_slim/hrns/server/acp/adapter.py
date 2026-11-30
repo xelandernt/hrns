@@ -231,6 +231,21 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         return schema.PromptResponse(stop_reason=result.stop_reason, usage=result.usage)
 
     async def cancel(self, session_id: str, **kwargs: object) -> None:
+        # Prefer an active subagent match first so historical child ids copied into a
+        # forked session never shadow or collide with a live child session.
+        historical_parent: Session[PrincipalT, AgentDepsT, OutputDataT] | None = None
+        for parent in self._sessions.values():
+            if parent._closed or parent._runtime._conn is not self._conn:
+                continue
+            if parent._runtime.has_active_subagent(session_id):
+                await self._load(parent.session_id, "session/cancel")
+                parent._runtime.cancel_subagent(session_id)
+                return
+            if historical_parent is None and parent._runtime.owns_subagent(session_id):
+                historical_parent = parent
+        if historical_parent is not None:
+            await self._load(historical_parent.session_id, "session/cancel")
+            return
         session = await self._session(session_id, "session/cancel")
         await session.cancel()
 

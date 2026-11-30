@@ -16,37 +16,50 @@ the local ``hrns`` runtime and ACP adapter need on top of it:
   ``effort`` arguments, role files honor ``model`` and ``effort`` /
   ``model_reasoning_effort``, and a read-only ``list_models`` tool exposes configured
   models and their supported reasoning efforts on demand.
-* **Deferred approval & streaming bridge.** Every disk delegate accepts
-  ``DeferredToolRequests`` and inherits the approval policy (when enabled), and a per-run
-  event stream handler can be bound with :func:`bind_subagent_event_handler` so the ACP
-  adapter streams child progress into standard ACP tool-call updates.
+* **Child session lifecycle, approval & streaming bridge.** Every disk delegate accepts
+  ``DeferredToolRequests`` and inherits the approval policy (when enabled), and per-run
+  stream, deferral, and lifecycle handlers can be bound so the ACP adapter exposes each
+  delegation as a restricted ACP child session with per-child cancellation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
-from pydantic_ai.models import Model, ModelRequestContext, infer_model
 from pydantic_ai.output import OutputDataT
-from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgent
 from pydantic_ai_harness.sub_agents import SubAgents as _HarnessSubAgents
 
-from hrns.server.acp.models import ModelResolver, ModelSetupError, SettingOption, merge_settings
-from hrns.server.acp.providers import ProviderDisabled
 from hrns.shared.config.settings import SubAgentsSettings
 
+from .subagent_models import (
+    _EFFORT_DEFAULT,
+    LIST_MODELS_TOOL_NAME,
+    SubAgentModelContext,
+    _child_model_override,
+    _ChildModelOverride,
+    _ChildModelRoutingCapability,
+    _current_effort,
+    _format_available_models,
+    _inherited_parent_settings,
+    _model_context,
+    _resolve_delegation_override,
+    bind_subagent_model_context,
+)
 from .subagent_roles import CONVENTION_DIRS, _build_role_agent, _discover_roles, _LoadedRole
 
 __all__ = [
@@ -55,17 +68,16 @@ __all__ = [
     "SubAgentDeferredHandler",
     "SubAgentEventHandler",
     "SubAgentInfo",
+    "SubAgentLifecycle",
     "SubAgentModelContext",
     "SubAgents",
     "bind_subagent_deferred_handler",
     "bind_subagent_event_handler",
+    "bind_subagent_lifecycle",
     "bind_subagent_model_context",
     "find_subagents",
 ]
 
-LIST_MODELS_TOOL_NAME = "list_models"
-_EFFORT_OPTION_ID = "effort"
-_EFFORT_DEFAULT = "default"
 # Top-level run = 1, its direct delegates = 2. Subagents never delegate further.
 _SINGLE_LEVEL_MAX_DEPTH = 2
 
@@ -85,16 +97,30 @@ SubAgentDeferredHandler = Callable[
 ]
 
 
-@dataclass(frozen=True, kw_only=True)
-class SubAgentModelContext:
-    """Session-scoped model resolver and active parent model/settings for child delegations."""
+class SubAgentLifecycle(Protocol):
+    """Per-delegation host hooks for child session lifecycle and cancellation."""
 
-    resolver: ModelResolver
-    current_model_id: str | None
-    current_setting_selections: Mapping[str, str]
-    base_model_settings: ModelSettings | None = None
-    current_model_settings: ModelSettings | None = None
-    resolved_model_settings: Callable[[], ModelSettings | None] | None = None
+    async def on_start(
+        self,
+        *,
+        tool_call_id: str,
+        agent_name: str,
+        task: str,
+        description: str | None,
+        model_id: str | None,
+        effort: str | None,
+        cancel_task: asyncio.Task[object],
+    ) -> None: ...
+
+    async def on_finish(
+        self,
+        *,
+        tool_call_id: str,
+        status: str,
+        output: object | None,
+        error: str | None,
+        usage: RunUsage | None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -103,30 +129,28 @@ class _ActiveDelegation:
     agent_path: tuple[str, ...]
 
 
-@dataclass(frozen=True, kw_only=True)
-class _ChildModelOverride:
-    model: Model | None
-    model_id: str | None
-    settings: ModelSettings | None
-    effort_option_id: str = _EFFORT_OPTION_ID
-    effective_effort: str | None = None
-
-
 _event_handler: ContextVar[SubAgentEventHandler | None] = ContextVar(
     "hrns_subagent_event_handler", default=None
 )
 _deferred_handler: ContextVar[SubAgentDeferredHandler | None] = ContextVar(
     "hrns_subagent_deferred_handler", default=None
 )
+_lifecycle_handler: ContextVar[SubAgentLifecycle | None] = ContextVar(
+    "hrns_subagent_lifecycle_handler", default=None
+)
 _active_delegation: ContextVar[_ActiveDelegation | None] = ContextVar(
     "hrns_active_delegation", default=None
 )
-_model_context: ContextVar[SubAgentModelContext | None] = ContextVar(
-    "hrns_subagent_model_context", default=None
-)
-_child_model_override: ContextVar[_ChildModelOverride | None] = ContextVar(
-    "hrns_subagent_model_override", default=None
-)
+
+
+@contextmanager
+def bind_subagent_lifecycle(lifecycle: SubAgentLifecycle | None) -> Iterator[None]:
+    """Bind per-delegation child session lifecycle callbacks for the current async context."""
+    token = _lifecycle_handler.set(lifecycle)
+    try:
+        yield
+    finally:
+        _lifecycle_handler.reset(token)
 
 
 @contextmanager
@@ -153,16 +177,6 @@ def bind_subagent_deferred_handler(handler: SubAgentDeferredHandler | None) -> I
         yield
     finally:
         _deferred_handler.reset(token)
-
-
-@contextmanager
-def bind_subagent_model_context(context: SubAgentModelContext | None) -> Iterator[None]:
-    """Expose the session's :class:`ModelResolver` and parent selection to ``delegate_task``."""
-    token = _model_context.set(context)
-    try:
-        yield
-    finally:
-        _model_context.reset(token)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -208,218 +222,6 @@ class SubAgentInfo:
         return payload
 
 
-def _effort_option(resolver: ModelResolver, model_id: str) -> SettingOption | None:
-    return next(
-        (
-            option
-            for option in resolver.list_options(model_id)
-            if option.id == _EFFORT_OPTION_ID or option.category == "thought_level"
-        ),
-        None,
-    )
-
-
-def _effort_choices(resolver: ModelResolver, model_id: str) -> tuple[str, ...]:
-    option = _effort_option(resolver, model_id)
-    if option is None:
-        return ()
-    return tuple(choice.value for choice in option.choices)
-
-
-def _inherited_parent_settings(context: SubAgentModelContext) -> ModelSettings | None:
-    if context.resolved_model_settings is not None:
-        return context.resolved_model_settings()
-    return context.current_model_settings
-
-
-def _current_effort(context: SubAgentModelContext) -> str:
-    if context.current_model_id is not None:
-        option = _effort_option(context.resolver, context.current_model_id)
-        if option is not None:
-            return context.current_setting_selections.get(option.id, option.default)
-    return context.current_setting_selections.get(_EFFORT_OPTION_ID, _EFFORT_DEFAULT)
-
-
-def _format_available_models(
-    context: SubAgentModelContext,
-    *,
-    provider: str | None = None,
-    query: str | None = None,
-) -> str:
-    """Format configured models and their supported reasoning efforts for ``list_models``."""
-    provider_filter = (
-        provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
-    )
-    query_filter = query.strip().lower() if isinstance(query, str) and query.strip() else None
-    rows: list[dict[str, object]] = []
-    for choice in context.resolver.list_models():
-        if choice.setup_message is not None:
-            continue
-        if provider_filter and choice.provider_id.lower() != provider_filter:
-            continue
-        haystack = f"{choice.model_id} {choice.name or ''} {choice.provider_id}".lower()
-        if query_filter and query_filter not in haystack:
-            continue
-        efforts = list(_effort_choices(context.resolver, choice.model_id))
-        entry: dict[str, object] = {
-            "id": choice.model_id,
-            "provider": choice.provider_id,
-            "efforts": efforts,
-        }
-        if choice.name and choice.name != choice.model_id:
-            entry["name"] = choice.name
-        if choice.model_id == context.current_model_id:
-            entry["current"] = True
-        rows.append(entry)
-
-    payload: dict[str, object] = {
-        "current_model": context.current_model_id,
-        "current_effort": _current_effort(context),
-        "models": rows,
-    }
-    return json.dumps(payload, indent=2)
-
-
-def _resolve_delegation_override(
-    context: SubAgentModelContext,
-    *,
-    role: _LoadedRole | None,
-    requested_model: str | None,
-    requested_effort: str | None,
-) -> _ChildModelOverride | None:
-    """Resolve and validate ``model`` and ``effort`` for one ``delegate_task`` call.
-
-    Precedence:
-    1. Explicit ``delegate_task(model=..., effort=...)`` arguments.
-    2. Role file ``model`` / ``effort`` (``model_reasoning_effort``).
-    3. Parent session model and effort.
-
-    When the effective model differs from the parent session's model and no explicit or
-    role-level effort was specified, the target model uses ``default`` effort rather than
-    inheriting the parent's effort. When neither model nor effort changes, returns ``None``
-    so the child inherits the parent run's model and settings unchanged.
-    """
-    model_source = "argument" if requested_model is not None else "role"
-    effective_model_id = (
-        requested_model if requested_model is not None else (role.model if role else None)
-    )
-    effort_source = "argument" if requested_effort is not None else "role"
-    effective_effort = (
-        requested_effort if requested_effort is not None else (role.effort if role else None)
-    )
-
-    model_changed = (
-        effective_model_id is not None and effective_model_id != context.current_model_id
-    )
-    if effective_model_id is None and effective_effort is None:
-        return None
-
-    target_model_id = effective_model_id or context.current_model_id
-    if target_model_id is None:
-        raise ModelRetry(
-            f"Cannot apply `effort={effective_effort!r}` without a configured session model. "
-            f"Call `{LIST_MODELS_TOOL_NAME}` to inspect available models and pass `model` explicitly."
-        )
-
-    by_id = {choice.model_id: choice for choice in context.resolver.list_models()}
-    choice = by_id.get(target_model_id)
-    if choice is None:
-        origin = (
-            f"role {role.name!r} ({role.path})"
-            if model_source == "role" and role is not None
-            else "`model` argument"
-        )
-        raise ModelRetry(
-            f"Model {target_model_id!r} (from {origin}) is not configured. "
-            f"Call `{LIST_MODELS_TOOL_NAME}` to see available `provider:model` ids, "
-            "or pass a configured `model` to override it."
-        )
-    if choice.setup_message is not None:
-        raise ModelRetry(
-            f"Model {target_model_id!r} is not ready: {choice.setup_message} "
-            f"Call `{LIST_MODELS_TOOL_NAME}` to pick a configured model."
-        )
-
-    effort_option = _effort_option(context.resolver, target_model_id)
-    effort_option_id = effort_option.id if effort_option is not None else _EFFORT_OPTION_ID
-    child_selections: dict[str, str] = (
-        {} if model_changed else dict(context.current_setting_selections)
-    )
-
-    if effective_effort is not None:
-        if effort_option is None:
-            if effective_effort != _EFFORT_DEFAULT:
-                origin = (
-                    f"role {role.name!r}"
-                    if effort_source == "role" and role is not None
-                    else "`effort` argument"
-                )
-                raise ModelRetry(
-                    f"Model {target_model_id!r} does not support configurable reasoning effort "
-                    f"(requested {effective_effort!r} from {origin}). "
-                    f"Omit `effort` or pass `effort='default'`, or call `{LIST_MODELS_TOOL_NAME}`."
-                )
-            effort_settings = (
-                context.resolver.resolve_settings(target_model_id, child_selections)
-                if child_selections
-                else ModelSettings()
-            )
-        else:
-            allowed_values = [item.value for item in effort_option.choices]
-            if effective_effort not in allowed_values:
-                origin = (
-                    f"role {role.name!r}"
-                    if effort_source == "role" and role is not None
-                    else "`effort` argument"
-                )
-                choices_text = ", ".join(allowed_values)
-                raise ModelRetry(
-                    f"Reasoning effort {effective_effort!r} (from {origin}) is unsupported for "
-                    f"{target_model_id!r}. Valid choices: {choices_text}."
-                )
-            child_selections[effort_option.id] = effective_effort
-            try:
-                effort_settings = context.resolver.resolve_settings(
-                    target_model_id, child_selections
-                )
-            except ValueError as exc:
-                raise ModelRetry(str(exc)) from exc
-    elif model_changed:
-        # Target model changed without an explicit effort -> use target model's default effort.
-        if effort_option is not None:
-            child_selections[effort_option.id] = _EFFORT_DEFAULT
-        effort_settings = (
-            context.resolver.resolve_settings(target_model_id, child_selections)
-            if effort_option is not None
-            else ModelSettings()
-        )
-    else:
-        return None
-
-    try:
-        resolved = context.resolver.resolve(target_model_id, child_selections)
-    except (ModelSetupError, ProviderDisabled, ValueError) as exc:
-        raise ModelRetry(
-            f"Cannot use model {target_model_id!r}: {exc} "
-            f"Call `{LIST_MODELS_TOOL_NAME}` to choose another model."
-        ) from exc
-
-    resolved_model = (
-        resolved.model if isinstance(resolved.model, Model) else infer_model(resolved.model)
-    )
-    combined_settings = merge_settings(
-        merge_settings(context.base_model_settings, resolved.settings),
-        effort_settings,
-    )
-    return _ChildModelOverride(
-        model=resolved_model,
-        model_id=target_model_id,
-        settings=combined_settings,
-        effort_option_id=effort_option_id,
-        effective_effort=effective_effort if effective_effort is not None else _EFFORT_DEFAULT,
-    )
-
-
 async def _dispatch_child_stream(
     child_ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]
 ) -> None:
@@ -435,7 +237,7 @@ async def _dispatch_child_stream(
     await handler(call_id_path, agent_path, child_ctx, events)
 
 
-class _ChildDeferredResolutionCapability(AbstractCapability[None]):
+class _ChildDeferredResolutionCapability(AbstractCapability[AgentDepsT]):
     """Resolve a child subagent's deferred approvals/questions inline when a host handler is bound.
 
     Attached via ``shared_capabilities`` on the harness ``SubAgents`` capability so
@@ -445,7 +247,7 @@ class _ChildDeferredResolutionCapability(AbstractCapability[None]):
 
     async def handle_deferred_tool_calls(
         self,
-        ctx: RunContext[None],
+        ctx: RunContext[AgentDepsT],
         *,
         requests: DeferredToolRequests,
     ) -> DeferredToolResults | None:
@@ -458,34 +260,6 @@ class _ChildDeferredResolutionCapability(AbstractCapability[None]):
         return await handler(call_id_path, agent_path, requests)
 
 
-class _ChildModelRoutingCapability(AbstractCapability[None]):
-    """Apply the active delegation's resolved model and settings to child model requests.
-
-    Attached via ``shared_capabilities`` on the harness ``SubAgents`` capability so both
-    disk roles and ``self`` delegations pick up the override for their own requests without
-    affecting the parent run.
-    """
-
-    async def before_model_request(
-        self,
-        ctx: RunContext[None],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        override = _child_model_override.get()
-        if override is None:
-            return request_context
-        next_model = override.model if override.model is not None else request_context.model
-        next_model_id = (
-            override.model_id if override.model_id is not None else request_context.model_id
-        )
-        return replace(
-            request_context,
-            model=next_model,
-            model_id=next_model_id,
-            model_settings=override.settings,
-        )
-
-
 def _strip_optional_arg(args: dict[str, object], key: str) -> str | None:
     raw = args.get(key)
     if raw is None:
@@ -496,12 +270,31 @@ def _strip_optional_arg(args: dict[str, object], key: str) -> str | None:
     return cleaned or None
 
 
-class _DelegationController(AbstractCapability[None]):
+def _usage_delta(after: RunUsage, before: RunUsage) -> RunUsage | None:
+    delta = RunUsage(
+        requests=max(0, after.requests - before.requests),
+        tool_calls=max(0, after.tool_calls - before.tool_calls),
+        input_tokens=max(0, after.input_tokens - before.input_tokens),
+        cache_write_tokens=max(0, after.cache_write_tokens - before.cache_write_tokens),
+        cache_read_tokens=max(0, after.cache_read_tokens - before.cache_read_tokens),
+        input_audio_tokens=max(0, after.input_audio_tokens - before.input_audio_tokens),
+        cache_audio_read_tokens=max(
+            0, after.cache_audio_read_tokens - before.cache_audio_read_tokens
+        ),
+        output_tokens=max(0, after.output_tokens - before.output_tokens),
+        output_audio_tokens=max(0, after.output_audio_tokens - before.output_audio_tokens),
+    )
+    if delta.requests == 0 and delta.input_tokens == 0 and delta.output_tokens == 0:
+        return None
+    return delta
+
+
+class _DelegationController(AbstractCapability[AgentDepsT]):
     """Manage ``delegate_task`` schema extension, model/effort routing, and call-stack tracking."""
 
     def __init__(
         self,
-        owner: SubAgents,
+        owner: SubAgents[AgentDepsT],
         roles_by_name: Mapping[str, _LoadedRole],
         *,
         tool_name: str = "delegate_task",
@@ -511,8 +304,8 @@ class _DelegationController(AbstractCapability[None]):
         self._tool_name = tool_name
         self._lookup_toolset = self._build_lookup_toolset()
 
-    def _build_lookup_toolset(self) -> FunctionToolset[None]:
-        toolset = FunctionToolset[None](id="hrns.subagents.models")
+    def _build_lookup_toolset(self) -> FunctionToolset[AgentDepsT]:
+        toolset = FunctionToolset[AgentDepsT](id="hrns.subagents.models")
 
         def list_models(
             provider: str | None = None,
@@ -542,11 +335,11 @@ class _DelegationController(AbstractCapability[None]):
         toolset.add_function(list_models, name=LIST_MODELS_TOOL_NAME)
         return toolset
 
-    def get_toolset(self) -> AbstractToolset[None]:
+    def get_toolset(self) -> AbstractToolset[AgentDepsT]:
         return self._lookup_toolset
 
-    def get_instructions(self) -> Callable[[RunContext[None]], str | None]:
-        def instructions(_ctx: RunContext[None]) -> str | None:
+    def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
+        def instructions(_ctx: RunContext[AgentDepsT]) -> str | None:
             if _active_delegation.get() is not None or _model_context.get() is None:
                 return None
             return (
@@ -561,7 +354,7 @@ class _DelegationController(AbstractCapability[None]):
 
     async def prepare_tools(
         self,
-        ctx: RunContext[None],
+        ctx: RunContext[AgentDepsT],
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
         in_child = _active_delegation.get() is not None
@@ -603,7 +396,7 @@ class _DelegationController(AbstractCapability[None]):
 
     async def before_tool_validate(
         self,
-        ctx: RunContext[None],
+        ctx: RunContext[AgentDepsT],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
@@ -626,7 +419,7 @@ class _DelegationController(AbstractCapability[None]):
 
     async def wrap_tool_execute(
         self,
-        ctx: RunContext[None],
+        ctx: RunContext[AgentDepsT],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
@@ -638,6 +431,8 @@ class _DelegationController(AbstractCapability[None]):
 
         raw_agent = args.get("agent_name")
         agent_name = raw_agent if isinstance(raw_agent, str) and raw_agent else ""
+        raw_task = args.get("task")
+        task_text = raw_task if isinstance(raw_task, str) else ""
         raw_call_args = call.args_as_dict()
         requested_model = _strip_optional_arg(raw_call_args, "model")
         requested_effort = _strip_optional_arg(raw_call_args, "effort")
@@ -698,8 +493,100 @@ class _DelegationController(AbstractCapability[None]):
         model_ctx_token = (
             _model_context.set(next_model_ctx) if next_model_ctx is not model_ctx else None
         )
+        lifecycle = _lifecycle_handler.get()
+        info = next((item for item in self.owner.metadata() if item.id == agent_name), None)
+        effective_model_id = (
+            child_override.model_id
+            if child_override is not None and child_override.model_id is not None
+            else (model_ctx.current_model_id if model_ctx is not None else None)
+        )
+        effective_effort = (
+            child_override.effective_effort
+            if child_override is not None and child_override.effective_effort is not None
+            else (_current_effort(model_ctx) if model_ctx is not None else None)
+        )
         try:
-            return await handler(args)
+            if lifecycle is None or current is not None:
+                return await handler(args)
+            usage_before = RunUsage(
+                requests=ctx.usage.requests,
+                tool_calls=ctx.usage.tool_calls,
+                input_tokens=ctx.usage.input_tokens,
+                cache_write_tokens=ctx.usage.cache_write_tokens,
+                cache_read_tokens=ctx.usage.cache_read_tokens,
+                input_audio_tokens=ctx.usage.input_audio_tokens,
+                cache_audio_read_tokens=ctx.usage.cache_audio_read_tokens,
+                output_tokens=ctx.usage.output_tokens,
+                output_audio_tokens=ctx.usage.output_audio_tokens,
+            )
+
+            # Hold child execution until `lifecycle.on_start` finishes emitting
+            # `subagent_update`, `ToolCallContentSession`, and the initial `session_message`.
+            ready = asyncio.Event()
+
+            async def run_child() -> object:
+                await ready.wait()
+                return await handler(args)
+
+            child_task: asyncio.Task[object] = asyncio.create_task(run_child())
+            try:
+                await lifecycle.on_start(
+                    tool_call_id=call.tool_call_id,
+                    agent_name=agent_name,
+                    task=task_text,
+                    description=info.description if info is not None and info.description else None,
+                    model_id=effective_model_id,
+                    effort=effective_effort,
+                    cancel_task=child_task,
+                )
+            except BaseException:
+                child_task.cancel()
+                await asyncio.gather(child_task, return_exceptions=True)
+                raise
+            ready.set()
+
+            try:
+                result = await child_task
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                parent_cancelling = current_task is not None and current_task.cancelling() > 0
+                if parent_cancelling:
+                    child_task.cancel()
+                    await asyncio.gather(child_task, return_exceptions=True)
+                    await lifecycle.on_finish(
+                        tool_call_id=call.tool_call_id,
+                        status="cancelled",
+                        output=None,
+                        error=None,
+                        usage=_usage_delta(ctx.usage, usage_before),
+                    )
+                    raise
+                await lifecycle.on_finish(
+                    tool_call_id=call.tool_call_id,
+                    status="cancelled",
+                    output=None,
+                    error=None,
+                    usage=_usage_delta(ctx.usage, usage_before),
+                )
+                return f"Subagent '{agent_name or 'subagent'}' was cancelled by the user."
+            except BaseException as exc:
+                await lifecycle.on_finish(
+                    tool_call_id=call.tool_call_id,
+                    status="error",
+                    output=None,
+                    error=str(exc) or type(exc).__name__,
+                    usage=_usage_delta(ctx.usage, usage_before),
+                )
+                raise
+            else:
+                await lifecycle.on_finish(
+                    tool_call_id=call.tool_call_id,
+                    status="completed",
+                    output=result,
+                    error=None,
+                    usage=_usage_delta(ctx.usage, usage_before),
+                )
+                return result
         finally:
             if model_ctx_token is not None:
                 _model_context.reset(model_ctx_token)
@@ -707,7 +594,7 @@ class _DelegationController(AbstractCapability[None]):
             _active_delegation.reset(delegation_token)
 
 
-class SubAgents(CombinedCapability[None]):
+class SubAgents(CombinedCapability[AgentDepsT]):
     """Subagent delegation with project/user discovery and a host-facing catalog."""
 
     folders: tuple[Path, ...]
@@ -719,7 +606,7 @@ class SubAgents(CombinedCapability[None]):
         folders: Sequence[str | Path] = (),
         *,
         cwd: str | Path = ".",
-        agents: Sequence[SubAgent[None]] = (),
+        agents: Sequence[SubAgent[AgentDepsT]] = (),
         include_self: bool = True,
         approval: bool = True,
         tool_name: str = "delegate_task",
@@ -731,7 +618,7 @@ class SubAgents(CombinedCapability[None]):
         self._roles = _discover_roles(self.folders)
 
         explicit_names = {name for item in agents if (name := item.resolved_name) is not None}
-        disk_agents = [
+        disk_agents: list[SubAgent[AgentDepsT]] = [
             _build_role_agent(role, approval=approval)
             for role in self._roles
             if role.name not in explicit_names
@@ -739,7 +626,7 @@ class SubAgents(CombinedCapability[None]):
         all_agents = [*agents, *disk_agents]
         roles_by_name = {role.name: role for role in self._roles if role.name not in explicit_names}
         self._catalog: tuple[SubAgentInfo, ...] = self._build_catalog(agents, self._roles)
-        self._inner = _HarnessSubAgents[None](
+        self._inner = _HarnessSubAgents[AgentDepsT](
             agents=all_agents,
             include_self=include_self,
             max_depth=_SINGLE_LEVEL_MAX_DEPTH,
@@ -747,20 +634,22 @@ class SubAgents(CombinedCapability[None]):
             forward_deferred_calls=True,
             event_stream_handler=_dispatch_child_stream,
             shared_capabilities=[
-                _ChildModelRoutingCapability(),
-                _ChildDeferredResolutionCapability(),
+                _ChildModelRoutingCapability[AgentDepsT](),
+                _ChildDeferredResolutionCapability[AgentDepsT](),
             ],
         )
         super().__init__(
             [
-                _DelegationController(owner=self, roles_by_name=roles_by_name, tool_name=tool_name),
+                _DelegationController[AgentDepsT](
+                    owner=self, roles_by_name=roles_by_name, tool_name=tool_name
+                ),
                 self._inner,
             ]
         )
 
     @staticmethod
     def _build_catalog(
-        explicit: Sequence[SubAgent[None]], roles: Sequence[_LoadedRole]
+        explicit: Sequence[SubAgent[AgentDepsT]], roles: Sequence[_LoadedRole]
     ) -> tuple[SubAgentInfo, ...]:
         entries: dict[str, SubAgentInfo] = {}
         for item in explicit:
@@ -813,7 +702,7 @@ class SubAgents(CombinedCapability[None]):
         *,
         cwd: str | Path = ".",
         approval: bool = True,
-    ) -> SubAgents | None:
+    ) -> SubAgents[AgentDepsT] | None:
         """Build from ``[subagents]``, or return ``None`` when disabled.
 
         Explicit ``paths`` come first (and must exist); project convention folders
@@ -844,9 +733,12 @@ class SubAgents(CombinedCapability[None]):
         )
 
 
-def find_subagents(agent: AbstractAgent[AgentDepsT, OutputDataT]) -> SubAgents | None:
-    """The first :class:`SubAgents` capability on an agent, if it has one."""
-    pending: list[AbstractCapability[AgentDepsT]] = [agent.root_capability]
+def find_subagents(
+    agent: AbstractAgent[AgentDepsT, OutputDataT],
+    extra_capabilities: Sequence[AbstractCapability[AgentDepsT]] = (),
+) -> SubAgents[AgentDepsT] | None:
+    """The first :class:`SubAgents` capability on an agent or its session capabilities."""
+    pending: list[AbstractCapability[AgentDepsT]] = [agent.root_capability, *extra_capabilities]
     while pending:
         capability = pending.pop()
         if isinstance(capability, SubAgents):

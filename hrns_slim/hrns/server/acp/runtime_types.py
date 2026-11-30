@@ -256,11 +256,11 @@ class _TurnState:
     active_compactions: dict[str, dict[str, object] | None] = field(
         default_factory=dict[str, dict[str, object] | None]
     )
-    subagent_logs: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
-    subagent_step_index: dict[str, dict[str, int]] = field(
-        default_factory=dict[str, dict[str, int]]
-    )
     updates: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
+    subagent_updates: dict[str, list[SessionUpdate]] = field(
+        default_factory=dict[str, list[SessionUpdate]]
+    )
+    tool_call_subagents: dict[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(frozen=True, kw_only=True)

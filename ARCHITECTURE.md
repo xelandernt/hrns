@@ -1214,25 +1214,41 @@ execution. The adapter locates the capability through `Agent.root_capability`.
 
 ## Subagents
 
-`hrns.server.capabilities.SubAgents` wraps `pydantic_ai_harness.sub_agents.SubAgents`
-with per-session project and user discovery, standard local tool resolution, and a
-host-facing catalog. Because the local daemon constructs an agent per session via
-`factory(session)` with `cwd=session.cwd`, each session independently discovers
-Markdown (`.md`) and standalone TOML (`.toml`) role definitions in precedence order:
-configured `[subagents] paths`, project `.agents/agents`, `.claude/agents`,
-`.codex/agents`, user `~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents`, plus
-the built-in `self` delegate.
+`hrns.server.capabilities.SubAgents` is generic over `AgentDepsT`, wraps
+`pydantic_ai_harness.sub_agents.SubAgents`, and adds per-session project and user
+discovery, standard local tool resolution, dynamic model/effort routing, and a
+host-facing catalog. `find_subagents(agent, extra_capabilities)` inspects both
+`agent.root_capability` and per-session `AcpSessionConfig.capabilities`. Because the
+local daemon constructs an agent per session via `factory(session)` with `cwd=session.cwd`,
+each session independently discovers Markdown (`.md`) and standalone TOML (`.toml`) role
+definitions in precedence order: configured `[subagents] paths`, project `.agents/agents`,
+`.claude/agents`, `.codex/agents`, user `~/.agents/agents`, `~/.claude/agents`,
+`~/.codex/agents`, plus the built-in `self` delegate.
 
-Subagent execution stays strictly on standard ACP primitives so third-party ACP clients
-and servers interoperate cleanly:
+Subagent execution implements the stable ACP Subagent Sessions RFD across both ACP v1
+(gated on `clientCapabilities.subagents: {}`) and ACP v2 (baseline via `AcpV2Bridge`):
 
 - `delegate_task` runs as a normal ACP `tool_call` (and is in `READ_ONLY_TOOLS` along
   with `list_models` so delegation and model inspection do not prompt; only the child's
   own mutating tools prompt).
-- Child events stream through a context-bound handler (`bind_subagent_event_handler`)
-  tracked per delegation call-id stack (`_DelegationController`) and publish live
-  `tool_call_update` progress content on the root `tool_call_id` (and exact flattened
-  call-id matching against `turn.denied`).
+- Each delegation creates a restricted ACP child session (`SubagentSessionRegistry` in
+  `hrns/server/acp/runtime_subagents.py`) linked to the parent via `subagent_update`
+  (carrying `title`, `description`, `capabilities: { cancel: {} }`, `state`, and `cwd`)
+  and `ToolCallContent(type="session")` on the parent `delegate_task` tool call.
+  Inter-session task and completion messages are emitted as `session_message` updates.
+- Child thoughts, assistant messages, structured tool calls, and diffs stream directly on
+  the child's own `session_id` through `bind_subagent_event_handler` and
+  `bind_subagent_lifecycle`. Child session updates are persisted alongside the parent
+  session (`StoredSession.subagent_updates`, hidden from `session/list`) and replayed on
+  `session/load` for subagent-capable clients. Clients that do not advertise
+  `clientCapabilities.subagents` receive only standard parent `delegate_task` start and
+  final result updates (no legacy bullet-text scraping fallback).
+- Per-child cancellation is supported via `session/cancel` targeting a child `sessionId`:
+  `_DelegationController` runs each child inside its own task so cancelling one child
+  aborts only that child (transitioning its `subagent_update` to `idle` with
+  `stopReason: "cancelled"` and returning a cancellation note to the parent so sibling
+  subagents and the parent turn continue), while cancelling the parent cancels all active
+  children.
 - Dynamic model and reasoning effort routing binds the session's `ModelResolver` and
   current selection via `bind_subagent_model_context`. `_DelegationController` exposes
   read-only `list_models`, extends `delegate_task` with optional `model` and `effort`,
@@ -1245,21 +1261,26 @@ and servers interoperate cleanly:
   delegation routing instructions inside child runs). Subagents cannot delegate further.
 - `_ChildDeferredResolutionCapability` (`shared_capabilities`) binds to the active ACP
   turn via `bind_subagent_deferred_handler` and implements `handle_deferred_tool_calls`,
-  resolving each child subagent's approvals and `ask_user_question` elicitations inline
-  without waiting at a parent step barrier. Auto-approved tools (`all`, `reads`,
-  `always_allow`) execute immediately, and in `ask` mode `Interactions` serializes
-  concurrent client prompts with a lock and reference-counted `waiting` state while
-  sibling subagents keep running. `forward_deferred_calls=True` and
-  `output_type=[str, DeferredToolRequests]` remain in place so non-ACP callers still
-  receive standard `DeferredToolRequests` when no inline handler is bound. `_TurnCancelled`
-  subclasses `BaseException` so a client-cancelled approval inside a child cleanly unwinds
-  the whole turn and cancels sibling tasks rather than being caught as a child crash.
+  resolving each child subagent's approvals and `ask_user_question` elicitations directly
+  on the child's own `session_id` (transitioning the child's `subagent_update` state to
+  `requires_action` while waiting). Auto-approved tools (`all`, `reads`, `always_allow`)
+  execute immediately, and in `ask` mode `Interactions` serializes concurrent client
+  prompts with a lock and reference-counted `waiting` state while sibling subagents keep
+  running.
+- The Rust TUI enables `unstable_subagents`, advertises `clientCapabilities.subagents`,
+  renders each child inline as an expandable card on its parent `delegate_task` tool call
+  (with live state, structured steps, latest diff, and click-to-drill-in when expanded),
+  provides a dedicated full-screen child transcript view (`/subagent [name]` or
+  `/subagents`, with `Esc` back to parent, `Tab` to cycle children, and `x` to cancel),
+  and labels child approval/question overlays with `[<child title>]`.
+- The Python client (`HrnsAcpClient` / `hrns run`) advertises
+  `clientCapabilities.subagents`, buffers child replay alongside parent `session/load`,
+  routes child updates/interactions cleanly, and reports subagent sessions in stderr
+  progress and `--json` output.
 - A minimal, optional `_meta["hrns/subagents"]` payload (modeled on `hrns/skills`)
-  advertises the session's subagent catalog on `session/new` / `session/load` and
-  carries `#name` user mentions on `session/prompt`. The Rust TUI uses it for `#name`
-  completion/highlighting and the `/subagents` picker, while also rendering standard
-  ACP subagent tool calls (`delegate_task`, `Task`, `task`, `spawn_agent`) from
-  third-party ACP servers without any `hrns/*` metadata.
+  remains on the server and Rust TUI to advertise the pre-run role catalog on
+  `session/new` / `session/load` and carry `#name` mentions on `session/prompt`. It is
+  not sent or required by the Python client.
 
 ## Ask user
 

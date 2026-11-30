@@ -21,7 +21,10 @@ CompactionMode = Literal["auto", "manual"]
 COMPACTION_META_KEY = "hrns/compaction"
 
 ToolCallContent = (
-    schema.ContentToolCallContent | schema.FileEditToolCallContent | schema.TerminalToolCallContent
+    schema.ContentToolCallContent
+    | schema.FileEditToolCallContent
+    | schema.TerminalToolCallContent
+    | schema.ToolCallContentSession
 )
 ContentBlock = (
     schema.TextContentBlock
@@ -113,6 +116,84 @@ def tool_diff_content(
 ) -> schema.FileEditToolCallContent:
     return schema.FileEditToolCallContent(
         type="diff", path=path, new_text=new_text, old_text=old_text
+    )
+
+
+def tool_session_content(session_id: str) -> schema.ToolCallContentSession:
+    return schema.ToolCallContentSession(type="session", session_id=session_id)
+
+
+SubagentState = (
+    schema.StateUpdate1
+    | schema.StateUpdate3
+    | schema.StateUpdate4
+    | schema.StateUpdate210
+    | schema.StateUpdate214
+    | schema.StateUpdate215
+)
+
+
+def subagent_state_running() -> schema.StateUpdate1:
+    return schema.StateUpdate1()
+
+
+def subagent_state_requires_action() -> schema.StateUpdate3:
+    return schema.StateUpdate3()
+
+
+def subagent_state_idle(
+    *,
+    stop_reason: Literal["end_turn", "cancelled", "error"] = "end_turn",
+    usage: schema.Usage | None = None,
+    error: str | None = None,
+) -> schema.StateUpdate210 | schema.StateUpdate214 | schema.StateUpdate215:
+    if stop_reason == "cancelled":
+        return schema.StateUpdate214(usage=usage)
+    if stop_reason == "error":
+        return schema.StateUpdate215(
+            usage=usage,
+            error=schema.Error(code=-32000, message=error) if error else None,
+        )
+    return schema.StateUpdate210(usage=usage)
+
+
+def update_subagent(
+    session_id: str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    capabilities: schema.SubagentSessionCapabilities | None = None,
+    state: SubagentState | None = None,
+    cwd: str | None = None,
+    meta: dict[str, object] | None = None,
+) -> schema.SessionUpdateSubagentUpdate:
+    return schema.SessionUpdateSubagentUpdate(
+        session_id=session_id,
+        title=title,
+        description=description,
+        capabilities=capabilities,
+        state=state,
+        cwd=cwd,
+        field_meta=meta,
+    )
+
+
+def update_session_message(
+    message_id: str,
+    *,
+    sender_session_id: str | None = None,
+    recipient_session_id: str | None = None,
+    sender_message_id: str | None = None,
+    recipient_message_id: str | None = None,
+    content: Sequence[ContentBlock] | None = None,
+) -> schema.SessionUpdateSessionMessage:
+    return schema.SessionUpdateSessionMessage(
+        message_id=message_id,
+        sender_session_id=sender_session_id,
+        recipient_session_id=recipient_session_id,
+        sender_message_id=sender_message_id,
+        recipient_message_id=recipient_message_id,
+        content=list(content) if content is not None else None,
     )
 
 

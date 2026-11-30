@@ -581,6 +581,24 @@ impl App {
                     .map(|skill| Line::from(format!("${}", skill.id)).fg(palette.muted)),
             );
         }
+        if !self.child_sessions.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(heading("Active Subagents"));
+            for child in self.child_sessions.iter() {
+                let state_color = match child.state_label() {
+                    "running" => palette.accent,
+                    "needs approval" => palette.warning,
+                    "done" => palette.success,
+                    "cancelled" | "failed" => palette.error,
+                    _ => palette.muted,
+                };
+                lines.push(Line::from(vec![
+                    child.title.as_str().fg(palette.foreground),
+                    " · ".fg(palette.muted),
+                    child.state_label().fg(state_color),
+                ]));
+            }
+        }
         if !self.subagents.is_empty() {
             lines.push(Line::from(""));
             lines.push(heading("Subagents"));

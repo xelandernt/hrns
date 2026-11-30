@@ -40,7 +40,7 @@ impl App {
                         .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /yolo · /theme · /sidebar".to_owned(),
-                    "Agent  /skills · /subagents · /agent <command>".to_owned(),
+                    "Agent  /skills · /subagents · /subagent [name] · /agent <command>".to_owned(),
                     String::new(),
                     "Tab  Complete a command or argument".to_owned(),
                     "Ctrl+G  Open the Agents view".to_owned(),
@@ -100,7 +100,23 @@ impl App {
             }
             "/subagents" => {
                 self.draft.submit();
+                if !self.child_sessions.is_empty() {
+                    self.show_subagent_sessions();
+                } else {
+                    self.show_subagents();
+                }
+            }
+            "/subagents roles" => {
+                self.draft.submit();
                 self.show_subagents();
+            }
+            "/subagent" => {
+                self.draft.submit();
+                self.open_latest_or_named_subagent("");
+            }
+            text if text.starts_with("/subagent ") => {
+                self.draft.submit();
+                self.open_latest_or_named_subagent(&text["/subagent ".len()..]);
             }
             text if text.starts_with("/load ") => {
                 self.draft.submit();

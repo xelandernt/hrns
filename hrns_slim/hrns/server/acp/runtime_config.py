@@ -60,7 +60,6 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
     _permission_modes: tuple[PermissionMode, ...]
     _state: SessionState[AgentDepsT] | None
     _skills: Skills[AgentDepsT] | None
-    _subagents: SubAgents | None
     _remember_model: Callable[[str], Awaitable[None]] | None
     _usage_update: schema.UsageUpdate | None
 
@@ -89,9 +88,11 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             meta.update(subagents_meta)
         return meta
 
+    def _active_subagents_capability(self) -> SubAgents[AgentDepsT] | None: ...
+
     def _subagents_meta(self) -> dict[str, object] | None:
         """The ``session/new``/``session/load`` ``_meta`` carrying the subagent catalog."""
-        subagents = self._subagents
+        subagents = self._active_subagents_capability()
         if subagents is None:
             return None
         entries = [info.to_meta() for info in subagents.metadata()]
@@ -102,7 +103,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         ids = _subagent_references(prompt)
         if not ids:
             return ()
-        subagents = self._subagents
+        subagents = self._active_subagents_capability()
         if subagents is None:
             raise acp.RequestError.invalid_params(
                 {"reason": "this deployment exposes no subagents"}
@@ -128,9 +129,10 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         subagents: Sequence[SubAgentInfo],
     ) -> list[UserContent]:
         """Translate user ``#agent`` mentions into an explicit delegation request."""
-        if not subagents or self._subagents is None:
+        capability = self._active_subagents_capability()
+        if not subagents or capability is None:
             return content
-        tool_name = self._subagents.tool_name
+        tool_name = capability.tool_name
         names = ", ".join(f"`{info.id}`" for info in subagents)
         cue = (
             f"The user explicitly requested delegating this request to sub-agent(s) {names} "

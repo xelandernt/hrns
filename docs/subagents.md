@@ -88,28 +88,36 @@ When a session has a configured `ModelResolver`:
 
 ## Standard ACP behavior
 
-Subagent execution is fully standard ACP — third-party ACP clients see every delegation
-without implementing any `hrns`-specific extension, and the `hrns` TUI renders subagent
-tool calls (`delegate_task`, `Task`, `task`, `spawn_agent`) from third-party ACP servers:
+Subagent execution uses the stable ACP Subagent Sessions RFD (opt-in in ACP v1 via
+`clientCapabilities.subagents: {}`, baseline in ACP v2) — third-party ACP clients and
+agents interoperate natively without any `hrns`-specific execution extension:
 
-1. **Tool call lifecycle.** Delegation starts as a standard `tool_call` update for
-   `delegate_task`.
-2. **Live progress streaming.** As the child runs its own tools and drafts output, the
-   server emits standard `tool_call_update` notifications on the parent `tool_call_id`
-   containing a text content block of child steps (`◐` running, `✓` done, `✕` failed)
-   followed by the final result on completion.
-3. **Inline approval and question handling.** Child tools that require approval or ask
-   user questions are resolved inline inside each child run through the session's normal
-   ACP `session/request_permission` / `elicitation/create` flow with the subagent name
-   prefixed onto the title (e.g. `[writer] write_file`). Auto-approved tools run
-   immediately without pausing, and in `ask` mode each child prompts independently (queuing
-   behind any currently open prompt) while sibling subagents continue running.
+1. **Restricted child sessions.** Each `delegate_task` call starts a restricted ACP child
+   session advertised on the parent via `subagent_update` (`title`, `description`,
+   `capabilities: { cancel: {} }`, `state`, `cwd`) and linked on the parent `tool_call`
+   with `ToolCallContent(type="session")`. Child sessions are persisted with the parent
+   (hidden from `session/list`) and replayed on `session/load`.
+2. **Structured child streaming.** Child thoughts, assistant messages, tool calls, diffs,
+   and `session_message` handoffs stream directly on the child's own `session_id`. In the
+   Rust TUI, each child appears both as an inline expandable card on its parent
+   `delegate_task` tool call and in a dedicated drill-down child view (`/subagent [name]`
+   or `/subagents`; `Esc` returns to the parent, `Tab` switches between child sessions).
+3. **Per-child cancellation.** Sending `session/cancel` for a child `session_id` (or
+   pressing `x` in the child view / subagent session picker) cancels only that child
+   without interrupting sibling subagents or the parent turn. Cancelling the parent
+   cancels all running children.
+4. **Child-scoped approvals and questions.** Child tools requiring approval or calling
+   `ask_user_question` issue `session/request_permission` / `elicitation/create` directly
+   on the child's `session_id` and transition the child's state to `requires_action`. The
+   TUI shows these in its normal bottom overlay labeled with `[<subagent>]` regardless of
+   whether you are viewing the parent or a child.
 
 ## User invocation (`#agent`) and `_meta`
 
-Run `/subagents` in the TUI to browse available subagents (and inspect each role's source
-and tools), or type `#` in the composer for completion. `#` is distinct from `@` (files)
-and `$` (skills).
+Run `/subagents` in the TUI to inspect running/past child sessions (or `/subagents roles`
+to browse available role definitions), `/subagent [name]` to open a child's full
+transcript view directly, or type `#` in the composer for completion. `#` is distinct from
+`@` (files) and `$` (skills).
 
 To advertise the catalog and carry `#agent` mentions without breaking standard ACP
 interoperability, `hrns` uses a minimal, optional `_meta["hrns/subagents"]` payload modeled

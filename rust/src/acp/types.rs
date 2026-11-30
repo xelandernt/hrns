@@ -128,6 +128,7 @@ pub struct Services {
 pub enum Action {
     Prompt(Prompt),
     Cancel,
+    CancelSubagent(String),
     SetOption {
         id: SessionConfigId,
         value: SessionConfigOptionValue,
@@ -194,6 +195,7 @@ pub struct PermissionChoice {
 }
 
 pub struct PermissionRequest {
+    pub session_id: String,
     pub tool_call_id: String,
     pub title: String,
     pub kind: Option<ToolKind>,
@@ -202,6 +204,35 @@ pub struct PermissionRequest {
     pub shell: bool,
     pub options: Vec<PermissionChoice>,
     pub respond: oneshot::Sender<Option<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubagentPhase {
+    Running,
+    RequiresAction,
+    Idle,
+    Cancelled,
+    Failed(Option<String>),
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct SubagentEvent {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub can_cancel: Option<bool>,
+    pub state: Option<SubagentPhase>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+pub enum SubagentStreamEvent {
+    Tool { id: String, display: ToolDisplay },
+    UserChunk(String),
+    Chunk(String),
+    Thought(String),
+    SessionMessage { incoming: bool, text: String },
 }
 
 #[derive(Deserialize)]
@@ -424,6 +455,11 @@ pub enum Event {
         id: String,
         display: ToolDisplay,
     },
+    SubagentUpdated(SubagentEvent),
+    SubagentStream {
+        session_id: String,
+        event: SubagentStreamEvent,
+    },
     UserChunk(String),
     Chunk(String),
     Thought(String),
@@ -439,6 +475,7 @@ pub enum Event {
     Disconnected,
     Permission(PermissionRequest),
     Elicitation {
+        session_id: Option<String>,
         form: Form,
         respond: oneshot::Sender<Option<BTreeMap<String, ElicitationContentValue>>>,
     },

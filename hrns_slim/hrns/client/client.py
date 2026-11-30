@@ -30,6 +30,8 @@ from acp.schema import (
     PlanCapabilities,
     RequestPermissionResponse,
     SessionConfigOptionsCapabilities,
+    SessionUpdateSubagentUpdate,
+    SubagentCapabilities,
     ToolCallUpdate,
 )
 
@@ -108,7 +110,8 @@ class HrnsAcpClient:
         self.auth_methods: list[Any] = []
 
         self._inflight_updates = 0
-        self._session_load_buffers: dict[str, list[Any]] = {}
+        self._session_load_buffers: dict[str, list[tuple[str, Any]]] = {}
+        self._subagent_parents: dict[str, str] = {}
         self.sessions = SessionLifecycle(self)
         self.turns = TurnService(self)
         self.connection_lifecycle = ConnectionLifecycle(self, transport_factory, connect_timeout)
@@ -131,6 +134,7 @@ class HrnsAcpClient:
                 ),
             ),
             plan=PlanCapabilities(),
+            subagents=SubagentCapabilities(),
             elicitation=ElicitationCapabilities(form={}, url={}),
         )
 
@@ -239,12 +243,14 @@ class HrnsAcpClient:
         return await self.sessions.list_sessions(cwd=cwd, cursor=cursor)
 
     async def close_session(self, session_id: str) -> None:
+        self._prune_subagent_parents(session_id)
         await self.sessions.close_session(session_id)
 
     async def set_session_title(self, session_id: str, title: str) -> str:
         return await self.sessions.set_session_title(session_id, title)
 
     async def delete_session(self, session_id: str) -> None:
+        self._prune_subagent_parents(session_id)
         await self.sessions.delete_session(session_id)
 
     async def authenticate(self, method_id: str) -> Any:
@@ -295,12 +301,34 @@ class HrnsAcpClient:
 
     # ------------------------------------------------------- client callbacks
 
+    def _root_session_id(self, session_id: str) -> str:
+        """Walk parent links (bounded against cycles) to find the root session id."""
+        current = session_id
+        for _ in range(8):
+            parent = self._subagent_parents.get(current)
+            if parent is None or parent == current:
+                return current
+            current = parent
+        return current
+
+    def _prune_subagent_parents(self, root_session_id: str) -> None:
+        stale = [
+            child_id
+            for child_id in self._subagent_parents
+            if child_id == root_session_id or self._root_session_id(child_id) == root_session_id
+        ]
+        for child_id in stale:
+            self._subagent_parents.pop(child_id, None)
+
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         self._inflight_updates += 1
         try:
-            buffer = self._session_load_buffers.get(session_id)
+            if isinstance(update, SessionUpdateSubagentUpdate):
+                self._subagent_parents[update.session_id] = session_id
+            root_id = self._root_session_id(session_id)
+            buffer = self._session_load_buffers.get(root_id)
             if buffer is not None:
-                buffer.append(update)
+                buffer.append((session_id, update))
                 return
             dispatch_update(self.bus, session_id, update)
         finally:
@@ -309,6 +337,7 @@ class HrnsAcpClient:
     def reset_session_updates(self, session_id: str) -> None:
         """Start a fresh load for one session."""
         self._session_load_buffers.pop(session_id, None)
+        self._prune_subagent_parents(session_id)
 
     def begin_session_load(self, session_id: str) -> None:
         """Buffer replay/live overlap until the load response completes."""
@@ -316,11 +345,11 @@ class HrnsAcpClient:
 
     def complete_session_load(self, session_id: str) -> None:
         """Publish the buffered replay in arrival order."""
-        for update in self._session_load_buffers.pop(session_id, []):
-            if isinstance(update, tuple) and update[0] == "hrns/session/state":
-                self.turns.apply_server_state(update[1])
+        for target_id, update in self._session_load_buffers.pop(session_id, []):
+            if target_id == "hrns/session/state":
+                self.turns.apply_server_state(update)
             else:
-                dispatch_update(self.bus, session_id, update)
+                dispatch_update(self.bus, target_id, update)
 
     def abort_session_load(self, session_id: str) -> None:
         """Discard an incomplete replay; it is never authoritative client state."""
@@ -420,7 +449,7 @@ class HrnsAcpClient:
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         if method == "hrns/session/state":
             session_id = params.get("sessionId")
-            if session_id in self._session_load_buffers:
+            if isinstance(session_id, str) and session_id in self._session_load_buffers:
                 self._session_load_buffers[session_id].append(("hrns/session/state", params))
             else:
                 self.turns.apply_server_state(params)

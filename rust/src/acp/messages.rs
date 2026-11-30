@@ -24,8 +24,8 @@ use crate::elicitation;
 
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{exit_status, wait_for_terminal_exit, with_client_io, with_client_io_blocking};
-use super::tools::text_update;
-use super::{Event, PermissionChoice, PermissionRequest, SessionRunner};
+use super::tools::{subagent_stream_update, text_update};
+use super::{Event, PermissionChoice, PermissionRequest, SessionRunner, elicitation_session_id};
 
 impl SessionRunner<'_> {
     pub(super) async fn handle_update(&mut self, update: SessionMessage) -> Result<(), Error> {
@@ -97,14 +97,82 @@ impl SessionRunner<'_> {
             .otherwise_ignore()
     }
 
+    pub(super) async fn handle_child_dispatch(
+        &mut self,
+        child_session_id: String,
+        dispatch: Dispatch,
+    ) -> Result<(), Error> {
+        MatchDispatch::new(dispatch)
+            .if_notification(async |notification: SessionNotification| {
+                let tools = self
+                    .child_tools
+                    .entry(child_session_id.clone())
+                    .or_default();
+                if let Some(event) =
+                    subagent_stream_update(&child_session_id, notification.update, tools)
+                {
+                    self.send_event(event);
+                }
+                Ok(())
+            })
+            .await
+            .if_request(async |request: RequestPermissionRequest, responder| {
+                self.enqueue_permission(request, responder);
+                Ok(())
+            })
+            .await
+            .if_request(async |request: CreateElicitationRequest, responder| {
+                self.enqueue_elicitation(request, responder)
+            })
+            .await
+            .if_request(async |request: ReadTextFileRequest, responder| {
+                self.handle_read_text_file(request, responder)
+            })
+            .await
+            .if_request(async |request: WriteTextFileRequest, responder| {
+                self.handle_write_text_file(request, responder)
+            })
+            .await
+            .if_request(async |request: CreateTerminalRequest, responder| {
+                self.handle_create_terminal(request, responder)
+            })
+            .await
+            .if_request(async |request: TerminalOutputRequest, responder| {
+                self.handle_terminal_output(request, responder)
+            })
+            .await
+            .if_request(async |request: WaitForTerminalExitRequest, responder| {
+                self.handle_wait_for_terminal_exit(request, responder)
+            })
+            .await
+            .if_request(async |request: KillTerminalRequest, responder| {
+                self.handle_kill_terminal(request, responder)
+            })
+            .await
+            .if_request(async |request: ReleaseTerminalRequest, responder| {
+                self.handle_release_terminal(request, responder)
+            })
+            .await
+            .otherwise_ignore()
+    }
+
     fn enqueue_permission(
         &mut self,
         request: RequestPermissionRequest,
         responder: Responder<RequestPermissionResponse>,
     ) {
         let (sender, receiver) = oneshot::channel();
+        let session_id = request.session_id.to_string();
         let tool_call_id = request.tool_call.tool_call_id.to_string();
-        let mut state = self.tools.get(&tool_call_id).cloned().unwrap_or_default();
+        let mut state = if session_id == self.session.session_id().0.as_ref() {
+            self.tools.get(&tool_call_id).cloned().unwrap_or_default()
+        } else {
+            self.child_tools
+                .get(&session_id)
+                .and_then(|tools| tools.get(&tool_call_id))
+                .cloned()
+                .unwrap_or_default()
+        };
         state.apply(&request.tool_call);
         let mut display = state.display();
         let operation = if display.shell {
@@ -130,6 +198,7 @@ impl SessionRunner<'_> {
         title.retain(|ch| !ch.is_control());
         display.prepare_detail();
         self.send_event(Event::Permission(PermissionRequest {
+            session_id,
             tool_call_id,
             title,
             kind: request.tool_call.fields.kind,
@@ -158,8 +227,10 @@ impl SessionRunner<'_> {
         let Some(form) = elicitation::display(&request) else {
             return responder.respond(elicitation::decline());
         };
+        let session_id = elicitation_session_id(&request);
         let (sender, receiver) = oneshot::channel();
         self.send_event(Event::Elicitation {
+            session_id,
             form,
             respond: sender,
         });

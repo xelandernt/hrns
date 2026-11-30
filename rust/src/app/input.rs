@@ -65,6 +65,13 @@ impl App {
             }
             return false;
         }
+        if let Some(child) = self.child_sessions.active_view_mut() {
+            if self.transcript_area.contains(position) {
+                child.transcript.scroll(rows);
+                return true;
+            }
+            return false;
+        }
         if self.picker.is_some()
             || self.providers.is_some()
             || !(self.transcript_area.contains(position)
@@ -93,6 +100,32 @@ impl App {
     }
 
     pub fn pointer_down(&mut self, position: Position) -> bool {
+        if self.child_sessions.active_view_id().is_some() {
+            if let Some(bar) = self.scroll_bar.filter(|bar| bar.area.contains(position)) {
+                let row = position.y.saturating_sub(bar.area.y);
+                let start = self.thumb_start(bar);
+                if row >= start && row < start.saturating_add(bar.thumb) {
+                    self.scroll_drag = Some(row - start);
+                } else {
+                    let grab = bar.thumb / 2;
+                    let top = self.scroll_top_at(bar, row, grab);
+                    if let Some(child) = self.child_sessions.active_view_mut() {
+                        child.transcript.scroll_to(top);
+                    }
+                    let start = self.thumb_start(bar);
+                    self.scroll_drag =
+                        Some(row.saturating_sub(start).min(bar.thumb.saturating_sub(1)));
+                }
+                return true;
+            }
+            if let Some(child) = self.child_sessions.active_view_mut() {
+                return self.transcript_area.contains(position)
+                    && child
+                        .transcript
+                        .toggle_disclosure_at(position.y - self.transcript_area.y);
+            }
+            return false;
+        }
         if self.picker.is_some() || self.providers.is_some() || self.btw.is_some() {
             return false;
         }
@@ -101,10 +134,21 @@ impl App {
             return true;
         }
         let Some(bar) = self.scroll_bar.filter(|bar| bar.area.contains(position)) else {
-            return self.transcript_area.contains(position)
-                && self
-                    .transcript
-                    .toggle_disclosure_at(position.y - self.transcript_area.y);
+            if !self.transcript_area.contains(position) {
+                return false;
+            }
+            let relative_row = position.y - self.transcript_area.y;
+            if let Some((tool_id, in_header)) = self.transcript.tool_hit_at(relative_row)
+                && !in_header
+                && let Some(child_id) = self
+                    .child_sessions
+                    .child_for_tool_call(tool_id)
+                    .map(str::to_owned)
+            {
+                self.child_sessions.open(&child_id);
+                return true;
+            }
+            return self.transcript.toggle_disclosure_at(relative_row);
         };
         let row = position.y.saturating_sub(bar.area.y);
         let start = self.thumb_start(bar);
@@ -126,8 +170,12 @@ impl App {
             return false;
         };
         let row = position.y.saturating_sub(bar.area.y);
-        self.transcript
-            .scroll_to(self.scroll_top_at(bar, row, grab));
+        let top = self.scroll_top_at(bar, row, grab);
+        if let Some(child) = self.child_sessions.active_view_mut() {
+            child.transcript.scroll_to(top);
+        } else {
+            self.transcript.scroll_to(top);
+        }
         true
     }
 
@@ -136,7 +184,11 @@ impl App {
         if std::mem::take(&mut self.follow_pressed)
             && self.follow_area.is_some_and(|area| area.contains(position))
         {
-            self.transcript.follow();
+            if let Some(child) = self.child_sessions.active_view_mut() {
+                child.transcript.follow();
+            } else {
+                self.transcript.follow();
+            }
             changed = true;
         }
         changed
@@ -147,9 +199,11 @@ impl App {
         if travel == 0 || bar.max_top == 0 {
             return 0;
         }
-        let offset = self
-            .transcript
-            .top()
+        let top = self
+            .child_sessions
+            .active_view()
+            .map_or_else(|| self.transcript.top(), |child| child.transcript.top());
+        let offset = top
             .saturating_mul(usize::from(travel))
             .saturating_add(bar.max_top / 2)
             / bar.max_top;
@@ -204,6 +258,9 @@ impl App {
         }
         if self.btw.is_some() {
             self.btw_key(key);
+            return;
+        }
+        if self.subagent_view_key(key) {
             return;
         }
 
@@ -341,8 +398,12 @@ impl App {
             } else {
                 None
             };
-            self.transcript
-                .resolve_approval(&request.tool_call_id, &request.title, decision);
+            self.resolve_approval_in_target(
+                &request.session_id,
+                &request.tool_call_id,
+                &request.title,
+                decision,
+            );
         }
     }
 

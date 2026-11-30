@@ -1,9 +1,22 @@
-"""Stream child subagent execution into parent ACP tool-call updates."""
+"""Restricted ACP child sessions for delegated subagent runs.
+
+Each ``delegate_task`` invocation creates a restricted ACP child session linked to the
+parent session via ``subagent_update`` and ``ToolCallContent(type="session")`` on the
+parent's tool call. Child thoughts, messages, tool calls, diffs, approvals, and
+elicitations flow on the child's own ``session_id`` so clients can render structured
+activity inline or in a dedicated child view and cancel individual subagents via
+``session/cancel``.
+"""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable, Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Literal
+from uuid import uuid4
 
+from acp import schema
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FunctionToolCallEvent,
@@ -13,151 +26,362 @@ from pydantic_ai.messages import (
     RetryPromptPart,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
     ToolCallPart,
 )
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.shell import CommandFinishedEvent
 
 from . import updates
-from .runtime_types import _TurnState
+from .runtime_types import (
+    _shell_tool_result,
+    _ShellOutcome,
+    _to_acp_usage,
+    _ToolCallFields,
+    _TurnState,
+)
+from .serialize import bounded_jsonable, bounded_shell_output, chunk_text
 from .session import SessionUpdate
 
-_MAX_LOG_STEPS = 40
-_MAX_PROGRESS_BODY_CHARS = 12_000
-_MAX_FINAL_BODY_CHARS = 14_000
-_MAX_RESULT_CHARS = 10_000
-_MAX_PREVIEW_CHARS = 2_000
-
-SendUpdate = Callable[[_TurnState, SessionUpdate], Awaitable[None]]
+SendScopedUpdate = Callable[[_TurnState, str, SessionUpdate], Awaitable[None]]
+SendParentUpdate = Callable[[_TurnState, SessionUpdate], Awaitable[None]]
+ToolFieldsBuilder = Callable[[ToolCallPart, str], _ToolCallFields]
 
 
-def _step_label(call: ToolCallPart, agent_path: tuple[str, ...]) -> str:
-    label = call.tool_name
-    args = call.args_as_dict()
-    for key in ("path", "pattern", "command", "agent_name", "skill_name", "query"):
-        value = args.get(key)
-        if isinstance(value, str) and value.strip():
-            preview = " ".join(value.split())
-            if len(preview) > 80:
-                preview = preview[:77] + "..."
-            label = f"{call.tool_name}({preview})"
-            break
-    if len(agent_path) > 1:
-        nested = " > ".join(agent_path[1:])
-        return f"[{nested}] {label}"
-    return label
+@dataclass(kw_only=True)
+class ActiveSubagentSession:
+    """Live state of one restricted ACP child session during a parent turn."""
+
+    session_id: str
+    parent_session_id: str
+    parent_tool_call_id: str
+    agent_name: str
+    title: str
+    description: str | None
+    cwd: str
+    model_id: str | None
+    effort: str | None
+    cancel_task: asyncio.Task[object]
+    started: set[str] = field(default_factory=set[str])
+    denied: set[str] = field(default_factory=set[str])
+    resulted: set[str] = field(default_factory=set[str])
+    announced_status: dict[str, schema.ToolCallStatus] = field(
+        default_factory=dict[str, schema.ToolCallStatus]
+    )
+    shell_outcomes: dict[str, _ShellOutcome] = field(default_factory=dict[str, _ShellOutcome])
+    waiting_count: int = 0
+    finished: bool = False
 
 
-def _child_call_key(call_id_path: tuple[str, ...], child_call_id: str) -> str:
-    """Exact flattened call id matching ``delegated_requests`` (``root:...:child``)."""
-    return ":".join((*call_id_path, child_call_id))
+class SubagentSessionRegistry:
+    """Tracks active restricted ACP child sessions owned by a parent session turn."""
 
+    def __init__(
+        self,
+        *,
+        turn: _TurnState,
+        parent_session_id: str,
+        cwd: str,
+        send_parent: SendParentUpdate,
+        send_child: SendScopedUpdate,
+        build_tool_fields: ToolFieldsBuilder,
+    ) -> None:
+        self._turn = turn
+        self._parent_session_id = parent_session_id
+        self._cwd = cwd
+        self._send_parent = send_parent
+        self._send_child = send_child
+        self._build_tool_fields = build_tool_fields
+        self._by_tool_call: dict[str, ActiveSubagentSession] = {}
+        self._by_session_id: dict[str, ActiveSubagentSession] = {}
 
-async def stream_subagent_events(
-    turn: _TurnState,
-    call_id_path: tuple[str, ...],
-    agent_path: tuple[str, ...],
-    events: AsyncIterable[AgentStreamEvent],
-    send_update: SendUpdate,
-) -> None:
-    """Stream child subagent tool calls and text onto the root ACP ``tool_call_id``."""
-    if not call_id_path:
-        async for _ in events:
-            pass
-        return
-    root_call_id = call_id_path[0]
-    log = turn.subagent_logs.setdefault(root_call_id, [])
-    step_index = turn.subagent_step_index.setdefault(root_call_id, {})
-    active_text: list[str] = []
-    header = f"Subagent: {agent_path[0]}" if agent_path else "Subagent"
+    def by_tool_call(self, tool_call_id: str) -> ActiveSubagentSession | None:
+        return self._by_tool_call.get(tool_call_id)
 
-    async def publish() -> None:
-        lines = list(log[-_MAX_LOG_STEPS:])
-        tail = "".join(active_text).strip()
-        if tail:
-            preview = tail if len(tail) <= _MAX_PREVIEW_CHARS else f"...{tail[-1997:]}"
-            lines.append(preview)
-        if not lines:
-            return
-        body = f"{header}\n" + "\n".join(lines)
-        if len(body) > _MAX_PROGRESS_BODY_CHARS:
-            body = f"{header}\n...\n{body[-11_500:]}"
-        await send_update(
-            turn,
+    def by_session_id(self, session_id: str) -> ActiveSubagentSession | None:
+        return self._by_session_id.get(session_id)
+
+    def active_sessions(self) -> tuple[ActiveSubagentSession, ...]:
+        return tuple(session for session in self._by_session_id.values() if not session.finished)
+
+    async def on_start(
+        self,
+        *,
+        tool_call_id: str,
+        agent_name: str,
+        task: str,
+        description: str | None,
+        model_id: str | None,
+        effort: str | None,
+        cancel_task: asyncio.Task[object],
+    ) -> None:
+        child_session_id = f"{self._parent_session_id}:sub:{uuid4().hex[:12]}"
+        title = agent_name or "subagent"
+        child = ActiveSubagentSession(
+            session_id=child_session_id,
+            parent_session_id=self._parent_session_id,
+            parent_tool_call_id=tool_call_id,
+            agent_name=title,
+            title=title,
+            description=description,
+            cwd=self._cwd,
+            model_id=model_id,
+            effort=effort,
+            cancel_task=cancel_task,
+        )
+        self._by_tool_call[tool_call_id] = child
+        self._by_session_id[child_session_id] = child
+        self._turn.tool_call_subagents[tool_call_id] = child_session_id
+
+        meta: dict[str, object] = {}
+        if model_id:
+            meta["model"] = model_id
+        if effort:
+            meta["effort"] = effort
+        subagent_meta: dict[str, object] | None = {"hrns/subagent": meta} if meta else None
+
+        await self._send_parent(
+            self._turn,
+            updates.update_subagent(
+                child_session_id,
+                title=title,
+                description=description,
+                capabilities=schema.SubagentSessionCapabilities(
+                    cancel=schema.SessionCancelCapabilities()
+                ),
+                state=updates.subagent_state_running(),
+                cwd=self._cwd,
+                meta=subagent_meta,
+            ),
+        )
+        await self._send_parent(
+            self._turn,
             updates.update_tool_call(
-                tool_call_id=root_call_id,
+                tool_call_id=tool_call_id,
                 status="in_progress",
-                content=[updates.tool_text_content(body)],
+                content=[updates.tool_session_content(child_session_id)],
+            ),
+        )
+        if task:
+            child_msg_id = f"msg-in-{uuid4().hex[:10]}"
+            await self._send_child(
+                self._turn,
+                child_session_id,
+                updates.update_session_message(
+                    child_msg_id,
+                    sender_session_id=self._parent_session_id,
+                    recipient_session_id=child_session_id,
+                    content=[updates.text_block(task)],
+                ),
+            )
+
+    async def on_finish(
+        self,
+        *,
+        tool_call_id: str,
+        status: str,
+        output: object | None,
+        error: str | None,
+        usage: RunUsage | None,
+    ) -> None:
+        child = self._by_tool_call.get(tool_call_id)
+        if child is None or child.finished:
+            return
+        child.finished = True
+        for child_call_id in child.started - child.resulted:
+            await self._send_child(
+                self._turn,
+                child.session_id,
+                updates.update_tool_call(
+                    tool_call_id=child_call_id,
+                    status="failed",
+                    raw_output="Interrupted.",
+                ),
+            )
+        if status == "completed" and isinstance(output, str) and output.strip():
+            reply_msg_id = f"msg-reply-{uuid4().hex[:10]}"
+            await self._send_child(
+                self._turn,
+                child.session_id,
+                updates.update_session_message(
+                    reply_msg_id,
+                    sender_session_id=child.session_id,
+                    recipient_session_id=self._parent_session_id,
+                    content=[updates.text_block(output.strip())],
+                ),
+            )
+        stop_reason: Literal["end_turn", "cancelled", "error"] = (
+            "cancelled" if status == "cancelled" else "error" if status == "error" else "end_turn"
+        )
+        acp_usage = _to_acp_usage(usage) if usage is not None else None
+        await self._send_parent(
+            self._turn,
+            updates.update_subagent(
+                child.session_id,
+                capabilities=schema.SubagentSessionCapabilities(),
+                state=updates.subagent_state_idle(
+                    stop_reason=stop_reason,
+                    usage=acp_usage,
+                    error=error,
+                ),
             ),
         )
 
-    shell_exit_codes: dict[str, int | None] = {}
-    async for event in events:
-        if isinstance(event, CommandFinishedEvent):
-            if event.tool_call_id is not None:
-                shell_exit_codes[_child_call_key(call_id_path, event.tool_call_id)] = (
-                    event.exit_code
+    async def set_waiting(self, child: ActiveSubagentSession, waiting: bool) -> None:
+        if child.finished:
+            return
+        if waiting:
+            child.waiting_count += 1
+            if child.waiting_count == 1:
+                await self._send_parent(
+                    self._turn,
+                    updates.update_subagent(
+                        child.session_id,
+                        state=updates.subagent_state_requires_action(),
+                    ),
                 )
-        elif isinstance(event, FunctionToolCallEvent):
-            call = event.part
-            label = _step_label(call, agent_path)
-            key = _child_call_key(call_id_path, call.tool_call_id)
-            idx = step_index.get(key)
-            if idx is not None and idx < len(log):
-                log[idx] = f"◐ {label}"
-            else:
-                step_index[key] = len(log)
-                log.append(f"◐ {label}")
-            await publish()
-        elif isinstance(event, FunctionToolResultEvent):
-            part = event.part
-            key = _child_call_key(call_id_path, part.tool_call_id)
-            idx = step_index.get(key)
-            exit_code = shell_exit_codes.pop(key, None)
-            failed = (
-                isinstance(part, RetryPromptPart)
-                or key in turn.denied
-                or exit_code not in (None, 0)
+        else:
+            child.waiting_count = max(0, child.waiting_count - 1)
+            if child.waiting_count == 0 and not child.finished:
+                await self._send_parent(
+                    self._turn,
+                    updates.update_subagent(
+                        child.session_id,
+                        state=updates.subagent_state_running(),
+                    ),
+                )
+
+    def cancel_child(self, child_session_id: str) -> bool:
+        """Cancel one active child session without cancelling the parent or sibling children."""
+        child = self._by_session_id.get(child_session_id)
+        if child is None or child.finished:
+            return False
+        if not child.cancel_task.done():
+            child.cancel_task.cancel()
+        return True
+
+    def cancel_all(self) -> None:
+        """Cancel all active child tasks (used when the parent turn is cancelled)."""
+        for child in self._by_session_id.values():
+            if not child.finished and not child.cancel_task.done():
+                child.cancel_task.cancel()
+
+    async def cancel_and_drain(self) -> None:
+        """Cancel all active child tasks and wait for them to unwind."""
+        tasks = [
+            child.cancel_task
+            for child in self._by_session_id.values()
+            if not child.finished and not child.cancel_task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def finish_active(self, *, status: str, error: str | None = None) -> None:
+        """Finalize any still-active child sessions with a terminal state."""
+        for child in self.active_sessions():
+            await self.on_finish(
+                tool_call_id=child.parent_tool_call_id,
+                status=status,
+                output=None,
+                error=error,
+                usage=None,
             )
-            mark = "✕" if failed else "✓"
-            if idx is not None and idx < len(log):
-                label = log[idx][2:] if len(log[idx]) > 2 else part.tool_name or "tool"
-                log[idx] = f"{mark} {label}"
-            else:
-                log.append(f"{mark} {part.tool_name or 'tool'}")
-            await publish()
-        elif isinstance(event, PartStartEvent):
-            if isinstance(event.part, TextPart) and event.part.content:
-                active_text.append(event.part.content)
-        elif isinstance(event, PartDeltaEvent):
-            if isinstance(event.delta, TextPartDelta) and event.delta.content_delta:
-                active_text.append(event.delta.content_delta)
-    if active_text:
-        await publish()
 
+    async def stream_events(
+        self,
+        call_id_path: tuple[str, ...],
+        events: AsyncIterable[AgentStreamEvent],
+    ) -> None:
+        """Stream structured child events onto the child's own ACP ``session_id``."""
+        root_call_id = call_id_path[0] if call_id_path else None
+        child = self._by_tool_call.get(root_call_id) if root_call_id is not None else None
+        if child is None:
+            async for _ in events:
+                pass
+            return
 
-def final_subagent_content(
-    turn: _TurnState, tool_call_id: str, raw_output: object
-) -> list[updates.ToolCallContent] | None:
-    """Build the final ACP tool-call content combining subagent steps and output.
+        async for event in events:
+            if isinstance(event, CommandFinishedEvent):
+                if event.tool_call_id is not None:
+                    child.shell_outcomes[event.tool_call_id] = _ShellOutcome(
+                        pid=event.pid, exit_code=event.exit_code
+                    )
+            elif isinstance(event, PartStartEvent):
+                part = event.part
+                if isinstance(part, TextPart) and part.content:
+                    await self._emit_child_text(child, part.content, thought=False)
+                elif isinstance(part, ThinkingPart) and part.content:
+                    await self._emit_child_text(child, part.content, thought=True)
+            elif isinstance(event, PartDeltaEvent):
+                delta = event.delta
+                if isinstance(delta, TextPartDelta) and delta.content_delta:
+                    await self._emit_child_text(child, delta.content_delta, thought=False)
+                elif isinstance(delta, ThinkingPartDelta) and delta.content_delta:
+                    await self._emit_child_text(child, delta.content_delta, thought=True)
+            elif isinstance(event, FunctionToolCallEvent):
+                call = event.part
+                if call.tool_call_id in child.started:
+                    continue
+                child.started.add(call.tool_call_id)
+                fields = self._build_tool_fields(call, child.cwd)
+                status: schema.ToolCallStatus = "in_progress"
+                child.announced_status[call.tool_call_id] = status
+                await self._send_child(
+                    self._turn,
+                    child.session_id,
+                    updates.start_tool_call(
+                        tool_call_id=call.tool_call_id,
+                        title=fields.title,
+                        name=fields.name,
+                        kind=fields.kind,
+                        status=status,
+                        content=fields.content,
+                        locations=fields.locations,
+                        raw_input=bounded_jsonable(call.args),
+                    ),
+                )
+            elif isinstance(event, FunctionToolResultEvent):
+                part = event.part
+                shell_outcome = child.shell_outcomes.pop(part.tool_call_id, None)
+                content: list[updates.ToolCallContent] | None = None
+                meta: dict[str, object] | None = None
+                if isinstance(part, RetryPromptPart):
+                    result_status: schema.ToolCallStatus = "failed"
+                    raw_output: object = part.model_response()
+                elif part.tool_call_id in child.denied:
+                    result_status, raw_output = "failed", part.content
+                elif shell_outcome is not None:
+                    raw_output = part.content
+                    result_status, content, meta = _shell_tool_result(shell_outcome, raw_output)
+                else:
+                    result_status, raw_output = "completed", part.content
+                child.resulted.add(part.tool_call_id)
+                await self._send_child(
+                    self._turn,
+                    child.session_id,
+                    updates.update_tool_call(
+                        tool_call_id=part.tool_call_id,
+                        status=result_status,
+                        content=content,
+                        raw_output=(
+                            bounded_shell_output(raw_output)
+                            if part.tool_name == "shell" and isinstance(raw_output, str)
+                            else bounded_jsonable(raw_output)
+                        ),
+                        meta=meta,
+                    ),
+                )
 
-    Returns a content list whenever ``tool_call_id`` ran a subagent stream (including
-    text-only subagents with no child tool calls), so the final update replaces any
-    in-progress streaming preview.
-    """
-    steps = turn.subagent_logs.get(tool_call_id)
-    if steps is None:
-        return None
-    summary_lines = list(steps[-_MAX_LOG_STEPS:])
-    if isinstance(raw_output, str) and raw_output.strip():
-        result_text = raw_output.strip()
-        if len(result_text) > _MAX_RESULT_CHARS:
-            result_text = result_text[: _MAX_RESULT_CHARS - 3] + "..."
-        if summary_lines:
-            summary_lines.append("")
-        summary_lines.append(result_text)
-    if not summary_lines:
-        return []
-    body = "\n".join(summary_lines)
-    if len(body) > _MAX_FINAL_BODY_CHARS:
-        body = f"...\n{body[-(_MAX_FINAL_BODY_CHARS - 10) :]}"
-    return [updates.tool_text_content(body)]
+    async def _emit_child_text(
+        self, child: ActiveSubagentSession, text: str, *, thought: bool
+    ) -> None:
+        for chunk in chunk_text(text):
+            update: SessionUpdate = (
+                updates.update_agent_thought_text(chunk)
+                if thought
+                else updates.update_agent_message_text(chunk)
+            )
+            await self._send_child(self._turn, child.session_id, update)

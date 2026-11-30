@@ -312,6 +312,7 @@ impl Transcript {
                     output: String::new(),
                     preview_output: false,
                     shell: request.shell,
+                    subagent_session_id: None,
                 },
                 true,
             );
@@ -353,6 +354,19 @@ impl Transcript {
             }
         }
         self.measured = 0;
+    }
+
+    pub fn tool_hit_at(&self, row: u16) -> Option<(&str, bool)> {
+        let row = self.top.saturating_add(usize::from(row));
+        let index = self.entries[..self.laid_out].partition_point(|entry| entry.end <= row);
+        let entry = self.entries.get(index)?;
+        if entry.role != Role::Tool || !entry.action_visible {
+            return None;
+        }
+        let id = entry.id.as_deref()?;
+        let start = self.entry_start(index) + usize::from(entry.action_heading);
+        let in_header = row < start + entry.rows.len();
+        Some((id, in_header))
     }
 
     pub fn toggle_disclosure_at(&mut self, row: u16) -> bool {

@@ -168,3 +168,42 @@ class SessionsListed:
 class SessionInfoChanged:
     session_id: str
     title: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentUpdated:
+    """A child subagent session association or state update (``subagent_update``)."""
+
+    session_id: str
+    child_session_id: str
+    title: str | None = None
+    description: str | None = None
+    can_cancel: bool | None = None
+    state: str | None = None
+    stop_reason: str | None = None
+    error: str | None = None
+    usage: dict[str, Any] | None = None
+    cwd: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionMessageReceived:
+    """An inter-session message upsert (``session_message``)."""
+
+    session_id: str
+    message_id: str
+    sender_session_id: str | None = None
+    recipient_session_id: str | None = None
+    text: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionMessageChunkReceived:
+    """One streamed chunk of an inter-session message (``session_message_chunk``)."""
+
+    session_id: str
+    message_id: str
+    text: str
+    meta: dict[str, Any] = field(default_factory=dict)

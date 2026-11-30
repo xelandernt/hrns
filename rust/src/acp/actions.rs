@@ -4,7 +4,7 @@ use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
     CancelNotification, CloseSessionRequest, ForkSessionRequest, ListProvidersRequest,
     ListSessionsRequest, SessionConfigId, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SetSessionConfigOptionRequest, SetSessionTitleRequest,
+    SessionId, SetSessionConfigOptionRequest, SetSessionTitleRequest,
 };
 #[cfg(not(target_family = "wasm"))]
 use futures::FutureExt;
@@ -55,6 +55,11 @@ impl SessionRunner<'_> {
                         self.session.session_id().clone(),
                     ))?;
             }
+            Action::CancelSubagent(child_session_id) => {
+                self.session
+                    .connection()
+                    .send_notification(CancelNotification::new(SessionId::new(child_session_id)))?;
+            }
             Action::SetOption {
                 id,
                 value,
@@ -96,6 +101,7 @@ impl SessionRunner<'_> {
                     &mut self.btw_start_cancel,
                     &connection,
                     &self.features,
+                    &self.non_child_sessions,
                     &mut self.btw_cleanups,
                 );
             }
@@ -298,8 +304,10 @@ impl SessionRunner<'_> {
         }
         let request = ForkSessionRequest::new(self.session.session_id().clone(), &self.cwd)
             .mcp_servers(self.mcp_servers.clone());
-        match send_fork_request(self.session.connection(), request).await {
+        match send_fork_request(self.session.connection(), request, &self.non_child_sessions).await
+        {
             Ok((handle, response)) => {
+                let previous_session_id = self.session.session_id().to_string();
                 let session_id = response.session_id.to_string();
                 let previous_connection = self.session.connection().clone();
                 self.btw_active_request = None;
@@ -308,10 +316,14 @@ impl SessionRunner<'_> {
                     &mut self.btw_start_cancel,
                     &previous_connection,
                     &self.features,
+                    &self.non_child_sessions,
                     &mut self.btw_cleanups,
                 );
+                self.non_child_sessions
+                    .replace_parent(&previous_session_id, session_id.clone());
                 self.session = handle;
                 self.tools.clear();
+                self.child_tools.clear();
                 self.permissions.clear();
                 self.elicitations.clear();
                 #[cfg(not(target_family = "wasm"))]
@@ -361,6 +373,7 @@ impl SessionRunner<'_> {
             &mut self.btw_start_cancel,
             &connection,
             &self.features,
+            &self.non_child_sessions,
             &mut self.btw_cleanups,
         );
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -373,6 +386,7 @@ impl SessionRunner<'_> {
             connection,
             self.features.close_supported,
             self.features.delete_supported,
+            self.non_child_sessions.clone(),
             cancel_rx,
         ));
     }

@@ -17,7 +17,7 @@ use crate::elicitation;
 
 use super::rpc::{delete_session, request_error};
 use super::tools::content_text;
-use super::{Event, Events, SessionFeatures, SessionHandle, send_fork_request};
+use super::{Event, Events, NonChildSessions, SessionFeatures, SessionHandle, send_fork_request};
 
 pub(super) type BtwCleanupFuture = LocalBoxFuture<'static, ()>;
 
@@ -60,22 +60,24 @@ pub(super) fn spawn_btw_start(
     connection: ConnectionTo<Agent>,
     close_supported: bool,
     delete_supported: bool,
+    non_child_sessions: NonChildSessions,
     mut cancelled: oneshot::Receiver<()>,
 ) -> BtwStartFuture {
     async move {
         let request = ForkSessionRequest::new(parent_session_id, &cwd);
-        let (mut handle, response) = match send_fork_request(&connection, request).await {
-            Ok(forked) => forked,
-            Err(error) => {
-                if is_cancelled(&mut cancelled) {
-                    return BtwStartOutcome::Cancelled;
+        let (mut handle, response) =
+            match send_fork_request(&connection, request, &non_child_sessions).await {
+                Ok(forked) => forked,
+                Err(error) => {
+                    if is_cancelled(&mut cancelled) {
+                        return BtwStartOutcome::Cancelled;
+                    }
+                    return BtwStartOutcome::Failed {
+                        request_id,
+                        message: request_error(&error),
+                    };
                 }
-                return BtwStartOutcome::Failed {
-                    request_id,
-                    message: request_error(&error),
-                };
-            }
-        };
+            };
         if is_cancelled(&mut cancelled) {
             drop(handle);
             cleanup_fork(
@@ -83,6 +85,7 @@ pub(super) fn spawn_btw_start(
                 response.session_id,
                 close_supported,
                 delete_supported,
+                non_child_sessions,
             )
             .await;
             return BtwStartOutcome::Cancelled;
@@ -97,6 +100,7 @@ pub(super) fn spawn_btw_start(
                 response.session_id,
                 close_supported,
                 delete_supported,
+                non_child_sessions,
             )
             .await;
             return BtwStartOutcome::Failed {
@@ -117,6 +121,7 @@ pub(super) fn spawn_btw_cleanup(
     btw: ActiveBtw,
     connection: ConnectionTo<Agent>,
     features: &SessionFeatures,
+    non_child_sessions: NonChildSessions,
     cancel_first: bool,
 ) -> BtwCleanupFuture {
     let session_id = btw.session_id().clone();
@@ -127,7 +132,14 @@ pub(super) fn spawn_btw_cleanup(
             let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
         }
         drop(btw);
-        cleanup_fork(connection, session_id, close_supported, delete_supported).await;
+        cleanup_fork(
+            connection,
+            session_id,
+            close_supported,
+            delete_supported,
+            non_child_sessions,
+        )
+        .await;
     }
     .boxed_local()
 }
@@ -137,6 +149,7 @@ async fn cleanup_fork(
     session_id: SessionId,
     close_supported: bool,
     delete_supported: bool,
+    non_child_sessions: NonChildSessions,
 ) {
     if close_supported {
         let _ = connection
@@ -147,6 +160,7 @@ async fn cleanup_fork(
     if delete_supported {
         let _ = delete_session(&connection, session_id.to_string()).await;
     }
+    non_child_sessions.remove(session_id.0.as_ref());
 }
 
 pub(super) async fn handle_btw_update(
@@ -155,6 +169,7 @@ pub(super) async fn handle_btw_update(
     events: &Events,
     connection: &ConnectionTo<Agent>,
     features: &SessionFeatures,
+    non_child_sessions: &NonChildSessions,
     cleanups: &mut FuturesUnordered<BtwCleanupFuture>,
 ) -> Result<(), Error> {
     let Some(btw) = active.as_ref() else {
@@ -179,6 +194,7 @@ pub(super) async fn handle_btw_update(
                     finished,
                     connection.clone(),
                     features,
+                    non_child_sessions.clone(),
                     false,
                 ));
             }
@@ -228,6 +244,7 @@ pub(super) fn cancel_active_btw(
     pending_cancel: &mut Option<oneshot::Sender<()>>,
     connection: &ConnectionTo<Agent>,
     features: &SessionFeatures,
+    non_child_sessions: &NonChildSessions,
     cleanups: &mut FuturesUnordered<BtwCleanupFuture>,
 ) {
     if let Some(cancel) = pending_cancel.take() {
@@ -236,6 +253,12 @@ pub(super) fn cancel_active_btw(
     if let Some(mut btw) = active.take() {
         let _ = connection.send_notification(CancelNotification::new(btw.session_id().clone()));
         btw.cancel_requested = true;
-        cleanups.push(spawn_btw_cleanup(btw, connection.clone(), features, false));
+        cleanups.push(spawn_btw_cleanup(
+            btw,
+            connection.clone(),
+            features,
+            non_child_sessions.clone(),
+            false,
+        ));
     }
 }

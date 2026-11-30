@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from pydantic_ai import RunContext, ToolKind
 from pydantic_ai.capabilities import PrepareTools
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness.tool_output_limits import GREP_TOOL_RESULT_KIND, READ_TOOL_RESULT_KIND
 
 __all__ = ["READ_ONLY_TOOLS", "require_approval"]
@@ -42,10 +42,14 @@ _TOOL_RESULT_KINDS = frozenset(
 )
 
 
-def require_approval(read_only: frozenset[str] = READ_ONLY_TOOLS) -> PrepareTools[None]:
+def require_approval(
+    read_only: frozenset[str] = READ_ONLY_TOOLS,
+) -> PrepareTools[AgentDepsT]:
     """Require approval for tools outside the read-only and context-management policy."""
 
-    async def prepare(_ctx: RunContext[None], tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    async def prepare(
+        _ctx: RunContext[AgentDepsT], tools: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
         return [
             tool
             if tool.name in read_only or tool.tool_kind in _TOOL_RESULT_KINDS

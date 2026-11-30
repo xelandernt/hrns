@@ -33,6 +33,7 @@ pub(super) enum Source {
     Details,
     Skills,
     SubAgents,
+    SubagentSessions,
     Mcp(Option<McpDetails>),
 }
 
@@ -88,6 +89,7 @@ impl Picker {
             Source::Details => "Transcript details",
             Source::Skills => "Skills",
             Source::SubAgents => "Subagents",
+            Source::SubagentSessions => "Subagent sessions",
             Source::Mcp(_) => "MCP servers",
         }
     }
@@ -101,6 +103,9 @@ impl Picker {
             Source::Sessions { .. } if empty && self.query.is_empty() => "No saved sessions",
             Source::Skills if empty && self.query.is_empty() => "No skills available",
             Source::SubAgents if empty && self.query.is_empty() => "No subagents available",
+            Source::SubagentSessions if empty && self.query.is_empty() => {
+                "No subagent sessions yet"
+            }
             Source::Mcp(_) if empty && self.query.is_empty() => {
                 "No configured MCP servers for this connection"
             }
@@ -124,6 +129,7 @@ impl Picker {
                 "  ↑/↓ select   Enter confirm   Esc close"
             }
             Source::Skills | Source::SubAgents => "  ↑/↓ move   Enter insert   Esc close",
+            Source::SubagentSessions => "  ↑/↓ move   Enter inspect   x cancel   Esc close",
             Source::Mcp(_) => "  ↑/↓ move   Enter details   Esc close",
         }
     }
@@ -515,6 +521,35 @@ impl App {
                     session: None,
                 })
                 .collect(),
+            Source::SubagentSessions => self
+                .child_sessions
+                .iter()
+                .rev()
+                .map(|child| {
+                    let mut parts = vec![child.state_label().to_owned()];
+                    let count = child.steps.len();
+                    if count > 0 {
+                        parts.push(format!(
+                            "{count} {}",
+                            if count == 1 { "step" } else { "steps" }
+                        ));
+                    }
+                    if let Some(model) = child.model.as_deref().filter(|m| !m.is_empty()) {
+                        parts.push(model.to_owned());
+                    }
+                    if let Some(desc) = child.description.as_deref().filter(|d| !d.is_empty()) {
+                        parts.push(desc.to_owned());
+                    }
+                    Row {
+                        value: child.session_id.clone(),
+                        label: child.title.clone(),
+                        detail: parts.join(" · "),
+                        active: self.child_sessions.active_view_id()
+                            == Some(child.session_id.as_str()),
+                        session: None,
+                    }
+                })
+                .collect(),
             Source::Sessions { items, .. } => workspace_sessions(items)
                 .into_iter()
                 .map(|item| {
@@ -740,9 +775,20 @@ impl App {
                 }
                 Source::Skills => self.draft.insert(&format!("${} ", row.value)),
                 Source::SubAgents => self.draft.insert(&format!("#{} ", row.value)),
+                Source::SubagentSessions => {
+                    self.child_sessions.open(&row.value);
+                }
                 Source::Details => self.apply_details(&row.value),
                 _ => {}
             }
+            return;
+        }
+        if matches!(picker.source, Source::SubagentSessions)
+            && matches!(key, Key::Text('x') | Key::Text('X'))
+            && picker.query.is_empty()
+            && let Some(row) = rows.get(picker.selected)
+        {
+            self.cancel_subagent_by_id(&row.value);
             return;
         }
         if matches!(key, Key::Escape) {

@@ -67,10 +67,12 @@ from hrns.server.capabilities import (
     PlanStore,
     PlanUpdated,
     SubAgentModelContext,
+    SubAgents,
     bind_invoked_skills,
     bind_plan_store,
     bind_subagent_deferred_handler,
     bind_subagent_event_handler,
+    bind_subagent_lifecycle,
     bind_subagent_model_context,
     find_skills,
     find_subagents,
@@ -97,7 +99,7 @@ from .presentation import (
 from .runtime_approvals import _SessionApprovalsMixin
 from .runtime_commands import _SessionCommandsMixin
 from .runtime_config import _SessionConfigMixin
-from .runtime_subagents import final_subagent_content, stream_subagent_events
+from .runtime_subagents import SubagentSessionRegistry
 from .runtime_types import (
     _MODEL_CONFIG_ID,
     SKILLS_META_KEY,
@@ -184,9 +186,11 @@ class SessionRuntime(
         self.on_state: Callable[[], None] = lambda: None
         self.take_steering: Callable[[], tuple[SteeringPrompt, ...]] = lambda: ()
         self.live_updates: list[SessionUpdate] = []
+        self.live_subagent_updates: dict[str, list[SessionUpdate]] = {}
+        self._active_subagents: SubagentSessionRegistry | None = None
         self.interactions = Interactions()
         self._delivery: asyncio.Task[None] | None = None
-        self._outbox: asyncio.Queue[SessionUpdate | dict[str, object]] | None = None
+        self._outbox: asyncio.Queue[tuple[str, SessionUpdate] | dict[str, object]] | None = None
         self._attachment_lock = asyncio.Lock()
         self._attachment_generation = 0
         self.prompt_origin: Client | None = None
@@ -205,7 +209,6 @@ class SessionRuntime(
             usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
         )
         self._skills = find_skills(agent)
-        self._subagents = find_subagents(agent)
         self._client_capabilities: schema.ClientCapabilities | None = None
         self._conn: Client | None = None
         self._mcp_caller: McpOverAcpCaller | None = None
@@ -216,6 +219,14 @@ class SessionRuntime(
         #: The last usage gauge sent, so a turn that changes nothing does not repeat it.
         self._usage_update: schema.UsageUpdate | None = None
 
+    def _active_subagents_capability(self) -> SubAgents[AgentDepsT] | None:
+        extra = (
+            self._state.config.capabilities
+            if self._state is not None and self._state.config.capabilities
+            else ()
+        )
+        return find_subagents(self._agent, extra)
+
     def _supports_compaction_updates(self) -> bool:
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.compaction is not None
@@ -224,8 +235,54 @@ class SessionRuntime(
         caps = self._client_capabilities
         return caps is not None and caps.plan is not None
 
+    def _supports_subagent_sessions(self) -> bool:
+        caps = self._client_capabilities
+        return caps is not None and caps.subagents is not None
+
+    def cancel_subagent(self, child_session_id: str) -> bool:
+        """Cancel a single active restricted child session if owned by this runtime."""
+        registry = self._active_subagents
+        return registry.cancel_child(child_session_id) if registry is not None else False
+
+    def has_active_subagent(self, child_session_id: str) -> bool:
+        """Return whether ``child_session_id`` is currently active under this runtime."""
+        registry = self._active_subagents
+        if registry is None:
+            return False
+        child = registry.by_session_id(child_session_id)
+        return child is not None and not child.finished
+
+    def owns_subagent(self, child_session_id: str) -> bool:
+        """Return whether ``child_session_id`` belongs to this session (live or persisted)."""
+        if self._active_subagents is not None and (
+            self._active_subagents.by_session_id(child_session_id) is not None
+        ):
+            return True
+        if child_session_id in self.live_subagent_updates:
+            return True
+        return self._state is not None and child_session_id in self._state.subagent_updates
+
     def _replayable_update(self, update: SessionUpdate) -> SessionUpdate | None:
         """Translate or gate persisted updates for the attached client's capabilities."""
+        if isinstance(
+            update,
+            (
+                schema.SessionUpdateSubagentUpdate,
+                schema.SessionUpdateSessionMessage,
+                schema.SessionUpdateSessionMessageChunk,
+            ),
+        ):
+            return update if self._supports_subagent_sessions() else None
+        if isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)) and (
+            not self._supports_subagent_sessions() and update.content is not None
+        ):
+            filtered = [
+                item
+                for item in update.content
+                if not isinstance(item, schema.ToolCallContentSession)
+            ]
+            if len(filtered) != len(update.content):
+                return update.model_copy(update={"content": filtered or None})
         if isinstance(update, (schema.AgentPlanContentUpdate, schema.AgentPlanRemovedUpdate)):
             return update if self._supports_plan_updates() else None
         if self._supports_compaction_updates():
@@ -284,6 +341,9 @@ class SessionRuntime(
             cwd=stored.cwd,
             history=list(stored.messages),
             transcript=list(stored.updates),
+            subagent_updates={
+                child_id: list(items) for child_id, items in stored.subagent_updates.items()
+            },
             model=stored.model,
             setting_selections=dict(stored.setting_selections),
             permission_mode=stored.permission_mode,
@@ -306,6 +366,9 @@ class SessionRuntime(
             cwd=state.cwd,
             messages=list(state.history),
             updates=list(state.transcript),
+            subagent_updates={
+                child_id: list(items) for child_id, items in state.subagent_updates.items()
+            },
             model=state.model,
             setting_selections=dict(state.setting_selections),
             permission_mode=state.permission_mode,
@@ -421,7 +484,13 @@ class SessionRuntime(
     ) -> None:
         delivery = self._delivery
         replay = [*self.state.transcript, *self.live_updates] if replay_history else []
-        outbox: asyncio.Queue[SessionUpdate | dict[str, object]] = asyncio.Queue()
+        subagent_replay: dict[str, list[SessionUpdate]] = {}
+        if replay_history and self._supports_subagent_sessions():
+            for child_id, items in self.state.subagent_updates.items():
+                subagent_replay[child_id] = list(items)
+            for child_id, items in self.live_subagent_updates.items():
+                subagent_replay.setdefault(child_id, []).extend(items)
+        outbox: asyncio.Queue[tuple[str, SessionUpdate] | dict[str, object]] = asyncio.Queue()
         self._outbox = outbox
         if delivery is not None:
             delivery.cancel()
@@ -437,6 +506,11 @@ class SessionRuntime(
                         await conn.session_update(
                             session_id=self.state.session_id, update=translated
                         )
+                for child_id, child_items in subagent_replay.items():
+                    for child_update in child_items:
+                        translated = self._replayable_update(child_update)
+                        if translated is not None:
+                            await conn.session_update(session_id=child_id, update=translated)
                 post_replay: list[SessionUpdate] = []
                 commands = self._slash_commands()
                 if commands:
@@ -458,14 +532,15 @@ class SessionRuntime(
                     self.interactions.attach(conn)
                 if not replay_history:
                     for update in post_replay:
-                        self._enqueue(update)
+                        self._enqueue((self.state.session_id, update))
                 self.on_state()
                 while True:
-                    update = await outbox.get()
-                    if isinstance(update, dict):
-                        await conn.ext_notification("hrns/session/state", update)
+                    item = await outbox.get()
+                    if isinstance(item, dict):
+                        await conn.ext_notification("hrns/session/state", item)
                     else:
-                        await conn.session_update(session_id=self.state.session_id, update=update)
+                        target_session_id, update = item
+                        await conn.session_update(session_id=target_session_id, update=update)
             except Exception as exc:
                 if not ready.done():
                     ready.set_exception(exc)
@@ -493,12 +568,15 @@ class SessionRuntime(
         if self.observer is not None:
             self.observer.state_changed(state)
 
-    def _enqueue(self, update: SessionUpdate | dict[str, object]) -> None:
+    def _enqueue(self, update: tuple[str, SessionUpdate] | dict[str, object]) -> None:
         if self._outbox is not None:
             self._outbox.put_nowait(update)
 
-    async def _deliver_update(self, update: SessionUpdate) -> None:
-        self._enqueue(update)
+    async def _deliver_update(
+        self, update: SessionUpdate, *, session_id: str | None = None
+    ) -> None:
+        target = session_id or self.state.session_id
+        self._enqueue((target, update))
 
     def _client_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         return CombinedToolset(list(self.attachment_toolsets)) if self.attachment_toolsets else None
@@ -554,6 +632,8 @@ class SessionRuntime(
             return schema.PromptResponse(stop_reason="cancelled")
         finally:
             self.live_updates = []
+            self.live_subagent_updates = {}
+            self._active_subagents = None
 
     async def _run_turn(
         self,
@@ -569,6 +649,18 @@ class SessionRuntime(
             known_non_approval_names=self._known_non_approval_names(config),
         )
         self.live_updates = turn.updates
+        self.live_subagent_updates = turn.subagent_updates
+        subagent_registry = SubagentSessionRegistry(
+            turn=turn,
+            parent_session_id=state.session_id,
+            cwd=state.cwd,
+            send_parent=self._send_update,
+            send_child=self._send_child_update,
+            build_tool_fields=lambda call, cwd: self._tool_call_fields(
+                call, cwd, default_kind=None
+            ),
+        )
+        self._active_subagents = subagent_registry
 
         history = state.history
         usage = RunUsage()
@@ -636,22 +728,18 @@ class SessionRuntime(
 
             async def handle_subagent_stream(
                 call_id_path: tuple[str, ...],
-                agent_path: tuple[str, ...],
+                _agent_path: tuple[str, ...],
                 _child_ctx: RunContext[object],
                 events: AsyncIterable[AgentStreamEvent],
             ) -> None:
-                await stream_subagent_events(
-                    turn, call_id_path, agent_path, events, self._send_update
-                )
+                await subagent_registry.stream_events(call_id_path, events)
 
             async def handle_subagent_deferred(
                 call_id_path: tuple[str, ...],
-                agent_path: tuple[str, ...],
+                _agent_path: tuple[str, ...],
                 requests: DeferredToolRequests,
             ) -> DeferredToolResults:
-                return await self._resolve_subagent_deferred(
-                    turn, state, call_id_path, agent_path, requests
-                )
+                return await self._resolve_subagent_deferred(turn, state, call_id_path, requests)
 
             while True:
                 result = None
@@ -689,6 +777,7 @@ class SessionRuntime(
                     bind_invoked_skills(state.invoked_skills),
                     bind_subagent_event_handler(handle_subagent_stream),
                     bind_subagent_deferred_handler(handle_subagent_deferred),
+                    bind_subagent_lifecycle(subagent_registry),
                     bind_subagent_model_context(subagent_models),
                     capture_run_messages() as captured,
                 ):
@@ -746,6 +835,7 @@ class SessionRuntime(
                 stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
                 break
         except (asyncio.CancelledError, _TurnCancelled) as exc:
+            subagent_registry.cancel_all()
             interrupted = RunCancelled.from_cancellation(exc)
             partial_history = (
                 (interrupted.all_messages() if interrupted is not None else [])
@@ -780,15 +870,21 @@ class SessionRuntime(
                             and part.tool_call_id not in turn.resulted
                         ):
                             await self._emit_event(turn, FunctionToolResultEvent(part))
+                await subagent_registry.cancel_and_drain()
                 await self._fail_outstanding_tool_calls(
                     turn, record=True, raw_output=INTERRUPTED_TOOL_RETURN_CONTENT
                 )
+                await subagent_registry.finish_active(status="cancelled")
                 await self._finish_outstanding_compactions(turn, status="cancelled", record=True)
                 state.history = history
                 await self._commit_turn(state, turn)
             raise
         except (ModelConnectionError, UsageLimitExceeded) as exc:
+            await subagent_registry.cancel_and_drain()
             await self._fail_outstanding_tool_calls(turn, record=True)
+            await subagent_registry.finish_active(
+                status="error", error=str(exc) or type(exc).__name__
+            )
             await self._finish_outstanding_compactions(
                 turn, status="failed", error=str(exc) or type(exc).__name__, record=True
             )
@@ -817,7 +913,11 @@ class SessionRuntime(
         except Exception as exc:
             if self.observer is not None:
                 self.observer.interrupted(captured)
+            await subagent_registry.cancel_and_drain()
             await self._fail_outstanding_tool_calls(turn)
+            await subagent_registry.finish_active(
+                status="error", error=str(exc) or type(exc).__name__
+            )
             await self._finish_outstanding_compactions(
                 turn, status="failed", error=str(exc) or type(exc).__name__
             )
@@ -836,7 +936,10 @@ class SessionRuntime(
 
     async def _commit_turn(self, state: SessionState[AgentDepsT], turn: _TurnState) -> None:
         state.transcript.extend(turn.updates)
+        for child_id, child_items in turn.subagent_updates.items():
+            state.subagent_updates.setdefault(child_id, []).extend(child_items)
         self.live_updates = []
+        self.live_subagent_updates = {}
         await self._announce_title(state)
         save = asyncio.create_task(self._persist(state))
         try:
@@ -890,13 +993,19 @@ class SessionRuntime(
         self, turn: _TurnState, *, record: bool = False, raw_output: str | None = None
     ) -> None:
         for tool_call_id in turn.started - turn.resulted:
+            child_id = turn.tool_call_subagents.get(tool_call_id)
             update = updates.update_tool_call(
-                tool_call_id=tool_call_id, status="failed", raw_output=raw_output
+                tool_call_id=tool_call_id,
+                status="failed",
+                content=[updates.tool_session_content(child_id)] if child_id is not None else None,
+                raw_output=raw_output,
             )
             if record:
                 turn.updates.append(update)
-            with contextlib.suppress(Exception):
-                await self._deliver_update(update)
+            translated = self._replayable_update(update)
+            if translated is not None:
+                with contextlib.suppress(Exception):
+                    await self._deliver_update(translated)
 
     async def _finish_outstanding_compactions(
         self,
@@ -922,6 +1031,16 @@ class SessionRuntime(
         translated = self._replayable_update(update)
         if translated is not None:
             await self._deliver_update(translated)
+
+    async def _send_child_update(
+        self, turn: _TurnState, child_session_id: str, update: SessionUpdate
+    ) -> None:
+        turn.subagent_updates.setdefault(child_session_id, []).append(update)
+        if not self._supports_subagent_sessions():
+            return
+        translated = self._replayable_update(update)
+        if translated is not None:
+            await self._deliver_update(translated, session_id=child_session_id)
 
     async def _emit_usage(
         self,
@@ -1140,7 +1259,9 @@ class SessionRuntime(
                 status, content, meta = _shell_tool_result(shell_outcome, raw_output)
             else:
                 status, raw_output = "completed", part.content
-                content = final_subagent_content(turn, part.tool_call_id, raw_output)
+            child_id = turn.tool_call_subagents.get(part.tool_call_id)
+            if child_id is not None and content is None:
+                content = [updates.tool_session_content(child_id)]
             turn.resulted.add(part.tool_call_id)
             await self._send_update(
                 turn,

@@ -19,6 +19,7 @@ use agent_client_protocol::v1::schema::{
     Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer,
     NewSessionRequest, PlanCapabilities, PromptRequest, RequestPermissionRequest,
     RequestPermissionResponse, SessionConfigOption, SessionConfigOptionsCapabilities, SessionId,
+    SubagentCapabilities,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -44,7 +45,7 @@ pub use types::{
     Connection, Event, Events, ExecutionState, ExecutionStatus, LoginMethod, ModelChange,
     PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo,
     ProviderLoginState, Services, SessionActivity, SessionConnection, SessionPage, SessionTarget,
-    session_activity,
+    SubagentEvent, SubagentPhase, SubagentStreamEvent, session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -178,13 +179,16 @@ impl HandleDispatchFrom<Agent> for ForkedSessionHandler {
 async fn send_fork_request(
     connection: &ConnectionTo<Agent>,
     request: ForkSessionRequest,
+    non_child_sessions: &NonChildSessions,
 ) -> Result<(SessionHandle<'static>, ForkSessionResponse), Error> {
     let (done_tx, done_rx) = oneshot::channel();
     let conn = connection.clone();
+    let non_child = non_child_sessions.clone();
     connection
         .prepare_request(request)
         .on_receiving_result(async move |result| {
             let outcome = result.and_then(|response| {
+                non_child.insert(response.session_id.to_string());
                 let (update_tx, update_rx) = mpsc::unbounded();
                 let handler = ForkedSessionHandler {
                     session_id: response.session_id.clone(),
@@ -208,6 +212,111 @@ async fn send_fork_request(
         .map_err(|_| Error::internal_error().data("fork session response channel closed"))?
 }
 
+/// Tracks session IDs that belong to top-level/forked sessions (the active parent
+/// session and any live `/btw` fork), so `ChildSessionRouter` never steals their
+/// messages while still capturing every child subagent message without relying on
+/// dynamic-handler registration order.
+#[derive(Clone, Default)]
+struct NonChildSessions {
+    ids: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl NonChildSessions {
+    fn insert(&self, session_id: String) {
+        if let Ok(mut set) = self.ids.lock() {
+            set.insert(session_id);
+        }
+    }
+
+    fn remove(&self, session_id: &str) {
+        if let Ok(mut set) = self.ids.lock() {
+            set.remove(session_id);
+        }
+    }
+
+    fn replace_parent(&self, old_parent: &str, new_parent: String) {
+        if let Ok(mut set) = self.ids.lock() {
+            set.remove(old_parent);
+            set.insert(new_parent);
+        }
+    }
+
+    fn contains(&self, session_id: &str) -> bool {
+        self.ids
+            .lock()
+            .map(|set| set.contains(session_id))
+            .unwrap_or(false)
+    }
+}
+
+struct ChildSessionRouter {
+    non_child_sessions: NonChildSessions,
+    tx: mpsc::UnboundedSender<(String, agent_client_protocol::v1::Dispatch)>,
+}
+
+impl HandleDispatchFrom<Agent> for ChildSessionRouter {
+    async fn handle_dispatch_from(
+        &mut self,
+        message: Dispatch,
+        cx: agent_client_protocol::ConnectionTo<Agent>,
+    ) -> Result<Handled<Dispatch>, Error> {
+        MatchDispatchFrom::new(message, &cx)
+            .if_dispatch_from(Agent, async |message: Dispatch| {
+                let target = message
+                    .message()
+                    .and_then(|msg| {
+                        let method = msg.method();
+                        let routable = matches!(
+                            method,
+                            "session/update"
+                                | "session/request_permission"
+                                | "elicitation/create"
+                                | "fs/read_text_file"
+                                | "fs/write_text_file"
+                                | "terminal/create"
+                                | "terminal/output"
+                                | "terminal/wait_for_exit"
+                                | "terminal/kill"
+                                | "terminal/release"
+                        );
+                        if !routable {
+                            return None;
+                        }
+                        msg.params()
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                msg.params()
+                                    .get("mode")
+                                    .and_then(|mode| mode.get("sessionId"))
+                                    .and_then(Value::as_str)
+                            })
+                    })
+                    .map(str::to_owned);
+                if let Some(session_id) = target
+                    && !self.non_child_sessions.contains(&session_id)
+                {
+                    self.tx
+                        .unbounded_send((session_id, message.into_protocol()?))
+                        .map_err(|_| {
+                            Error::internal_error().data("child session channel closed")
+                        })?;
+                    return Ok(Handled::Yes);
+                }
+                Ok(Handled::No {
+                    message,
+                    retry: false,
+                })
+            })
+            .await
+            .done()
+    }
+
+    fn describe_chain(&self) -> impl std::fmt::Debug {
+        "ChildSessionRouter"
+    }
+}
+
 struct SessionRunner<'a> {
     session: SessionHandle<'a>,
     cwd: PathBuf,
@@ -229,6 +338,10 @@ struct SessionRunner<'a> {
     btw_starts: FuturesUnordered<btw::BtwStartFuture>,
     btw_cleanups: FuturesUnordered<btw::BtwCleanupFuture>,
     tools: HashMap<String, ToolState>,
+    non_child_sessions: NonChildSessions,
+    child_tools: HashMap<String, HashMap<String, ToolState>>,
+    child_rx: mpsc::UnboundedReceiver<(String, agent_client_protocol::v1::Dispatch)>,
+    _child_guard: DynamicHandlerGuard<Agent>,
 }
 
 pub async fn connect(
@@ -301,14 +414,26 @@ async fn handle_connection_elicitation(
     let Some(form) = elicitation::display(&request) else {
         return responder.respond(elicitation::decline());
     };
+    let session_id = elicitation_session_id(&request);
     let (sender, receiver) = oneshot::channel();
     let _ = events.unbounded_send(Event::Elicitation {
+        session_id,
         form,
         respond: sender,
     });
     match receiver.await.ok().flatten() {
         Some(answers) => responder.respond(elicitation::accept(answers)),
         None => responder.respond(elicitation::decline()),
+    }
+}
+
+pub(super) fn elicitation_session_id(request: &CreateElicitationRequest) -> Option<String> {
+    use agent_client_protocol::v1::schema::{ElicitationScope, ElicitationSessionScope};
+    match request.scope() {
+        ElicitationScope::Session(ElicitationSessionScope { session_id, .. }) => {
+            Some(session_id.to_string())
+        }
+        _ => None,
     }
 }
 
@@ -357,9 +482,20 @@ async fn run_connection(
     #[cfg(target_family = "wasm")]
     let mcp_servers: Vec<McpServer> = Vec::new();
 
+    let (child_tx, child_rx) = mpsc::unbounded();
+    let non_child_sessions = NonChildSessions::default();
+    if let Some(id) = target.session.as_ref() {
+        non_child_sessions.insert(id.clone());
+    }
+    let child_guard = connection.add_dynamic_handler(ChildSessionRouter {
+        non_child_sessions: non_child_sessions.clone(),
+        tx: child_tx,
+    })?;
+
     let loaded = target.session.is_some();
     let (session, cwd, options, meta) =
         open_session(&connection, target, &caps, mcp_servers.clone()).await?;
+    non_child_sessions.insert(session.session_id().to_string());
 
     #[cfg(not(target_family = "wasm"))]
     let io = Arc::new(Mutex::new(ClientIo::new(
@@ -417,6 +553,10 @@ async fn run_connection(
         btw_starts: FuturesUnordered::new(),
         btw_cleanups: FuturesUnordered::new(),
         tools: HashMap::new(),
+        non_child_sessions,
+        child_tools: HashMap::new(),
+        child_rx,
+        _child_guard: child_guard,
     };
     runner.run(actions).await
 }
@@ -440,6 +580,7 @@ async fn initialize_connection(
                 ),
         )
         .plan(PlanCapabilities::new())
+        .subagents(SubagentCapabilities::new())
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     connection
         .send_request(
@@ -611,6 +752,7 @@ impl SessionRunner<'_> {
                                             previous,
                                             connection.clone(),
                                             &self.features,
+                                            self.non_child_sessions.clone(),
                                             true,
                                         ));
                                     }
@@ -620,6 +762,7 @@ impl SessionRunner<'_> {
                                         *active,
                                         connection.clone(),
                                         &self.features,
+                                        self.non_child_sessions.clone(),
                                         true,
                                     ));
                                 }
@@ -643,6 +786,7 @@ impl SessionRunner<'_> {
                                 &self.events,
                                 &connection,
                                 &self.features,
+                                &self.non_child_sessions,
                                 &mut self.btw_cleanups,
                             )
                             .await?;
@@ -660,6 +804,7 @@ impl SessionRunner<'_> {
                                     active,
                                     connection.clone(),
                                     &self.features,
+                                    self.non_child_sessions.clone(),
                                     true,
                                 ));
                                 self.send_event(Event::BtwError {
@@ -677,6 +822,11 @@ impl SessionRunner<'_> {
                 update = self.session.read_update().fuse() => {
                     self.handle_update(update?).await?;
                 }
+                child = self.child_rx.next().fuse() => {
+                    if let Some((child_session_id, dispatch)) = child {
+                        self.handle_child_dispatch(child_session_id, dispatch.into_raw()).await?;
+                    }
+                }
                 _ = connection.incoming_closed().fuse() => {
                     peer_closed = true;
                     break;
@@ -689,6 +839,7 @@ impl SessionRunner<'_> {
             &mut self.btw_start_cancel,
             &connection,
             &self.features,
+            &self.non_child_sessions,
             &mut self.btw_cleanups,
         );
         if !peer_closed {
@@ -705,6 +856,7 @@ impl SessionRunner<'_> {
                         *active,
                         connection.clone(),
                         &self.features,
+                        self.non_child_sessions.clone(),
                         true,
                     ));
                 }

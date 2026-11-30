@@ -100,10 +100,14 @@ pub(super) fn draw_approval(
     pending: &mut PendingApproval,
     palette: &Palette,
 ) {
-    let title = pending.request.kind.map_or_else(
-        || " Approval ".into(),
-        |kind| format!(" Approval · {} ", kind_label(kind)),
+    let base_title = pending.request.kind.map_or_else(
+        || "Approval".to_owned(),
+        |kind| format!("Approval · {}", kind_label(kind)),
     );
+    let title = match pending.session_label.as_deref() {
+        Some(label) => format!(" {base_title} · [{label}] "),
+        None => format!(" {base_title} "),
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.warning))

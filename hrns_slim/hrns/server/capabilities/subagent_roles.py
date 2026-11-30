@@ -245,7 +245,7 @@ def _build_role_agent(
     role: _LoadedRole,
     *,
     approval: bool,
-) -> SubAgent[None]:
+) -> SubAgent[object]:
     """Build one local subagent from a disk definition."""
     selected_tools: set[str] = set()
     if role.tools:
@@ -261,10 +261,10 @@ def _build_role_agent(
         selected_tools = {*FILE_TOOL_NAMES, "shell", "apply_changes"}
 
     fs_tools = tuple(tool for tool in FILE_TOOL_NAMES if tool in selected_tools)
-    capabilities: list[AbstractCapability[None]] = []
+    capabilities: list[AbstractCapability[object]] = []
     if fs_tools:
         capabilities.append(
-            FileSystem[None](
+            FileSystem[object](
                 content_hashes=False,
                 tools=fs_tools,
                 max_image_side=MAX_IMAGE_SIDE,
@@ -272,7 +272,7 @@ def _build_role_agent(
         )
     if "shell" in selected_tools:
         capabilities.append(
-            Shell[None](
+            Shell[object](
                 denied_commands=[],
                 default_timeout=MAX_FOREGROUND_WAIT,
                 allow_interactive=True,
@@ -280,20 +280,20 @@ def _build_role_agent(
             )
         )
     if "apply_changes" in selected_tools:
-        capabilities.append(ApplyChanges[None]())
+        capabilities.append(ApplyChanges[object]())
     if approval:
         capabilities.append(require_approval())
 
-    agent = Agent[None, str | DeferredToolRequests](
+    agent = Agent[object, str | DeferredToolRequests](
         None,
-        deps_type=type(None),
+        deps_type=object,
         output_type=[str, DeferredToolRequests],
         name=role.name,
         description=role.description or None,
         instructions=role.instructions or None,
         capabilities=capabilities,
     )
-    return SubAgent[None](
+    return SubAgent[object](
         agent,
         name=role.name,
         description=role.description or None,

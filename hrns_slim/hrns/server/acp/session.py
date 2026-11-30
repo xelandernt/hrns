@@ -43,6 +43,9 @@ SessionUpdate: TypeAlias = (
     | schema.UsageUpdate
     | schema.SessionUpdateCompactionUpdate
     | schema.SessionUpdateCompactionSummaryChunk
+    | schema.SessionUpdateSubagentUpdate
+    | schema.SessionUpdateSessionMessage
+    | schema.SessionUpdateSessionMessageChunk
 )
 
 
@@ -110,6 +113,9 @@ class SessionState(Generic[AgentDepsT]):
     cwd: str
     history: list[ModelMessage] = field(default_factory=list[ModelMessage])
     transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
+    subagent_updates: dict[str, list[SessionUpdate]] = field(
+        default_factory=dict[str, list[SessionUpdate]]
+    )
     # The model the client selected via the ``model`` config option, or ``None`` to use the
     # agent's own model. Applied as a per-run override so the shared agent is never mutated.
     model: str | None = None

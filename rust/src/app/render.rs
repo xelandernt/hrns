@@ -44,20 +44,22 @@ impl App {
             self.draw_agents(frame, area, picker, &palette);
             return;
         }
-        let mcp_pending = self.mcp_consent.front();
+        let consent_active = !self.mcp_consent.is_empty();
         let approval_active =
-            !self.approvals.is_empty() && mcp_pending.is_none() && self.elicitations.is_empty();
-        let consent_active = mcp_pending.is_some();
+            !self.approvals.is_empty() && !consent_active && self.elicitations.is_empty();
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
-        let prompt_height = if approval_active || consent_active {
+        let in_subagent_view = self.child_sessions.active_view_id().is_some();
+        let prompt_height = if approval_active || consent_active || in_subagent_view {
             0
         } else if area.height >= 12 {
             6
         } else {
             area.height / 2
         };
-        let mcp_details =
-            mcp_pending.map(|pending| format!("{} · {}", pending.transport, pending.target));
+        let mcp_details = self
+            .mcp_consent
+            .front()
+            .map(|pending| format!("{} · {}", pending.transport, pending.target));
         let mcp_height = mcp_details.as_ref().map_or(0, |details| {
             let width = usize::from(area.inner(gutter).width.saturating_sub(4).max(1));
             let available = usize::from(area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS));
@@ -159,134 +161,156 @@ impl App {
         let framed_composer =
             composer.width >= 6 && (composer.height >= 3 || (approval_active && area.height >= 6));
 
-        let sidebar_width = if (self.preferences.sidebar || self.plan_open) && area.width >= 96 {
-            self.preferences.sidebar_width(area.width)
+        if in_subagent_view {
+            self.draw_subagent_view(frame, transcript, &palette, animation_tick);
         } else {
-            0
-        };
-        let [transcript, mut sidebar] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(sidebar_width)])
-                .areas(transcript);
-        if self.plan_open && sidebar.width == 0 {
-            let width = (transcript.width / 2).max(36).min(transcript.width);
-            sidebar = Rect::new(
-                transcript.right() - width,
-                transcript.y,
-                width,
-                transcript.height,
-            );
-        }
-        if sidebar.width > 0 {
-            // Pull the panel's right edge in to match the composer's framed edge.
-            sidebar.width = sidebar.width.saturating_sub(gutter.horizontal);
-        }
-        let mut transcript = transcript.inner(gutter);
-        if composer.width > PROMPT_MARKER_WIDTH {
-            let inset = (PROMPT_MARKER_WIDTH + u16::from(framed_composer)).min(transcript.width);
-            transcript.x += inset;
-            transcript.width -= inset;
-        }
-        if transcript.width >= 4 {
-            // Reserve the column the composer's right border sits in for the scrollbar.
-            transcript.width -= 1;
-        }
-        self.transcript_area = transcript;
-        if sidebar.width > 0 {
-            self.transcript_area.width = self
-                .transcript_area
-                .width
-                .min(sidebar.x.saturating_sub(transcript.x));
-        }
-        let visible = self.transcript.visible(
-            transcript.width,
-            transcript.height,
-            &palette,
-            animation_tick,
-            is_local_command,
-        );
-        frame.render_widget(
-            Text::from(visible.lines).style(
-                Style::default()
-                    .fg(palette.foreground)
-                    .bg(palette.background),
-            ),
-            transcript,
-        );
-        if transcript.x > area.x {
-            for (row, color) in visible.notice_borders {
-                frame.buffer_mut().set_string(
-                    transcript.x - 1,
-                    transcript.y + row,
-                    "│",
-                    Style::default().fg(color),
+            let sidebar_width = if (self.preferences.sidebar || self.plan_open) && area.width >= 96
+            {
+                self.preferences.sidebar_width(area.width)
+            } else {
+                0
+            };
+            let [transcript, mut sidebar] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(sidebar_width)])
+                    .areas(transcript);
+            if self.plan_open && sidebar.width == 0 {
+                let width = (transcript.width / 2).max(36).min(transcript.width);
+                sidebar = Rect::new(
+                    transcript.right() - width,
+                    transcript.y,
+                    width,
+                    transcript.height,
                 );
             }
-        }
-        self.scroll_bar = None;
-        let total = self.transcript.total();
-        let viewport = self.transcript.viewport_height();
-        if total > viewport
-            && transcript.width > 0
-            && transcript.height > 0
-            && (sidebar.width == 0 || transcript.right() < sidebar.x)
-        {
-            let track = transcript.height;
-            let thumb = (viewport * usize::from(track))
-                .div_ceil(total)
-                .clamp(1, usize::from(track)) as u16;
-            let max_top = total - viewport;
-            let travel = track.saturating_sub(thumb);
-            let top = self.transcript.top();
-            let start = if travel == 0 {
-                0
-            } else {
-                u16::try_from((top * usize::from(travel) + max_top / 2) / max_top)
-                    .unwrap_or(travel)
-                    .min(travel)
-            };
-            let thumb_color = if self.bar_hover || self.scroll_drag.is_some() {
-                palette.foreground
-            } else {
-                palette.muted
-            };
-            let lines = (0..track)
-                .map(|row| {
-                    let on_thumb = row >= start && row < start + thumb;
-                    let (symbol, color) = if on_thumb {
-                        ("█", thumb_color)
-                    } else {
-                        ("│", palette.border)
-                    };
-                    Line::from(symbol).fg(color)
-                })
-                .collect::<Vec<_>>();
-            let bar = Rect::new(transcript.right(), transcript.y, 1, track);
-            frame.render_widget(Paragraph::new(lines), bar);
-            // The gutter beside the bar joins its hit area, so the thumb is easier to catch.
-            let mut hit_width = gutter.horizontal + 1;
             if sidebar.width > 0 {
-                hit_width = hit_width.min(sidebar.x.saturating_sub(bar.x));
+                // Pull the panel's right edge in to match the composer's framed edge.
+                sidebar.width = sidebar.width.saturating_sub(gutter.horizontal);
             }
-            let hit = Rect::new(bar.x, bar.y, hit_width.max(1), track);
-            self.scroll_bar = Some(ScrollBar {
-                area: hit,
-                thumb,
-                max_top,
-            });
+            let mut transcript = transcript.inner(gutter);
+            if composer.width > PROMPT_MARKER_WIDTH {
+                let inset =
+                    (PROMPT_MARKER_WIDTH + u16::from(framed_composer)).min(transcript.width);
+                transcript.x += inset;
+                transcript.width -= inset;
+            }
+            if transcript.width >= 4 {
+                // Reserve the column the composer's right border sits in for the scrollbar.
+                transcript.width -= 1;
+            }
+            self.transcript_area = transcript;
+            if sidebar.width > 0 {
+                self.transcript_area.width = self
+                    .transcript_area
+                    .width
+                    .min(sidebar.x.saturating_sub(transcript.x));
+            }
+            let visible = self.transcript.visible(
+                transcript.width,
+                transcript.height,
+                &palette,
+                animation_tick,
+                is_local_command,
+            );
+            frame.render_widget(
+                Text::from(visible.lines).style(
+                    Style::default()
+                        .fg(palette.foreground)
+                        .bg(palette.background),
+                ),
+                transcript,
+            );
+            if transcript.x > area.x {
+                for (row, color) in visible.notice_borders {
+                    frame.buffer_mut().set_string(
+                        transcript.x - 1,
+                        transcript.y + row,
+                        "│",
+                        Style::default().fg(color),
+                    );
+                }
+            }
+            self.scroll_bar = None;
+            let total = self.transcript.total();
+            let viewport = self.transcript.viewport_height();
+            if total > viewport
+                && transcript.width > 0
+                && transcript.height > 0
+                && (sidebar.width == 0 || transcript.right() < sidebar.x)
+            {
+                let track = transcript.height;
+                let thumb = (viewport * usize::from(track))
+                    .div_ceil(total)
+                    .clamp(1, usize::from(track)) as u16;
+                let max_top = total - viewport;
+                let travel = track.saturating_sub(thumb);
+                let top = self.transcript.top();
+                let start = if travel == 0 {
+                    0
+                } else {
+                    u16::try_from((top * usize::from(travel) + max_top / 2) / max_top)
+                        .unwrap_or(travel)
+                        .min(travel)
+                };
+                let thumb_color = if self.bar_hover || self.scroll_drag.is_some() {
+                    palette.foreground
+                } else {
+                    palette.muted
+                };
+                let lines = (0..track)
+                    .map(|row| {
+                        let on_thumb = row >= start && row < start + thumb;
+                        let (symbol, color) = if on_thumb {
+                            ("█", thumb_color)
+                        } else {
+                            ("│", palette.border)
+                        };
+                        Line::from(symbol).fg(color)
+                    })
+                    .collect::<Vec<_>>();
+                let bar = Rect::new(transcript.right(), transcript.y, 1, track);
+                frame.render_widget(Paragraph::new(lines), bar);
+                // The gutter beside the bar joins its hit area, so the thumb is easier to catch.
+                let mut hit_width = gutter.horizontal + 1;
+                if sidebar.width > 0 {
+                    hit_width = hit_width.min(sidebar.x.saturating_sub(bar.x));
+                }
+                let hit = Rect::new(bar.x, bar.y, hit_width.max(1), track);
+                self.scroll_bar = Some(ScrollBar {
+                    area: hit,
+                    thumb,
+                    max_top,
+                });
+            }
+            if sidebar.width > 0 {
+                if self.plan_open {
+                    self.draw_plan(frame, sidebar, &palette);
+                } else {
+                    self.draw_sidebar(frame, sidebar, &palette);
+                }
+            }
         }
 
-        if let (Some(pending), Some(details)) = (mcp_pending, mcp_details.as_deref()) {
+        if let (Some(pending), Some(details)) = (self.mcp_consent.front(), mcp_details.as_deref()) {
             draw_mcp_consent(frame, mcp.inner(gutter), pending, details, &palette);
         }
         if approval_active && let Some(pending) = self.approvals.front_mut() {
             draw_approval(frame, approval.inner(gutter), pending, &palette);
         }
         if let Some(lines) = question {
-            let block = Block::bordered()
+            let mut block = Block::bordered()
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(palette.accent))
                 .style(Style::default().bg(palette.surface))
                 .padding(ratatui::widgets::Padding::horizontal(1));
+            if let Some(label) = self
+                .elicitations
+                .front()
+                .and_then(|pending| pending.session_label.as_deref())
+            {
+                block = block
+                    .title(format!(" Question · [{label}] "))
+                    .title_style(Style::default().fg(palette.accent).bold());
+            }
             frame.render_widget(
                 Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
                 elicitation.inner(gutter),
@@ -370,7 +394,8 @@ impl App {
             self.draw_follow_control(frame, follow.inner(gutter), &palette);
         }
 
-        let prompt_active = self.mcp_consent.is_empty()
+        let prompt_active = !in_subagent_view
+            && self.mcp_consent.is_empty()
             && self.approvals.is_empty()
             && self.elicitations.is_empty()
             && self.providers.is_none()
@@ -463,13 +488,6 @@ impl App {
             command_status,
             &palette,
         );
-        if sidebar.width > 0 {
-            if self.plan_open {
-                self.draw_plan(frame, sidebar, &palette);
-            } else {
-                self.draw_sidebar(frame, sidebar, &palette);
-            }
-        }
         let awaiting_input = !self.approvals.is_empty()
             || !self.elicitations.is_empty()
             || !self.mcp_consent.is_empty();
