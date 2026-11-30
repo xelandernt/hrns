@@ -953,6 +953,64 @@ The gauge is sent straight to the connection rather than recorded in the session
 transcript: replaying a stale percentage into a loaded session would describe context
 that session does not have.
 
+## ACP v2 migration
+
+Usage and execution state must travel only over standard ACP fields: no `_meta` usage
+key and no `_hrns` notification carries either. ACP v2 supplies the two things v1
+cannot. Its `state_update` session update reports the session's aggregate foreground
+activity (`running`, `requires_action`, `idle`) for every connection that loaded the
+session, with `stopReason` and `usage` on `idle`; that replaces `_hrns/session/state`
+wholesale. Its `PromptResponse` has no `usage` field, so `state_update.usage` is the v2
+per-turn usage channel where `PromptResponse.usage` is the v1 one.
+
+`hrns/session/activity` has no successor. Attachment ownership (`attachedElsewhere`)
+is dropped, and `activeTurnId` and `revision` become client-local knowledge: v2 state
+is a replacing snapshot, so there is no revision to order and no turn id to mirror.
+
+Step 1 is in place: the server serves v2 alongside v1. `server/acp/negotiation.py`
+selects a version per connection at `initialize` and hands the connection to either
+`AgentSideConnection` (v1) or the v2 connection. It does not use the SDK's
+`AgentProtocolRouter` because that router attaches the v1 side without
+`use_unstable_protocol`, which turns every unstable v1 method — providers, session
+titles, fork, archive, compaction — into `method_not_found`. The v1 leg here keeps
+them.
+
+`server/acp/v2_bridge.py` is the v2 leg while the runtime is still v1-shaped. It
+hands the v1 adapter a client connection whose sink is the v2 connection, so the
+adapter keeps emitting v1 session updates, and converts those plus
+`hrns/session/state` into v2 objects. A v2 client therefore receives
+`running`/`requires_action`/`idle` ``state_update`` notifications (with ``stopReason``
+and ``usage`` on idle) and standard updates for everything else, and never
+`_hrns/session/state` itself. v2 replaced `session/load` with `session/resume`, so the
+bridge answers `session/resume` with the v1 attach-with-replay. v2 requires a message
+id on every streamed chunk; the bridge allocates one per prompt and starts a new one
+whenever a tool call ends the assistant message, since v1 carries no ids at all. Three v1 channels have no v2 counterpart and are not
+forwarded: current-mode updates, prompt suggestions and cursor updates. Plan entries
+are sent in their v2 plan-content form rather than the v1 entry list. A v2 client also
+has no filesystem or terminal methods, so the v2 leg serves those tools from the
+workspace instead of from the client. MCP-over-ACP is not bound on the v2 leg:
+`bind_caller` installs routes on the SDK's `MessageRouter`, which a v2 connection does
+not use, so the adapter adopts the bridged connection with `attach_client` and runs
+without it until the bridge carries the v2 `mcp/message` channel.
+
+Remaining work keeps the tree working at every step, because deleting the extension
+before `state_update` is live would remove cross-client execution state:
+
+1. Done: the server serves v2 alongside v1 and emits `state_update` from the same
+   runtime state that feeds `_hrns/session/state` today.
+2. The Rust terminal and the Python client negotiate v2 and read `state_update`. The
+   Rust client reads `state_update.usage` on v2 and keeps `PromptResponse.usage` for
+   the v1 leg.
+3. Remove `_hrns/session/state` and `hrns/session/activity` with their plumbing:
+   `host.status`/`publish_state`, the three `field_meta` sites in the adapter,
+   `ExecutionState`/`ExecutionStatus`/`TurnUsage`/`session_activity` in Rust, and the
+   state-derived turn lifecycle in `client/turn.py`. The bridge's state translation is
+   what disappears from the server, replaced by updates the runtime emits itself.
+
+There is no v1 derivation fallback. A connection that negotiates v1 reports no
+execution state, and the terminal's own in-flight prompt bookkeeping (`turns`,
+`remote_busy`) covers only turns it started itself.
+
 ## Session titles
 
 A session's name is either an explicit title stored in `StoredSession.title` (set via the

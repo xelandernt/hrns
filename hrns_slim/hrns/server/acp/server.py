@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
-import acp
 from acp import schema
 from pydantic_ai.agent import AbstractAgent
 
@@ -14,9 +13,11 @@ from hrns.shared.config import PermissionMode
 from .._types import PrincipalT
 from .host import AcpServer, RegisteredAgent
 from .models import ModelResolver
+from .negotiation import AcpProtocolRouter
 from .permission import PermissionPolicy
 from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
 from .store import SessionStore
+from .v2_bridge import bridge_factory
 
 
 def run_acp_stdio(
@@ -60,8 +61,9 @@ def run_acp_stdio(
             adapter._provider_editor = _provider_editor
             adapter._remember_model = _remember_model
             startup_task = asyncio.create_task(_on_start(registration)) if _on_start else None
+            router = AcpProtocolRouter(adapter, bridge_factory(adapter))
             try:
-                await acp.run_agent(adapter, use_unstable_protocol=True)
+                await router.run()
             finally:
                 if startup_task is not None:
                     startup_task.cancel()

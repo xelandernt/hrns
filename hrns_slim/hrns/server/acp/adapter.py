@@ -75,8 +75,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self._mcp_channel = None
 
     def on_connect(self, conn: Client) -> None:
-        self._conn = conn
+        self.attach_client(conn)
         self._mcp_channel = bind_caller(conn, self._mcp_caller)
+
+    def attach_client(self, conn: Client) -> None:
+        """Adopt a client connection without the MCP-over-ACP binding.
+
+        ``bind_caller`` installs routes on the SDK's ``MessageRouter``, which an ACP v2
+        client connection does not use, so the v2 leg runs without MCP-over-ACP until
+        the bridge carries it.
+        """
+        self._conn = conn
 
     def detach(self) -> None:
         for session in self._sessions.values():
