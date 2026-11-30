@@ -52,7 +52,6 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.output import OutputDataT, OutputSpec
 from pydantic_ai.run import AgentRunResultEvent
-from pydantic_ai.settings import merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
@@ -81,7 +80,7 @@ from hrns.shared.config import PermissionMode
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
 from .interactions import Interactions
-from .models import ModelResolver
+from .models import ModelResolver, merge_settings
 from .permission import (
     DEFAULT_PERMISSION_MODES,
     PermissionPolicy,
@@ -513,7 +512,7 @@ class SessionRuntime(
         spent: Decimal | None = None,
     ) -> None:
         """Publish an estimated context-usage gauge immediately after compaction."""
-        resolved = self._resolve_run_model(state.model)
+        resolved = self._resolve_run_model(state)
         model = resolved.model if resolved is not None else self._agent.model
         size = _context_window(model)
         if size is None and model is not None:
@@ -651,7 +650,7 @@ class SessionRuntime(
                 result = None
                 native_run_id = uuid4().hex
                 await self._ensure_model_ready(state.model)
-                resolved_model = self._resolve_run_model(state.model)
+                resolved_model = self._resolve_run_model(state)
                 raw_agent_settings = (
                     self._agent.model_settings if isinstance(self._agent, Agent) else None
                 )
@@ -667,9 +666,9 @@ class SessionRuntime(
                         current_model_id=state.model,
                         current_setting_selections=state.setting_selections,
                         base_model_settings=agent_base_settings,
-                        resolved_model_settings=lambda: merge_model_settings(
+                        resolved_model_settings=lambda: merge_settings(
                             agent_base_settings,
-                            merge_model_settings(
+                            merge_settings(
                                 resolved_base_settings,
                                 self._resolver_settings(state),
                             ),
@@ -942,7 +941,7 @@ class SessionRuntime(
                     field_meta={"hrns/usage/reasoning_tokens": reasoning_tokens}
                 )
             )
-        resolved = self._resolve_run_model(state.model)
+        resolved = self._resolve_run_model(state)
         size = _context_window(resolved.model if resolved is not None else self._agent.model)
         used = _context_tokens(response)
         total = state.cost if spent is None else spent

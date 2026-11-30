@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOptionCategory, SessionConfigSelectOption, SessionInfo,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOption, SessionInfo,
 };
 
 use super::{App, DETAILS_CHOICES, Key, agents_actions::SessionDialog, mcp_view::McpDetails};
 use crate::{
     acp::{Action, ExecutionStatus, ModelChange, SessionActivity, SessionPage, session_activity},
-    options::{self, model_provider},
+    options,
     transcript::Role,
 };
 
@@ -23,6 +24,12 @@ pub(super) enum Source {
         notice: Option<String>,
     },
     Setting(SessionConfigOptionCategory),
+    ModelConfig {
+        id: SessionConfigId,
+        title: String,
+        remaining: Vec<SessionConfigId>,
+        choose_effort: bool,
+    },
     Details,
     Skills,
     SubAgents,
@@ -34,13 +41,6 @@ pub(super) struct Picker {
     pub query: String,
     pub selected: usize,
     pub provider_tab: usize,
-    tiers: HashMap<String, usize>,
-}
-
-pub(super) struct ContextTier {
-    pub value: String,
-    pub label: String,
-    current: bool,
 }
 
 pub(super) struct Row {
@@ -48,8 +48,6 @@ pub(super) struct Row {
     pub label: String,
     pub detail: String,
     pub active: bool,
-    pub context_tiers: Vec<ContextTier>,
-    pub selected_tier: usize,
     pub session: Option<SessionDetails>,
 }
 
@@ -81,11 +79,12 @@ impl Picker {
         matches!(self.source, Source::Sessions { .. })
     }
 
-    pub fn title(&self) -> &'static str {
-        match self.source {
+    pub fn title(&self) -> &str {
+        match &self.source {
             Source::Sessions { .. } => "Agents",
             Source::Setting(SessionConfigOptionCategory::Model) => "Select a model",
             Source::Setting(_) => "Select reasoning effort",
+            Source::ModelConfig { title, .. } => title.as_str(),
             Source::Details => "Transcript details",
             Source::Skills => "Skills",
             Source::SubAgents => "Subagents",
@@ -115,19 +114,15 @@ impl Picker {
         }
     }
 
-    pub fn hint(&self, provider_tabs: bool, context_tiers: bool) -> &'static str {
+    pub fn hint(&self, provider_tabs: bool) -> &'static str {
         match self.source {
             Source::Sessions { .. } => "",
-            Source::Setting(_) if context_tiers && provider_tabs => {
-                "  ↑/↓ model   ←/→ context   Tab provider   Enter confirm"
-            }
-            Source::Setting(_) if context_tiers => {
-                "  ↑/↓ model   ←/→ context   Enter confirm   Esc close"
-            }
             Source::Setting(_) if provider_tabs => {
                 "  ↑/↓ select   Tab / Shift+Tab provider   Enter confirm"
             }
-            Source::Setting(_) | Source::Details => "  ↑/↓ select   Enter confirm   Esc close",
+            Source::Setting(_) | Source::ModelConfig { .. } | Source::Details => {
+                "  ↑/↓ select   Enter confirm   Esc close"
+            }
             Source::Skills | Source::SubAgents => "  ↑/↓ move   Enter insert   Esc close",
             Source::Mcp(_) => "  ↑/↓ move   Enter details   Esc close",
         }
@@ -138,51 +133,64 @@ impl Picker {
         [&row.label, &row.value, &row.detail]
             .iter()
             .any(|text| text.to_lowercase().contains(&query))
-            || row
-                .context_tiers
-                .iter()
-                .any(|tier| tier.label.to_lowercase().contains(&query))
     }
 }
 
-pub(super) fn context_tier(choice: &SessionConfigSelectOption) -> Option<(&str, &str)> {
-    let meta = choice.meta.as_ref()?;
-    Some((
-        meta.get("hrns/model/context_group")?.as_str()?,
-        meta.get("hrns/model/context_size")?.as_str()?,
-    ))
-}
-
-fn group_context_tiers(rows: Vec<Row>, selections: &HashMap<String, usize>) -> Vec<Row> {
-    let mut grouped: Vec<Row> = Vec::new();
-    let mut positions = HashMap::new();
-    for mut row in rows {
-        if !row.context_tiers.is_empty() {
-            let position = positions.entry(row.label.clone()).or_insert(grouped.len());
-            if let Some(existing) = grouped.get_mut(*position) {
-                existing.context_tiers.append(&mut row.context_tiers);
-                continue;
-            }
+fn config_option_rows(
+    option: &SessionConfigOption,
+    group_choices: Option<(Option<&str>, &[SessionConfigSelectOption])>,
+) -> Vec<Row> {
+    match &option.kind {
+        SessionConfigKind::Select(select) => {
+            let (group_id, choices): (Option<&str>, Vec<&SessionConfigSelectOption>) =
+                match group_choices {
+                    Some((group_id, list)) => (group_id, list.iter().collect()),
+                    None => (None, options::choices(option)),
+                };
+            choices
+                .into_iter()
+                .map(|choice| {
+                    let value = choice.value.to_string();
+                    let active = choice.value == select.current_value;
+                    let detail = choice
+                        .description
+                        .clone()
+                        .or_else(|| {
+                            group_id
+                                .filter(|provider| {
+                                    !choice.name.starts_with(&format!("{provider}:"))
+                                })
+                                .map(|provider| format!("{provider} · {value}"))
+                        })
+                        .unwrap_or_else(|| {
+                            if choice.name == value {
+                                String::new()
+                            } else {
+                                value.clone()
+                            }
+                        });
+                    Row {
+                        value,
+                        label: choice.name.clone(),
+                        detail,
+                        active,
+                        session: None,
+                    }
+                })
+                .collect()
         }
-        grouped.push(row);
+        SessionConfigKind::Boolean(toggle) => [("on", "On", true), ("off", "Off", false)]
+            .into_iter()
+            .map(|(value, label, state)| Row {
+                value: value.into(),
+                label: label.into(),
+                detail: option.description.clone().unwrap_or_default(),
+                active: toggle.current_value == state,
+                session: None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
-    for row in &mut grouped {
-        if row.context_tiers.is_empty() {
-            continue;
-        }
-        row.context_tiers
-            .sort_by_key(|tier| tier.value != row.label);
-        row.selected_tier = selections
-            .get(&row.label)
-            .copied()
-            .filter(|&index| index < row.context_tiers.len())
-            .or_else(|| row.context_tiers.iter().position(|tier| tier.current))
-            .unwrap_or(0);
-        let tier = &row.context_tiers[row.selected_tier];
-        row.value.clone_from(&tier.value);
-        row.active = tier.current;
-    }
-    grouped
 }
 
 impl App {
@@ -192,7 +200,6 @@ impl App {
             query: String::new(),
             selected: usize::from(!self.transcript.details_shown()),
             provider_tab: 0,
-            tiers: HashMap::new(),
         });
     }
 
@@ -202,7 +209,6 @@ impl App {
             query: String::new(),
             selected: 0,
             provider_tab: 0,
-            tiers: HashMap::new(),
         });
     }
 
@@ -212,7 +218,6 @@ impl App {
             query: String::new(),
             selected: 0,
             provider_tab: 0,
-            tiers: HashMap::new(),
         });
     }
 
@@ -222,7 +227,6 @@ impl App {
             query: String::new(),
             selected: 0,
             provider_tab: 0,
-            tiers: HashMap::new(),
         });
     }
 
@@ -241,7 +245,6 @@ impl App {
             query: String::new(),
             selected: 0,
             provider_tab: 0,
-            tiers: HashMap::new(),
         });
         self.request_sessions(false);
     }
@@ -446,43 +449,28 @@ impl App {
         }
     }
 
-    pub(super) fn model_provider_tabs(&self, picker: &Picker) -> Vec<Option<&str>> {
+    pub(super) fn model_provider_tabs(&self, picker: &Picker) -> Vec<(&str, &str)> {
         if !matches!(
             picker.source,
             Source::Setting(SessionConfigOptionCategory::Model)
         ) {
             return Vec::new();
         }
-        let Some(option) = self
-            .options
-            .iter()
-            .find(|option| options::matches_category(option, &SessionConfigOptionCategory::Model))
-        else {
+        let Some(option) = options::model_option(&self.options) else {
             return Vec::new();
         };
-        let mut providers: Vec<_> = option
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("hrns/model/providers"))
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .map(Some)
-            .collect();
-        for choice in options::choices(option) {
-            let provider = model_provider(choice);
-            if !providers.contains(&provider) {
-                providers.push(provider);
-            }
-        }
-        providers
+        options::groups(option)
+            .iter()
+            .map(|group| (group.group.0.as_ref(), group.name.as_str()))
+            .collect()
     }
 
     pub(super) fn picker_rows(&self, picker: &Picker) -> Vec<Row> {
         let tabs = self.model_provider_tabs(picker);
-        let provider = tabs.get(picker.provider_tab.min(tabs.len().saturating_sub(1)));
-        let mut rows: Vec<Row> = match &picker.source {
+        let active_tab = tabs
+            .get(picker.provider_tab.min(tabs.len().saturating_sub(1)))
+            .map(|(id, _)| *id);
+        let rows: Vec<Row> = match &picker.source {
             Source::Details => DETAILS_CHOICES
                 .into_iter()
                 .map(|(value, label)| Row {
@@ -490,8 +478,6 @@ impl App {
                     label: label.into(),
                     detail: String::new(),
                     active: false,
-                    context_tiers: Vec::new(),
-                    selected_tier: 0,
                     session: None,
                 })
                 .collect(),
@@ -503,8 +489,6 @@ impl App {
                     label: item.name.clone(),
                     detail: self.mcp_status(item).to_owned(),
                     active: false,
-                    context_tiers: Vec::new(),
-                    selected_tier: 0,
                     session: None,
                 })
                 .collect(),
@@ -517,8 +501,6 @@ impl App {
                     label: skill.label().to_owned(),
                     detail: skill.description.clone(),
                     active: false,
-                    context_tiers: Vec::new(),
-                    selected_tier: 0,
                     session: None,
                 })
                 .collect(),
@@ -530,8 +512,6 @@ impl App {
                     label: agent.label().to_owned(),
                     detail: agent.description.clone(),
                     active: false,
-                    context_tiers: Vec::new(),
-                    selected_tier: 0,
                     session: None,
                 })
                 .collect(),
@@ -578,8 +558,6 @@ impl App {
                                 )
                             }),
                         detail,
-                        context_tiers: Vec::new(),
-                        selected_tier: 0,
                         session: Some(session),
                     }
                 })
@@ -588,63 +566,23 @@ impl App {
                 .options
                 .iter()
                 .find(|option| options::matches_category(option, category))
-                .and_then(|option| match &option.kind {
-                    SessionConfigKind::Select(select) => Some(
-                        options::choices(option)
-                            .into_iter()
-                            .filter(|choice| {
-                                provider.is_none_or(|tab| *tab == model_provider(choice))
-                            })
-                            .map(|choice| {
-                                let value = choice.value.to_string();
-                                let tier = context_tier(choice);
-                                let active = choice.value == select.current_value;
-                                let provider = model_provider(choice);
-                                let detail = choice
-                                    .description
-                                    .clone()
-                                    .or_else(|| {
-                                        provider
-                                            .filter(|provider| {
-                                                !choice.name.starts_with(&format!("{provider}:"))
-                                            })
-                                            .map(|provider| format!("{provider} · {value}"))
-                                    })
-                                    .unwrap_or_else(|| {
-                                        if tier.is_some() || choice.name == value {
-                                            String::new()
-                                        } else {
-                                            value.clone()
-                                        }
-                                    });
-                                Row {
-                                    context_tiers: tier.map_or_else(Vec::new, |(_, label)| {
-                                        vec![ContextTier {
-                                            value: value.clone(),
-                                            label: label.into(),
-                                            current: active,
-                                        }]
-                                    }),
-                                    value,
-                                    label: tier.map_or_else(
-                                        || choice.name.clone(),
-                                        |(family, _)| family.into(),
-                                    ),
-                                    detail,
-                                    active,
-                                    selected_tier: 0,
-                                    session: None,
-                                }
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
+                .map(|option| {
+                    let grouped = active_tab.and_then(|tab| {
+                        options::groups(option)
+                            .iter()
+                            .find(|group| group.group.0.as_ref() == tab)
+                            .map(|group| (Some(group.group.0.as_ref()), group.options.as_slice()))
+                    });
+                    config_option_rows(option, grouped)
                 })
                 .unwrap_or_default(),
+            Source::ModelConfig { id, .. } => self
+                .options
+                .iter()
+                .find(|option| option.id == *id)
+                .map(|option| config_option_rows(option, None))
+                .unwrap_or_default(),
         };
-        if rows.iter().any(|row| !row.context_tiers.is_empty()) {
-            rows = group_context_tiers(rows, &picker.tiers);
-        }
         if picker.query.is_empty() {
             return rows;
         }
@@ -660,8 +598,47 @@ impl App {
         }
     }
 
-    pub(super) fn choose_model_effort(&mut self) {
-        self.open_setting(SessionConfigOptionCategory::ThoughtLevel);
+    pub(super) fn choose_model_followups(&mut self) {
+        let model_configs: Vec<SessionConfigId> = options::model_config_options(&self.options)
+            .into_iter()
+            .map(|option| option.id.clone())
+            .collect();
+        self.advance_model_followups(model_configs, true);
+    }
+
+    fn advance_model_followups(
+        &mut self,
+        mut remaining: Vec<SessionConfigId>,
+        choose_effort: bool,
+    ) {
+        while !remaining.is_empty() {
+            let id = remaining.remove(0);
+            let Some(option) = self.options.iter().find(|option| option.id == id) else {
+                continue;
+            };
+            let title = format!("Select {}", option.name.to_lowercase());
+            let mut picker = Picker {
+                source: Source::ModelConfig {
+                    id,
+                    title,
+                    remaining: remaining.clone(),
+                    choose_effort,
+                },
+                query: String::new(),
+                selected: 0,
+                provider_tab: 0,
+            };
+            let rows = self.picker_rows(&picker);
+            if rows.is_empty() {
+                continue;
+            }
+            picker.selected = rows.iter().position(|row| row.active).unwrap_or(0);
+            self.picker = Some(picker);
+            return;
+        }
+        if choose_effort {
+            self.open_setting(SessionConfigOptionCategory::ThoughtLevel);
+        }
     }
 
     fn open_setting(&mut self, category: SessionConfigOptionCategory) -> bool {
@@ -670,26 +647,14 @@ impl App {
             query: String::new(),
             selected: 0,
             provider_tab: 0,
-            tiers: HashMap::new(),
         };
         let tabs = self.model_provider_tabs(&picker);
-        let preferred = self.selected_provider.as_ref().and_then(|selected| {
-            tabs.iter()
-                .position(|name| *name == Some(selected.id.as_str()))
-        });
-        let active = self
-            .options
-            .iter()
-            .find(|option| options::matches_category(option, &SessionConfigOptionCategory::Model))
-            .and_then(|option| {
-                let SessionConfigKind::Select(select) = &option.kind else {
-                    return None;
-                };
-                let choice = options::choices(option)
-                    .into_iter()
-                    .find(|choice| choice.value == select.current_value)?;
-                tabs.iter().position(|name| *name == model_provider(choice))
-            });
+        let preferred = self
+            .selected_provider
+            .as_ref()
+            .and_then(|selected| tabs.iter().position(|(id, _)| *id == selected.id.as_str()));
+        let active = options::selected_model_provider(&self.options)
+            .and_then(|provider| tabs.iter().position(|(id, _)| *id == provider));
         picker.provider_tab = preferred.or(active).unwrap_or_default();
         let rows = self.picker_rows(&picker);
         if rows.is_empty() && tabs.is_empty() {
@@ -723,21 +688,6 @@ impl App {
         }
         let rows = self.picker_rows(picker);
         let last = rows.len().saturating_sub(1);
-        if matches!(key, Key::Left | Key::Right) {
-            if let Some(row) = rows.get(picker.selected)
-                && row.context_tiers.len() > 1
-            {
-                let index = if matches!(key, Key::Left) {
-                    row.selected_tier.saturating_sub(1)
-                } else {
-                    (row.selected_tier + 1).min(row.context_tiers.len() - 1)
-                };
-                if let Some(picker) = &mut self.picker {
-                    picker.tiers.insert(row.label.clone(), index);
-                }
-            }
-            return;
-        }
         if matches!(key, Key::Enter) {
             let Some(row) = rows.get(picker.selected) else {
                 return;
@@ -765,7 +715,7 @@ impl App {
                 Source::Setting(SessionConfigOptionCategory::Model)
                     if row.active && !self.provider_editor =>
                 {
-                    self.choose_model_effort()
+                    self.choose_model_followups();
                 }
                 Source::Setting(category)
                     if !row.active || category == SessionConfigOptionCategory::Model =>
@@ -776,6 +726,17 @@ impl App {
                         },
                     );
                     self.set_config(category, &row.value, model_change);
+                }
+                Source::ModelConfig {
+                    id,
+                    remaining,
+                    choose_effort,
+                    ..
+                } => {
+                    if !row.active {
+                        self.set_config_by_id(&id, &row.value);
+                    }
+                    self.advance_model_followups(remaining, choose_effort);
                 }
                 Source::Skills => self.draft.insert(&format!("${} ", row.value)),
                 Source::SubAgents => self.draft.insert(&format!("#{} ", row.value)),

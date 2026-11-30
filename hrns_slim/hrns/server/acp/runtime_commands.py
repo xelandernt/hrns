@@ -45,7 +45,7 @@ from hrns.server.capabilities.commands import run_command_handler
 
 from . import updates
 from .content import PromptContentBlock
-from .models import ResolvedModel
+from .models import ResolvedModel, merge_settings
 from .runtime_types import _finish_reason_to_stop_reason, _to_acp_usage, _TurnState
 from .serialize import chunk_text
 from .session import SessionState, SessionUpdate
@@ -75,7 +75,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
 
     async def _ensure_model_ready(self, model_id: str | None) -> None: ...
 
-    def _resolve_run_model(self, model_id: str | None) -> ResolvedModel | None: ...
+    def _resolve_run_model(self, state: SessionState[AgentDepsT]) -> ResolvedModel | None: ...
 
     def _resolver_settings(self, state: SessionState[AgentDepsT]) -> ModelSettings: ...
 
@@ -204,7 +204,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             return schema.PromptResponse(stop_reason="end_turn")
 
         await self._ensure_model_ready(state.model)
-        resolved_model = self._resolve_run_model(state.model)
+        resolved_model = self._resolve_run_model(state)
         config = state.config
         # Snapshot committed history without mutating session state or transcript.
         history = list(state.history)
@@ -305,14 +305,14 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             return self._agent.model, ModelSettings()
         await self._ensure_model_ready(state.model)
         try:
-            resolved_model = self._resolve_run_model(state.model)
+            resolved_model = self._resolve_run_model(state)
             effective_model = (
                 resolved_model.model if resolved_model is not None else self._agent.model
             )
             effective_settings = self._resolver_settings(state)
             if resolved_model is not None and resolved_model.settings is not None:
                 effective_settings = (
-                    merge_model_settings(resolved_model.settings, effective_settings)
+                    merge_settings(resolved_model.settings, effective_settings)
                     or effective_settings
                 )
             return effective_model, effective_settings

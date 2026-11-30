@@ -37,13 +37,13 @@ from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
 from pydantic_ai.models import Model, ModelRequestContext, infer_model
 from pydantic_ai.output import OutputDataT
-from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgent
 from pydantic_ai_harness.sub_agents import SubAgents as _HarnessSubAgents
 
-from hrns.server.acp.models import ModelResolver, ModelSetupError, SettingOption
+from hrns.server.acp.models import ModelResolver, ModelSetupError, SettingOption, merge_settings
 from hrns.server.acp.providers import ProviderDisabled
 from hrns.shared.config.settings import SubAgentsSettings
 
@@ -314,6 +314,9 @@ def _resolve_delegation_override(
 
     effort_option = _effort_option(context.resolver, target_model_id)
     effort_option_id = effort_option.id if effort_option is not None else _EFFORT_OPTION_ID
+    child_selections: dict[str, str] = (
+        {} if model_changed else dict(context.current_setting_selections)
+    )
 
     if effective_effort is not None:
         if effort_option is None:
@@ -328,7 +331,11 @@ def _resolve_delegation_override(
                     f"(requested {effective_effort!r} from {origin}). "
                     f"Omit `effort` or pass `effort='default'`, or call `{LIST_MODELS_TOOL_NAME}`."
                 )
-            effort_settings = ModelSettings()
+            effort_settings = (
+                context.resolver.resolve_settings(target_model_id, child_selections)
+                if child_selections
+                else ModelSettings()
+            )
         else:
             allowed_values = [item.value for item in effort_option.choices]
             if effective_effort not in allowed_values:
@@ -342,16 +349,19 @@ def _resolve_delegation_override(
                     f"Reasoning effort {effective_effort!r} (from {origin}) is unsupported for "
                     f"{target_model_id!r}. Valid choices: {choices_text}."
                 )
+            child_selections[effort_option.id] = effective_effort
             try:
                 effort_settings = context.resolver.resolve_settings(
-                    target_model_id, {effort_option.id: effective_effort}
+                    target_model_id, child_selections
                 )
             except ValueError as exc:
                 raise ModelRetry(str(exc)) from exc
     elif model_changed:
         # Target model changed without an explicit effort -> use target model's default effort.
+        if effort_option is not None:
+            child_selections[effort_option.id] = _EFFORT_DEFAULT
         effort_settings = (
-            context.resolver.resolve_settings(target_model_id, {effort_option.id: _EFFORT_DEFAULT})
+            context.resolver.resolve_settings(target_model_id, child_selections)
             if effort_option is not None
             else ModelSettings()
         )
@@ -359,7 +369,7 @@ def _resolve_delegation_override(
         return None
 
     try:
-        resolved = context.resolver.resolve(target_model_id)
+        resolved = context.resolver.resolve(target_model_id, child_selections)
     except (ModelSetupError, ProviderDisabled, ValueError) as exc:
         raise ModelRetry(
             f"Cannot use model {target_model_id!r}: {exc} "
@@ -369,8 +379,8 @@ def _resolve_delegation_override(
     resolved_model = (
         resolved.model if isinstance(resolved.model, Model) else infer_model(resolved.model)
     )
-    combined_settings = merge_model_settings(
-        merge_model_settings(context.base_model_settings, resolved.settings),
+    combined_settings = merge_settings(
+        merge_settings(context.base_model_settings, resolved.settings),
         effort_settings,
     )
     return _ChildModelOverride(

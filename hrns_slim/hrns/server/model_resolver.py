@@ -50,7 +50,6 @@ from .catalog import (
     _CODEX_CATALOG_CLIENT_VERSION,
     _COPILOT_DEFAULT_VERSION,
     _COPILOT_EXTENDED_VERSION,
-    _COPILOT_LONG_SUFFIX,
     _COPILOT_URL,
     _COPILOT_VERSION_HEADER,
     _LIVE_CATALOG_PROVIDERS,
@@ -78,6 +77,11 @@ _CACHED_CODEX_MODELS = TypeAdapter(tuple[str, ...])
 
 #: The ACP config option id for the reasoning-effort ladder.
 _EFFORT_OPTION_ID = "effort"
+
+#: The ACP config option id and values for Copilot tiered context windows.
+_CONTEXT_WINDOW_OPTION_ID = "context_window"
+_CONTEXT_WINDOW_DEFAULT = "default"
+_CONTEXT_WINDOW_EXTENDED = "extended"
 
 #: Display names and one-line explanations, shared by the ACP option and the client.
 _EFFORT_COPY: dict[str, tuple[str, str]] = {
@@ -596,10 +600,9 @@ class RuntimeModelResolver(ProviderModelResolver):
     def list_models(self) -> Sequence[ModelChoice]:
         """Every ``entry:model`` target, with the active one first as the default."""
         targets = [
-            f"{name}:{model}{suffix}"
+            f"{name}:{model}"
             for name in self.settings.providers
             for model in self.provider_models(name)
-            for suffix in self._context_suffixes(name, model)
         ]
         configured = self.settings.active_target()
         if configured not in targets:
@@ -625,34 +628,15 @@ class RuntimeModelResolver(ProviderModelResolver):
                 continue
             if name not in setup_messages:
                 setup_messages[name] = self._setup_message(name, self.settings.providers[name])
-            base_model, extended = self._context_selection(model_name)
-            catalog_model = self._local_copilot_model(name, base_model)
-            tiers = catalog_model.tier_prompt_limits() if catalog_model is not None else None
-            group = label = None
-            if tiers and catalog_model is not None:
-                group = f"{name}:{base_model}"
-                size = (
-                    (catalog_model.context_window(extended=True) or tiers[1])
-                    if extended
-                    else tiers[0]
-                )
-                label = _context_size_label(size)
             choices.append(
                 ModelChoice(
                     model_id=target,
                     provider_id=name,
-                    name=f"{group} ({label})" if group else None,
                     setup_message=setup_messages[name],
                     preferred_for_provider=target == preferred.get(name),
-                    context_group=group,
-                    context_size=label,
                 )
             )
         return choices
-
-    def _context_suffixes(self, name: str, model_name: str) -> tuple[str, ...]:
-        model = self._local_copilot_model(name, model_name)
-        return ("", _COPILOT_LONG_SUFFIX) if model and model.tier_prompt_limits() else ("",)
 
     def _local_copilot_model(self, name: str, model_name: str) -> _CopilotModel | None:
         model = self._copilot_models.get(name, {}).get(model_name)
@@ -663,12 +647,58 @@ class RuntimeModelResolver(ProviderModelResolver):
         except ProviderDisabled:
             return None
 
-    @staticmethod
-    def _context_selection(model_name: str) -> tuple[str, bool]:
-        extended = model_name.endswith(_COPILOT_LONG_SUFFIX)
-        return model_name.removesuffix(_COPILOT_LONG_SUFFIX), extended
+    def _copilot_context_model(self, model_id: str) -> _CopilotModel | None:
+        try:
+            name, entry, model_name = self._split(model_id)
+            config = self.current_config(name)
+        except ValueError:
+            return None
+        if config is not None or entry.provider_id(name) != "github-copilot":
+            return None
+        model = self._local_copilot_model(name, model_name)
+        return model if model is not None and model.tier_prompt_limits() is not None else None
+
+    def _is_extended_context(
+        self, model_id: str, setting_selections: Mapping[str, str] | None
+    ) -> bool:
+        if not setting_selections or _CONTEXT_WINDOW_OPTION_ID not in setting_selections:
+            return False
+        if self._copilot_context_model(model_id) is None:
+            raise ValueError(f"Context window configuration is unavailable for {model_id!r}.")
+        selected = setting_selections[_CONTEXT_WINDOW_OPTION_ID]
+        if selected == _CONTEXT_WINDOW_DEFAULT:
+            return False
+        if selected == _CONTEXT_WINDOW_EXTENDED:
+            return True
+        raise ValueError(
+            f"Context window {selected!r} is unsupported for {model_id!r}. "
+            f"Choose {_CONTEXT_WINDOW_DEFAULT}, {_CONTEXT_WINDOW_EXTENDED}."
+        )
+
+    def resolve(
+        self, model_id: str, setting_selections: Mapping[str, str] | None = None
+    ) -> ResolvedModel:
+        choice = next(
+            (choice for choice in self.list_models() if choice.model_id == model_id), None
+        )
+        if choice is None:
+            raise ValueError(f"Model {model_id!r} is not advertised.")
+        extended = self._is_extended_context(model_id, setting_selections)
+        return self._build_model(
+            model_id, self.current_config(choice.provider_id), extended=extended
+        )
 
     def build_model(self, model_id: str, config: ProviderConfig | None) -> ResolvedModel:
+        """Build one ``entry:model`` selection through the entry's provider."""
+        return self._build_model(model_id, config, extended=False)
+
+    def _build_model(
+        self,
+        model_id: str,
+        config: ProviderConfig | None,
+        *,
+        extended: bool,
+    ) -> ResolvedModel:
         """Build one ``entry:model`` selection through the entry's provider.
 
         The client's routing takes precedence over the entry's own ``base_url``: the base
@@ -685,10 +715,6 @@ class RuntimeModelResolver(ProviderModelResolver):
             provider = config.route.api_type
             base_url = config.route.base_url
             headers = dict(config.headers)
-
-        extended = False
-        if config is None and provider == "github-copilot":
-            model_name, extended = self._context_selection(model_name)
 
         options = dict(entry.options)
         if base_url:
@@ -807,8 +833,7 @@ class RuntimeModelResolver(ProviderModelResolver):
 
         provider = config.route.api_type if config else entry.provider_id(name)
         if provider == "github-copilot":
-            base_model, _ = self._context_selection(model_name)
-            catalog_model = self._local_copilot_model(name, base_model)
+            catalog_model = self._local_copilot_model(name, model_name)
             supported = openai_efforts(catalog_model.reasoning_efforts()) if catalog_model else {}
         else:
             base_url = config.route.base_url if config else entry.base_url
@@ -827,40 +852,86 @@ class RuntimeModelResolver(ProviderModelResolver):
         effort = self.settings.model_settings.get("thinking", EFFORT_DEFAULT)
         return EFFORT_OFF if effort is False else effort
 
-    def list_options(self, model_id: str) -> Sequence[SettingOption]:
-        """Advertise the effective route's verified efforts allowed by the deployment."""
-        allowed = self._allowed_efforts(model_id)
-        if not allowed:
-            return ()
-        configured = self._configured_effort()
-        default = (
-            configured if isinstance(configured, str) and configured in allowed else EFFORT_DEFAULT
+    def _context_window_option(self, model_id: str) -> SettingOption | None:
+        catalog_model = self._copilot_context_model(model_id)
+        if catalog_model is None:
+            return None
+        tiers = catalog_model.tier_prompt_limits()
+        if tiers is None:
+            return None
+        default_label = _context_size_label(tiers[0])
+        extended_label = _context_size_label(
+            catalog_model.context_window(extended=True) or tiers[1]
         )
-        choices = [
-            self._effort_choice(value, is_default=value == default)
-            for value in (EFFORT_DEFAULT, *allowed)
-        ]
-        return [
-            SettingOption(
-                id=_EFFORT_OPTION_ID,
-                name="Reasoning Effort",
-                category="thought_level",
-                description="How much the model reasons before it answers.",
-                choices=choices,
+        return SettingOption(
+            id=_CONTEXT_WINDOW_OPTION_ID,
+            name="Context Window",
+            category="model_config",
+            description="Context window tier for this model.",
+            choices=[
+                SettingChoice(
+                    value=_CONTEXT_WINDOW_DEFAULT,
+                    name=default_label,
+                    description=f"Standard {default_label} context window.",
+                    is_default=True,
+                ),
+                SettingChoice(
+                    value=_CONTEXT_WINDOW_EXTENDED,
+                    name=extended_label,
+                    description=f"Extended {extended_label} context window.",
+                ),
+            ],
+        )
+
+    def list_options(self, model_id: str) -> Sequence[SettingOption]:
+        """Advertise the effective route's model configuration and verified effort options."""
+        options: list[SettingOption] = []
+        if context_option := self._context_window_option(model_id):
+            options.append(context_option)
+        allowed = self._allowed_efforts(model_id)
+        if allowed:
+            configured = self._configured_effort()
+            default = (
+                configured
+                if isinstance(configured, str) and configured in allowed
+                else EFFORT_DEFAULT
             )
-        ]
+            choices = [
+                self._effort_choice(value, is_default=value == default)
+                for value in (EFFORT_DEFAULT, *allowed)
+            ]
+            options.append(
+                SettingOption(
+                    id=_EFFORT_OPTION_ID,
+                    name="Reasoning Effort",
+                    category="thought_level",
+                    description="How much the model reasons before it answers.",
+                    choices=choices,
+                )
+            )
+        return options
 
     def resolve_settings(
         self, model_id: str, setting_selections: Mapping[str, str]
     ) -> ModelSettings:
-        """Validate an explicit setting and translate it to the provider's request format."""
+        """Validate explicit settings and translate them to the provider's request format."""
+        settings = ModelSettings()
+        if _CONTEXT_WINDOW_OPTION_ID in setting_selections:
+            extended = self._is_extended_context(model_id, setting_selections)
+            settings = ModelSettings(
+                extra_headers={
+                    _COPILOT_VERSION_HEADER: (
+                        _COPILOT_EXTENDED_VERSION if extended else _COPILOT_DEFAULT_VERSION
+                    )
+                }
+            )
         configured = _EFFORT_OPTION_ID not in setting_selections
         value = self._configured_effort() if configured else setting_selections[_EFFORT_OPTION_ID]
         if value == EFFORT_DEFAULT:
-            return ModelSettings()
+            return settings
         allowed = self._allowed_efforts(model_id)
         if isinstance(value, str) and value in allowed:
-            return allowed[value]
+            return {**settings, **allowed[value]}
         choices = ", ".join((EFFORT_DEFAULT, *allowed))
         source = " in [model_settings].thinking" if configured else ""
         raise ValueError(

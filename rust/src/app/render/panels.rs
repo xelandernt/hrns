@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListState, Paragraph, Tabs, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::super::picker::{Picker, Row, Source, context_tier};
+use super::super::picker::{Picker, Row, Source};
 use super::super::{App, DETAILS_CHOICES};
 use super::overlays::draw_choice_list;
 use crate::acp::PlanContent;
@@ -57,10 +57,7 @@ impl App {
                 Some(picker.selected),
                 palette,
             );
-            frame.render_widget(
-                Paragraph::new(picker.hint(false, false)).fg(palette.muted),
-                keys,
-            );
+            frame.render_widget(Paragraph::new(picker.hint(false)).fg(palette.muted), keys);
             return;
         }
         if matches!(picker.source, Source::Mcp(_)) {
@@ -94,10 +91,7 @@ impl App {
         .areas(inner);
         if show_tabs {
             let active = picker.provider_tab.min(tabs.len() - 1);
-            let labels: Vec<_> = tabs
-                .iter()
-                .map(|name| Line::from(name.unwrap_or("Other")))
-                .collect();
+            let labels: Vec<_> = tabs.iter().map(|(_, name)| Line::from(*name)).collect();
             let mut remaining = usize::from(provider_tabs.width);
             let first = labels[..=active]
                 .iter()
@@ -128,14 +122,7 @@ impl App {
         };
         frame.render_widget(Paragraph::new(search_text), search);
         frame.render_widget(
-            Paragraph::new(
-                picker.hint(
-                    show_tabs,
-                    rows.get(picker.selected)
-                        .is_some_and(|row| row.context_tiers.len() > 1),
-                ),
-            )
-            .fg(palette.muted),
+            Paragraph::new(picker.hint(show_tabs)).fg(palette.muted),
             keys,
         );
 
@@ -169,17 +156,7 @@ impl App {
                 let selected = index == picker.selected;
                 let marker = if selected { "›" } else { " " };
                 let active = if row.active { "  ✓ current" } else { "" };
-                let mut title = Line::from(format!(" {marker}  {}", row.label));
-                for (index, tier) in row.context_tiers.iter().enumerate() {
-                    title.push_span(if index == 0 { "  " } else { " | " });
-                    let label = Span::raw(tier.label.as_str());
-                    title.push_span(if index == row.selected_tier {
-                        label.fg(palette.background).bg(palette.accent).bold()
-                    } else {
-                        label.fg(palette.muted)
-                    });
-                }
-                title.push_span(active);
+                let title = Line::from(format!(" {marker}  {}{active}", row.label));
                 let detail = Line::from(format!("    {}", row.detail.trim())).fg(palette.muted);
                 if selected {
                     [
@@ -293,18 +270,22 @@ impl App {
                     if options::matches_category(option, &SessionConfigOptionCategory::Model) =>
                 {
                     let current = select.current_value.0.as_ref();
-                    Some(
-                        options::selected_model(&self.options)
-                            .filter(|choice| context_tier(choice).is_some())
-                            .map_or(current, |choice| choice.name.as_str()),
-                    )
+                    let config_suffix: Vec<String> = options::model_config_options(&self.options)
+                        .into_iter()
+                        .filter_map(options::model_config_status_label)
+                        .collect();
+                    if config_suffix.is_empty() {
+                        Some(current.to_owned())
+                    } else {
+                        Some(format!("{current} ({})", config_suffix.join(", ")))
+                    }
                 }
                 _ => None,
             })
         } else {
             self.selected_provider
                 .as_ref()
-                .map(|provider| provider.id.as_str())
+                .map(|provider| provider.id.clone())
         };
         let model = model.map_or_else(Line::default, |model| {
             Line::from(model.fg(palette.accent).bold())

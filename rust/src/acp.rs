@@ -12,12 +12,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities,
-    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationCapabilities,
-    ElicitationContentValue, ElicitationFormCapabilities, FileSystemCapabilities,
-    ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, McpServer, NewSessionRequest, PlanCapabilities, PromptRequest,
-    RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionId,
+    AgentCapabilities, BooleanConfigOptionCapabilities, ClientCapabilities,
+    ClientSessionCapabilities, CompactionCapabilities, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationCapabilities, ElicitationContentValue,
+    ElicitationFormCapabilities, FileSystemCapabilities, ForkSessionRequest, ForkSessionResponse,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer,
+    NewSessionRequest, PlanCapabilities, PromptRequest, RequestPermissionRequest,
+    RequestPermissionResponse, SessionConfigOption, SessionConfigOptionsCapabilities, SessionId,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -430,7 +431,14 @@ async fn initialize_connection(
             .read_text_file(services.client_io.reads())
             .write_text_file(services.client_io.writes()))
         .terminal(services.client_io.terminal())
-        .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
+        .session(
+            ClientSessionCapabilities::new()
+                .compaction(CompactionCapabilities::new())
+                .config_options(
+                    SessionConfigOptionsCapabilities::new()
+                        .boolean(BooleanConfigOptionCapabilities::new()),
+                ),
+        )
         .plan(PlanCapabilities::new())
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     connection

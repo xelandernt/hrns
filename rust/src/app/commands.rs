@@ -1,5 +1,6 @@
 use agent_client_protocol::v1::schema::{
-    DisableProviderRequest, LlmProtocol, SessionConfigOptionCategory, SetProviderRequest,
+    DisableProviderRequest, LlmProtocol, SessionConfigId, SessionConfigOptionCategory,
+    SetProviderRequest,
 };
 
 use super::{App, LocalEffect, is_local_command, slash_command};
@@ -626,6 +627,21 @@ impl App {
         }
     }
 
+    pub(super) fn set_config_by_id(&mut self, id: &SessionConfigId, input: &str) {
+        let Some(index) = self.options.iter().position(|option| option.id == *id) else {
+            self.transcript.push(
+                Role::Warning,
+                "The agent did not advertise this session setting".into(),
+            );
+            return;
+        };
+        let category = self.options[index]
+            .category
+            .clone()
+            .unwrap_or(SessionConfigOptionCategory::ModelConfig);
+        self.apply_config_option(index, category, input, None);
+    }
+
     pub(super) fn set_config(
         &mut self,
         category: SessionConfigOptionCategory,
@@ -637,34 +653,50 @@ impl App {
                 .push(Role::Warning, "Wait for the model switch to finish.".into());
             return;
         }
-        let selected = self
+        let Some(index) = self
             .options
             .iter()
-            .find(|option| options::matches_category(option, &category));
-        let warning = match selected {
-            Some(option) if input.is_empty() => {
-                self.transcript.push(Role::Note, options::summary(option));
-                return;
-            }
-            Some(option) => match options::value(option, input) {
-                Some(value) => {
-                    let action = Action::SetOption {
-                        id: option.id.clone(),
-                        value,
-                        category,
-                        model_change,
-                    };
-                    if self.actions.unbounded_send(action).is_ok() {
-                        self.model_change_pending |= model_change.is_some();
-                        return;
-                    }
-                    "The agent disconnected.".into()
-                }
-                None => "Invalid configuration value".into(),
-            },
-            None => "The agent did not advertise this session setting".into(),
+            .position(|option| options::matches_category(option, &category))
+        else {
+            self.transcript.push(
+                Role::Warning,
+                "The agent did not advertise this session setting".into(),
+            );
+            return;
         };
-        self.transcript.push(Role::Warning, warning);
+        if input.is_empty() {
+            self.transcript
+                .push(Role::Note, options::summary(&self.options[index]));
+            return;
+        }
+        self.apply_config_option(index, category, input, model_change);
+    }
+
+    fn apply_config_option(
+        &mut self,
+        option_index: usize,
+        category: SessionConfigOptionCategory,
+        input: &str,
+        model_change: Option<ModelChange>,
+    ) {
+        let option = &self.options[option_index];
+        let Some(value) = options::value(option, input) else {
+            self.transcript
+                .push(Role::Warning, "Invalid configuration value".into());
+            return;
+        };
+        let action = Action::SetOption {
+            id: option.id.clone(),
+            value,
+            category,
+            model_change,
+        };
+        if self.actions.unbounded_send(action).is_ok() {
+            self.model_change_pending |= model_change.is_some();
+        } else {
+            self.transcript
+                .push(Role::Warning, "The agent disconnected.".into());
+        }
     }
 }
 

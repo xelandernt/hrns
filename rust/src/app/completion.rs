@@ -105,6 +105,8 @@ impl App {
                 .map(|command| (command.name.clone(), command.description_with_hint()))
                 .collect(),
             "/effort" | "/model" | "/models" => {
+                use agent_client_protocol::v1::schema::SessionConfigKind;
+
                 let category = if command == "/effort" {
                     SessionConfigOptionCategory::ThoughtLevel
                 } else {
@@ -114,18 +116,30 @@ impl App {
                     .options
                     .iter()
                     .find(|option| crate::options::matches_category(option, &category))?;
-                crate::options::choices(option)
-                    .into_iter()
-                    .map(|choice| {
-                        (
-                            choice.value.to_string(),
-                            choice
-                                .description
-                                .clone()
-                                .unwrap_or_else(|| choice.name.clone()),
-                        )
-                    })
-                    .collect()
+                match &option.kind {
+                    SessionConfigKind::Boolean(_) => {
+                        let description = option
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| option.name.clone());
+                        vec![
+                            ("on".into(), description.clone()),
+                            ("off".into(), description),
+                        ]
+                    }
+                    _ => crate::options::choices(option)
+                        .into_iter()
+                        .map(|choice| {
+                            (
+                                choice.value.to_string(),
+                                choice
+                                    .description
+                                    .clone()
+                                    .unwrap_or_else(|| choice.name.clone()),
+                            )
+                        })
+                        .collect(),
+                }
             }
             _ => return None,
         };

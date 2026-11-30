@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from pydantic_ai.models import Model
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 
 from .providers import InMemoryProviderRegistry, ProviderConfig, ProviderDescriptor
 
@@ -27,7 +27,26 @@ __all__ = [
     "ResolvedModel",
     "SettingChoice",
     "SettingOption",
+    "merge_settings",
 ]
+
+
+def merge_settings(
+    base: ModelSettings | None, overrides: ModelSettings | None
+) -> ModelSettings | None:
+    """Merge two ``ModelSettings`` layers, combining ``extra_headers`` dicts rather than replacing."""
+    merged = merge_model_settings(base, overrides)
+    if (
+        merged is not None
+        and base is not None
+        and overrides is not None
+        and (base_headers := base.get("extra_headers"))
+        and (override_headers := overrides.get("extra_headers"))
+    ):
+        result = ModelSettings(**merged)
+        result["extra_headers"] = {**base_headers, **override_headers}
+        return result
+    return merged
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -36,9 +55,8 @@ class ModelChoice:
 
     ``provider_id`` names the provider this model is built through. Every model has one —
     Pydantic AI cannot construct a model without a provider — so the resolver must name
-    it; the adapter reports it as ``_meta.providerId`` so a client can group models by
-    provider. The id may name a provider that ``list_providers()`` does not expose for
-    configuration.
+    it; the adapter groups choices by ``provider_id`` using ACP ``SessionConfigSelectGroup``.
+    The id may name a provider that ``list_providers()`` does not expose for configuration.
     """
 
     model_id: str
@@ -47,9 +65,6 @@ class ModelChoice:
     #: Client-visible reason the configured model is not ready to receive prompts.
     setup_message: str | None = None
     preferred_for_provider: bool = False
-    #: Variants of one model share a group and have a context size label.
-    context_group: str | None = None
-    context_size: str | None = None
 
 
 class ModelSetupError(ValueError):
@@ -156,7 +171,9 @@ class ModelResolver(Protocol):
 
     def list_models(self) -> Sequence[ModelChoice]: ...
 
-    def resolve(self, model_id: str) -> ResolvedModel: ...
+    def resolve(
+        self, model_id: str, setting_selections: Mapping[str, str] | None = None
+    ) -> ResolvedModel: ...
 
     def list_options(self, model_id: str) -> Sequence[SettingOption]: ...
 
@@ -188,7 +205,9 @@ class ProviderModelResolver(InMemoryProviderRegistry, ModelResolver, ABC):
     disabled the provider, before any model is built.
     """
 
-    def resolve(self, model_id: str) -> ResolvedModel:
+    def resolve(
+        self, model_id: str, setting_selections: Mapping[str, str] | None = None
+    ) -> ResolvedModel:
         choice = next(
             (choice for choice in self.list_models() if choice.model_id == model_id), None
         )

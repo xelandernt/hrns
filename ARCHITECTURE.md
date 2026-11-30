@@ -803,9 +803,11 @@ provider config is what builds it, leaving `list_models` and `build_model` to th
 ids from `settings.model_targets()`, and raises `ProviderDisabled` instead of silently
 falling back to a configured endpoint.
 
-ACP model options carry `_meta.providerId` when the resolver supplies a provider
-association. The model picker uses that metadata as context for the advertised
-display name and value.
+The ACP `model` config option carries `category: "model"` and groups models by
+provider using standard `SessionConfigSelectGroup` entries (including empty groups for
+configured providers that currently advertise no models). The native client also
+advertises `clientCapabilities.session.configOptions.boolean: {}` during `initialize`
+so agents may expose boolean config options alongside selects.
 
 The built-in agent advertises `hrns/providers/manage`. The native
 client enables it for the local Harness server. The private
@@ -830,8 +832,9 @@ provider entry; for Codex it keeps selectable model IDs in catalog priority orde
 alongside configured custom IDs. Provider SDKs (`anthropic`, `openai`, `botocore`)
 and MCP client/server transports (`mcp`, `fastmcp`) are imported lazily so daemon
 startup only pays for providers and MCP servers that are actually used. The model
-picker uses ACP model option metadata to group models by provider and switches
-tabs with Tab and Shift+Tab.
+picker reads the `model` option's `SessionConfigSelectGroup` entries to build provider
+tabs (switched with Tab and Shift+Tab) and steps through any advertised `model_config`
+options and then `thought_level` after selecting a model.
 The ACP runtime reports the latest provider-supplied reasoning token count at
 model-response boundaries, including when the model's context window is unknown.
 The built-in agent remembers explicit model selections in its local session
@@ -881,8 +884,7 @@ shrank.
 
 `hrns agent` intersects its `[thinking]` policy with verified effort settings for the
 effective provider route and model. Copilot supplies its effort levels through
-`capabilities.supports.reasoning_effort` on the authenticated model catalog. Both
-context tiers use the catalog entry for their shared model ID. Native routes use
+`capabilities.supports.reasoning_effort` on the authenticated model catalog. Native routes use
 provider-specific levels and Pydantic AI settings so the selected effort reaches the
 provider with its intended value. Pydantic AI's unified thinking setting can map
 different input levels to the same provider value. Routes without verified levels use the provider
@@ -925,14 +927,15 @@ under `hrns/usage/cost_without_context`.
 
 The local Copilot resolver reads prompt limits from the versioned catalog's
 default and long-context tiers. When both limits are available and differ, it
-advertises two model config values with a shared `hrns/model/context_group`
-and per-value `hrns/model/context_size`. The native picker groups the values
-into one row with left and right tier selection. The session and startup model
-selection persist the selected value. Both values use the same Copilot model
-ID for inference. Hosted Copilot requests select the API version for their tier, and
-the resolved profile uses the tier's prompt limit plus its output allowance,
-capped by the catalog's full window. The picker follows Copilot's size labels
-for Carbon by showing the default prompt limit and the extended full window.
+advertises a `context_window` `SettingOption` with `category: "model_config"` offering
+`default` and `extended` choices (labelled with the default prompt limit and extended
+full window) instead of duplicate model IDs. The selection persists in
+`SessionState.setting_selections`. Hosted Copilot requests select the API version for
+the active tier via `X-GitHub-Api-Version`, and `resolve(model_id, setting_selections)`
+sets the resolved profile's `context_window` to the tier's prompt limit plus its output
+allowance, capped by the catalog's full window. The native picker steps through any
+`model_config` options (supporting both select and boolean kinds) immediately after
+selecting a model in `/models`.
 
 The estimated cost sums priced requests in USD through `RunUsage.cost`. The
 official Copilot endpoint uses GitHub's published Gemini 4 Carbon rates, including

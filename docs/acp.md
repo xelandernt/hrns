@@ -115,12 +115,14 @@ Models and settings such as reasoning effort are session config options.
 The adapter advertises them when a
 [`ModelResolver`](mount-acp.md#the-resolver-object) is supplied:
 
-- `session/new` and `session/load` return `configOptions` containing a `model` select,
-  with each choice tagged `_meta.providerId`, followed by every
-  [`SettingOption`](mount-acp.md#session-settings) `list_options(model_id)` returns. The
-  effort option carries `category: "thought_level"`. The bundled terminal client's
-  `/effort` uses that option for any connected agent and saves choices by model in
-  Local mode and in named profiles. See [Saved reasoning effort](configuration.md#saved-reasoning-effort).
+- `session/new` and `session/load` return `configOptions` containing a `model` select
+  (`category: "model"`) with choices grouped by provider via `SessionConfigSelectGroup`,
+  followed by every [`SettingOption`](mount-acp.md#session-settings) `list_options(model_id)`
+  returns (such as `model_config` options like Copilot `context_window` and the
+  `thought_level` effort option). The bundled terminal client's `/models` picker steps
+  through `model_config` and `thought_level` options in sequence, and `/effort` saves
+  choices by model in Local mode and in named profiles. See
+  [Saved reasoning effort](configuration.md#saved-reasoning-effort).
 - `session/set_config_option` accepts `model` and any advertised setting id; a value
   outside the advertised choices is `invalid_params`. Selections are persisted with the
   session and revalidated on `session/load`, so a value that a model switch or provider

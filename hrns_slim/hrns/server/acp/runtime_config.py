@@ -10,7 +10,7 @@ import acp
 from acp import schema
 from pydantic_ai.messages import UserContent
 from pydantic_ai.output import OutputDataT
-from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from hrns.server.capabilities import SkillInfo, Skills, SubAgentInfo, SubAgents
@@ -18,7 +18,14 @@ from hrns.shared.config import PermissionMode
 
 from . import updates
 from .content import PromptContentBlock
-from .models import ModelChoice, ModelResolver, ModelSetupError, ResolvedModel, SettingOption
+from .models import (
+    ModelChoice,
+    ModelResolver,
+    ModelSetupError,
+    ResolvedModel,
+    SettingOption,
+    merge_settings,
+)
 from .providers import ProviderDisabled
 from .runtime_types import (
     _MODEL_CONFIG_ID,
@@ -55,6 +62,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
     _skills: Skills[AgentDepsT] | None
     _subagents: SubAgents | None
     _remember_model: Callable[[str], Awaitable[None]] | None
+    _usage_update: schema.UsageUpdate | schema.SessionInfoUpdate | None
 
     @property
     def state(self) -> SessionState[AgentDepsT]: ...
@@ -208,34 +216,35 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         meta: dict[str, object] = {}
         if setup_message:
             meta["hrns/prompt/setup"] = setup_message
+        grouped: dict[str, list[schema.SessionConfigSelectOption]] = {}
         if self._model_resolver is not None:
-            meta["hrns/model/providers"] = [
-                entry.provider_id for entry in self._model_resolver.list_providers()
-            ]
+            for entry in self._model_resolver.list_providers():
+                grouped.setdefault(entry.provider_id, [])
+        for choice in choices:
+            option_meta: dict[str, object] = {}
+            if choice.preferred_for_provider:
+                option_meta["hrns/model/preferred"] = True
+            grouped.setdefault(choice.provider_id, []).append(
+                schema.SessionConfigSelectOption(
+                    value=choice.model_id,
+                    name=choice.name or choice.model_id,
+                    field_meta=option_meta or None,
+                )
+            )
         return schema.SessionConfigOptionSelect(
             id=_MODEL_CONFIG_ID,
             name="Model",
+            category="model",
             type="select",
             current_value=current_model_id,
             field_meta=meta or None,
             options=[
-                schema.SessionConfigSelectOption(
-                    value=choice.model_id,
-                    name=choice.name or choice.model_id,
-                    field_meta={
-                        "providerId": choice.provider_id,
-                        **({"hrns/model/preferred": True} if choice.preferred_for_provider else {}),
-                        **(
-                            {
-                                "hrns/model/context_group": choice.context_group,
-                                "hrns/model/context_size": choice.context_size,
-                            }
-                            if choice.context_group and choice.context_size
-                            else {}
-                        ),
-                    },
+                schema.SessionConfigSelectGroup(
+                    group=provider_id,
+                    name=provider_id,
+                    options=provider_options,
                 )
-                for choice in choices
+                for provider_id, provider_options in grouped.items()
             ],
         )
 
@@ -406,7 +415,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
                 and tuple(resolver.list_options(model_id)) == initial_options
             ):
                 selected = self._resolver_settings(state)
-            return merge_model_settings(base, selected) or ModelSettings()
+            return merge_settings(base, selected) or ModelSettings()
 
         return settings
 
@@ -432,14 +441,15 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         if after != before:
             await self._deliver_update(schema.ConfigOptionUpdate(config_options=after or []))
 
-    def _resolve_run_model(self, model_id: str | None) -> ResolvedModel | None:
+    def _resolve_run_model(self, state: SessionState[AgentDepsT]) -> ResolvedModel | None:
+        model_id = state.model
         if model_id is None:
             return None
         resolver = self._model_resolver
         if resolver is None:
             return ResolvedModel(model=model_id)
         try:
-            return resolver.resolve(model_id)
+            return resolver.resolve(model_id, dict(state.setting_selections))
         except ProviderDisabled as exc:
             raise acp.RequestError.invalid_params(
                 {"model_id": model_id, "reason": str(exc)}
@@ -525,6 +535,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             except ValueError as exc:
                 raise acp.RequestError(-32602, str(exc), {"config_id": config_id}) from exc
             state.setting_selections = candidate
+        self._usage_update = None
         await self._persist(state)
         options = self._config_options(state)
         return schema.SetSessionConfigOptionResponse(config_options=options or [])

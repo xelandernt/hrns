@@ -310,7 +310,7 @@ impl App {
                     ListState::default().with_selected(Some(picker.selected.min(rows.len() - 1)));
                 frame.render_stateful_widget(list, body, &mut state);
             }
-            picker.hint(false, false)
+            picker.hint(false)
         };
         frame.render_widget(
             Line::from(format!("{hint}{sign_in}{sign_out}")).fg(palette.muted),

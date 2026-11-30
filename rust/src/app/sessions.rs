@@ -556,11 +556,15 @@ impl App {
     }
 
     pub(super) fn update_options(&mut self, options: Vec<SessionConfigOption>) {
-        if options::selected_model(&options).map(|choice| &choice.value)
-            != options::selected_model(&self.options).map(|choice| &choice.value)
-        {
+        let model_changed = options::selected_model(&options).map(|choice| &choice.value)
+            != options::selected_model(&self.options).map(|choice| &choice.value);
+        let model_config_changed = options::model_config_snapshot(&options)
+            != options::model_config_snapshot(&self.options);
+        if model_changed || model_config_changed {
             self.usage = None;
-            self.last_usage_tokens = None;
+            if model_changed {
+                self.last_usage_tokens = None;
+            }
         }
         if let Some(mode) = options::permissions_value(&options).and_then(ApprovalMode::parse) {
             self.approval_mode = mode;
@@ -568,9 +572,18 @@ impl App {
         self.options = options;
         self.refresh_completion();
         if let Some(picker) = &self.picker {
-            let last = self.picker_rows(picker).len().saturating_sub(1);
-            if let Some(picker) = &mut self.picker {
-                picker.selected = picker.selected.min(last);
+            let empty_config = matches!(
+                picker.source,
+                super::picker::Source::ModelConfig { .. }
+                    | super::picker::Source::Setting(SessionConfigOptionCategory::ThoughtLevel)
+            ) && self.picker_rows(picker).is_empty();
+            if empty_config {
+                self.picker = None;
+            } else {
+                let last = self.picker_rows(picker).len().saturating_sub(1);
+                if let Some(picker) = &mut self.picker {
+                    picker.selected = picker.selected.min(last);
+                }
             }
         }
     }
@@ -598,14 +611,14 @@ impl App {
                 && self.picker.is_none()
                 && self.providers.is_none()
             {
-                self.choose_model_effort();
+                self.choose_model_followups();
             }
         }
         self.flush_queue();
     }
 
     pub(super) fn active_model_provider(&self) -> Option<&str> {
-        options::selected_model(&self.options).and_then(options::model_provider)
+        options::selected_model_provider(&self.options)
     }
 
     pub(super) fn provider_model_missing(&self) -> bool {

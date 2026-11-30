@@ -1,6 +1,6 @@
 use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
 };
 
 pub fn summary(option: &SessionConfigOption) -> String {
@@ -44,14 +44,7 @@ pub fn matches_category(
     option: &SessionConfigOption,
     category: &SessionConfigOptionCategory,
 ) -> bool {
-    match &option.category {
-        Some(actual) => actual == category,
-        None => match category {
-            SessionConfigOptionCategory::Model => option.id.0.as_ref() == "model",
-            SessionConfigOptionCategory::ThoughtLevel => option.id.0.as_ref() == "effort",
-            _ => false,
-        },
-    }
+    option.category.as_ref() == Some(category)
 }
 
 pub fn permissions_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
@@ -68,10 +61,14 @@ pub fn permissions_value(options: &[SessionConfigOption]) -> Option<&str> {
     Some(select.current_value.0.as_ref())
 }
 
-pub fn selected_model(options: &[SessionConfigOption]) -> Option<&SessionConfigSelectOption> {
-    let option = options
+pub fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+    options
         .iter()
-        .find(|option| matches_category(option, &SessionConfigOptionCategory::Model))?;
+        .find(|option| matches_category(option, &SessionConfigOptionCategory::Model))
+}
+
+pub fn selected_model(options: &[SessionConfigOption]) -> Option<&SessionConfigSelectOption> {
+    let option = model_option(options)?;
     let SessionConfigKind::Select(select) = &option.kind else {
         return None;
     };
@@ -80,8 +77,66 @@ pub fn selected_model(options: &[SessionConfigOption]) -> Option<&SessionConfigS
         .find(|choice| choice.value == select.current_value)
 }
 
-pub fn model_provider(choice: &SessionConfigSelectOption) -> Option<&str> {
-    choice.meta.as_ref()?.get("providerId")?.as_str()
+pub fn groups(option: &SessionConfigOption) -> &[SessionConfigSelectGroup] {
+    match &option.kind {
+        SessionConfigKind::Select(select) => match &select.options {
+            SessionConfigSelectOptions::Grouped(groups) => groups.as_slice(),
+            _ => &[],
+        },
+        _ => &[],
+    }
+}
+
+pub fn selected_model_provider(options: &[SessionConfigOption]) -> Option<&str> {
+    let option = model_option(options)?;
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    groups(option).iter().find_map(|group| {
+        group
+            .options
+            .iter()
+            .any(|choice| choice.value == select.current_value)
+            .then_some(group.group.0.as_ref())
+    })
+}
+
+pub fn current_label(option: &SessionConfigOption) -> Option<&str> {
+    match &option.kind {
+        SessionConfigKind::Select(select) => choices(option)
+            .into_iter()
+            .find(|choice| choice.value == select.current_value)
+            .map(|choice| choice.name.as_str())
+            .or(Some(select.current_value.0.as_ref())),
+        SessionConfigKind::Boolean(toggle) => Some(if toggle.current_value { "on" } else { "off" }),
+        _ => None,
+    }
+}
+
+pub fn model_config_status_label(option: &SessionConfigOption) -> Option<String> {
+    match &option.kind {
+        SessionConfigKind::Select(_) => current_label(option).map(str::to_owned),
+        SessionConfigKind::Boolean(toggle) => Some(format!(
+            "{}: {}",
+            option.name,
+            if toggle.current_value { "on" } else { "off" }
+        )),
+        _ => None,
+    }
+}
+
+pub fn model_config_options(options: &[SessionConfigOption]) -> Vec<&SessionConfigOption> {
+    options
+        .iter()
+        .filter(|option| matches_category(option, &SessionConfigOptionCategory::ModelConfig))
+        .collect()
+}
+
+pub fn model_config_snapshot(options: &[SessionConfigOption]) -> Vec<(&str, Option<&str>)> {
+    model_config_options(options)
+        .into_iter()
+        .map(|option| (option.id.0.as_ref(), current_label(option)))
+        .collect()
 }
 
 pub fn choices(option: &SessionConfigOption) -> Vec<&SessionConfigSelectOption> {
