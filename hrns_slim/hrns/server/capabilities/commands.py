@@ -1,4 +1,4 @@
-"""Capability-advertised slash commands for ACP sessions."""
+"""Capability-advertised slash commands, independent of client protocols."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from inspect import isawaitable
-from typing import Generic, Protocol, TypeAlias, runtime_checkable
+from typing import Generic, Literal, Protocol, TypeAlias, runtime_checkable
 
-from acp import schema
+from pydantic_ai import CapabilityEvent
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.messages import ModelMessage
@@ -24,11 +24,16 @@ __all__ = [
     "CommandHandler",
     "CommandPrompt",
     "CommandResult",
+    "CommandStopReason",
     "SlashCommand",
     "SlashCommands",
     "SupportsSlashCommands",
     "find_slash_commands",
     "parse_slash_command",
+]
+
+CommandStopReason: TypeAlias = Literal[
+    "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"
 ]
 
 
@@ -37,14 +42,14 @@ class CommandHandled:
     """Returned by a slash command that completed the turn without calling the agent.
 
     ``message`` is optional plain text emitted as an agent message if the command did not
-    already emit its own structured ACP updates. ``usage`` and ``cost`` let commands that
+    already emit its own structured events. ``usage`` and ``cost`` let commands that
     invoke a model (such as ``/compact``) account for their token usage and spend.
     """
 
     message: str | None = None
     usage: RunUsage | None = None
     cost: Decimal | None = None
-    stop_reason: schema.StopReason = "end_turn"
+    stop_reason: CommandStopReason = "end_turn"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -59,7 +64,7 @@ CommandResult: TypeAlias = CommandHandled | CommandPrompt | None
 
 @dataclass(kw_only=True)
 class CommandContext(Generic[AgentDepsT]):
-    """Session state and helpers exposed to a capability slash-command handler."""
+    """Session state and protocol-agnostic helpers exposed to a slash-command handler."""
 
     session_id: str
     cwd: str
@@ -69,26 +74,8 @@ class CommandContext(Generic[AgentDepsT]):
     deps: AgentDepsT
     model: Model | str | None
     model_settings: ModelSettings | None
-    emit_update: Callable[
-        [
-            schema.UserMessageChunk
-            | schema.AgentMessageChunk
-            | schema.AgentThoughtChunk
-            | schema.ToolCallStart
-            | schema.ToolCallProgress
-            | schema.AgentPlanUpdate
-            | schema.AvailableCommandsUpdate
-            | schema.CurrentModeUpdate
-            | schema.ConfigOptionUpdate
-            | schema.SessionInfoUpdate
-            | schema.UsageUpdate
-            | schema.SessionUpdateCompactionUpdate
-            | schema.SessionUpdateCompactionSummaryChunk
-        ],
-        Awaitable[None],
-    ]
+    emit: Callable[[CapabilityEvent], Awaitable[None]]
     emit_text: Callable[[str], Awaitable[None]]
-    emit_context_usage: Callable[[int, Decimal | None], Awaitable[None]]
     replace_history: Callable[[list[ModelMessage]], None]
 
 
@@ -100,12 +87,13 @@ CommandHandler: TypeAlias = Callable[
 
 @dataclass(frozen=True, kw_only=True)
 class SlashCommand(Generic[AgentDepsT]):
-    """One slash command advertised over ACP ``available_commands_update``."""
+    """One slash command advertised by a capability."""
 
     name: str
     description: str
     input_hint: str | None = None
     handler: CommandHandler[AgentDepsT] | None = None
+    requires_model: bool = False
 
     def __post_init__(self) -> None:
         normalized = self.name.strip().lstrip("/")
@@ -113,30 +101,17 @@ class SlashCommand(Generic[AgentDepsT]):
             raise ValueError(f"Invalid slash command name: {self.name!r}")
         object.__setattr__(self, "name", normalized)
 
-    def to_acp(self) -> schema.AvailableCommand:
-        """Convert to ACP's ``AvailableCommand`` schema."""
-        command_input = (
-            schema.AvailableCommandInput(root=schema.UnstructuredCommandInput(hint=self.input_hint))
-            if self.input_hint
-            else None
-        )
-        return schema.AvailableCommand(
-            name=self.name,
-            description=self.description,
-            input=command_input,
-        )
-
 
 @runtime_checkable
 class SupportsSlashCommands(Protocol[AgentDepsT]):
-    """Protocol implemented by capabilities that advertise ACP slash commands."""
+    """Protocol implemented by capabilities that advertise slash commands."""
 
     def get_slash_commands(self) -> Sequence[SlashCommand[AgentDepsT]]: ...
 
 
 @dataclass
 class SlashCommands(AbstractCapability[AgentDepsT]):
-    """Capability that advertises one or more slash commands over ACP.
+    """Capability that advertises one or more slash commands.
 
     Attach this directly to an agent to expose custom commands without defining a custom
     capability subclass::

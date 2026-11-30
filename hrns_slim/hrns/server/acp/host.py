@@ -146,11 +146,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         # Consume unobserved failures without changing what result() raises.
         handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         queued = _QueuedTurn(handle, origin)
-        if (
-            steer
-            and self._active is not None
-            and self._runtime.match_builtin_command(blocks) is None
-        ):
+        if steer and self._active is not None and not self._runtime.is_slash_command(blocks):
             self._steering.append(queued)
         else:
             self._queue.append(queued)

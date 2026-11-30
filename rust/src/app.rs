@@ -9,6 +9,7 @@ mod file_completion;
 mod input;
 mod mcp_view;
 mod picker;
+mod plan;
 mod providers;
 mod render;
 mod sessions;
@@ -19,13 +20,14 @@ pub(crate) use render::draw_choice_list;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol::v1::schema::{ElicitationContentValue, PlanEntry, SessionConfigOption};
+use agent_client_protocol::v1::schema::{ElicitationContentValue, SessionConfigOption};
 use futures::channel::{mpsc, oneshot};
 use ratatui::layout::Rect;
 
+use self::plan::PlanState;
 use crate::acp::{
     Action, AgentCommand, ClientIoMode, ConnectTarget, ExecutionState, PermissionRequest,
-    SessionTarget,
+    PlanUpdateEvent, SessionTarget,
 };
 use crate::attachments::{Attachment, Prompt};
 use crate::composer::Composer;
@@ -95,6 +97,7 @@ pub enum Key {
     ToggleSidebar,
     Agents,
     NewSession,
+    RenameSession,
     Reconnect,
     Escape,
 }
@@ -234,6 +237,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new session"),
     ("/fork", "Fork the current session"),
     ("/load", "Load a session by id"),
+    ("/rename", "Rename the current session"),
     ("/close", "Close a session"),
     ("/delete", "Delete a saved session"),
     ("/models", "Search and select a model"),
@@ -248,7 +252,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/settings", "Show or set terminal settings"),
     ("/theme", "Show or select a theme"),
     ("/mcp", "Show MCP server health"),
-    ("/todo", "Show the current plan"),
+    ("/plan", "Show the current plan"),
     ("/find", "Find transcript text"),
     ("/copy", "Copy the latest reply"),
     ("/export", "Export the conversation as Markdown"),
@@ -293,6 +297,7 @@ pub struct App {
     fork_supported: bool,
     close_supported: bool,
     delete_supported: bool,
+    title_supported: bool,
     managed_sessions: bool,
     session_inputs: HashMap<String, SessionInput>,
     provider_editor: bool,
@@ -327,15 +332,14 @@ pub struct App {
     completion: Option<Completion>,
     #[cfg(not(target_family = "wasm"))]
     file_search: file_completion::Search,
-    plan: Vec<PlanEntry>,
-    replay_plan: Option<Vec<PlanEntry>>,
-    todo_open: bool,
-    todo_auto_opened: bool,
-    todo_scroll: Option<u16>,
+    plans: PlanState,
+    replay_plans: Vec<PlanUpdateEvent>,
+    plan_open: bool,
+    plan_auto_opened: bool,
+    plan_scroll: Option<u16>,
     usage: Option<(u64, u64)>,
     usage_cost: Option<String>,
     last_usage_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
     providers: Option<providers::Dialog>,
     selected_provider: Option<providers::Selected>,
     model_change_pending: bool,
@@ -388,6 +392,7 @@ impl App {
             fork_supported: false,
             close_supported: false,
             delete_supported: false,
+            title_supported: false,
             managed_sessions: false,
             session_inputs: HashMap::new(),
             provider_editor: false,
@@ -421,15 +426,14 @@ impl App {
             completion: None,
             #[cfg(not(target_family = "wasm"))]
             file_search: file_completion::Search::default(),
-            plan: Vec::new(),
-            replay_plan: None,
-            todo_open: false,
-            todo_auto_opened: false,
-            todo_scroll: None,
+            plans: PlanState::default(),
+            replay_plans: Vec::new(),
+            plan_open: false,
+            plan_auto_opened: false,
+            plan_scroll: None,
             usage: None,
             usage_cost: None,
             last_usage_tokens: None,
-            reasoning_tokens: None,
             providers: None,
             selected_provider: None,
             model_change_pending: false,

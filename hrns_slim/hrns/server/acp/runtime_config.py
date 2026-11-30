@@ -10,7 +10,7 @@ import acp
 from acp import schema
 from pydantic_ai.messages import UserContent
 from pydantic_ai.output import OutputDataT
-from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
 from hrns.server.capabilities import SkillInfo, Skills, SubAgentInfo, SubAgents
@@ -18,7 +18,14 @@ from hrns.shared.config import PermissionMode
 
 from . import updates
 from .content import PromptContentBlock
-from .models import ModelChoice, ModelResolver, ModelSetupError, ResolvedModel, SettingOption
+from .models import (
+    ModelChoice,
+    ModelResolver,
+    ModelSetupError,
+    ResolvedModel,
+    SettingOption,
+    merge_settings,
+)
 from .providers import ProviderDisabled
 from .runtime_types import (
     _MODEL_CONFIG_ID,
@@ -32,10 +39,8 @@ from .runtime_types import (
     _TurnState,
 )
 from .session import (
-    DocumentState,
     SessionState,
     SessionUpdate,
-    apply_content_changes,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +62,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
     _skills: Skills[AgentDepsT] | None
     _subagents: SubAgents | None
     _remember_model: Callable[[str], Awaitable[None]] | None
+    _usage_update: schema.UsageUpdate | None
 
     @property
     def state(self) -> SessionState[AgentDepsT]: ...
@@ -210,34 +216,35 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         meta: dict[str, object] = {}
         if setup_message:
             meta["hrns/prompt/setup"] = setup_message
+        grouped: dict[str, list[schema.SessionConfigSelectOption]] = {}
         if self._model_resolver is not None:
-            meta["hrns/model/providers"] = [
-                entry.provider_id for entry in self._model_resolver.list_providers()
-            ]
+            for entry in self._model_resolver.list_providers():
+                grouped.setdefault(entry.provider_id, [])
+        for choice in choices:
+            option_meta: dict[str, object] = {}
+            if choice.preferred_for_provider:
+                option_meta["hrns/model/preferred"] = True
+            grouped.setdefault(choice.provider_id, []).append(
+                schema.SessionConfigSelectOption(
+                    value=choice.model_id,
+                    name=choice.name or choice.model_id,
+                    field_meta=option_meta or None,
+                )
+            )
         return schema.SessionConfigOptionSelect(
             id=_MODEL_CONFIG_ID,
             name="Model",
+            category="model",
             type="select",
             current_value=current_model_id,
             field_meta=meta or None,
             options=[
-                schema.SessionConfigSelectOption(
-                    value=choice.model_id,
-                    name=choice.name or choice.model_id,
-                    field_meta={
-                        "providerId": choice.provider_id,
-                        **({"hrns/model/preferred": True} if choice.preferred_for_provider else {}),
-                        **(
-                            {
-                                "hrns/model/context_group": choice.context_group,
-                                "hrns/model/context_size": choice.context_size,
-                            }
-                            if choice.context_group and choice.context_size
-                            else {}
-                        ),
-                    },
+                schema.SessionConfigSelectGroup(
+                    group=provider_id,
+                    name=provider_id,
+                    options=provider_options,
                 )
-                for choice in choices
+                for provider_id, provider_options in grouped.items()
             ],
         )
 
@@ -408,7 +415,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
                 and tuple(resolver.list_options(model_id)) == initial_options
             ):
                 selected = self._resolver_settings(state)
-            return merge_model_settings(base, selected) or ModelSettings()
+            return merge_settings(base, selected) or ModelSettings()
 
         return settings
 
@@ -434,14 +441,15 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         if after != before:
             await self._deliver_update(schema.ConfigOptionUpdate(config_options=after or []))
 
-    def _resolve_run_model(self, model_id: str | None) -> ResolvedModel | None:
+    def _resolve_run_model(self, state: SessionState[AgentDepsT]) -> ResolvedModel | None:
+        model_id = state.model
         if model_id is None:
             return None
         resolver = self._model_resolver
         if resolver is None:
             return ResolvedModel(model=model_id)
         try:
-            return resolver.resolve(model_id)
+            return resolver.resolve(model_id, dict(state.setting_selections))
         except ProviderDisabled as exc:
             raise acp.RequestError.invalid_params(
                 {"model_id": model_id, "reason": str(exc)}
@@ -527,81 +535,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             except ValueError as exc:
                 raise acp.RequestError(-32602, str(exc), {"config_id": config_id}) from exc
             state.setting_selections = candidate
+        self._usage_update = None
         await self._persist(state)
         options = self._config_options(state)
         return schema.SetSessionConfigOptionResponse(config_options=options or [])
-
-    # --- Document synchronization (unstable ACP) -------------------------------------
-    # The state is tracked per session so a future NES implementation has a correct view
-    # of the client's open documents. Nothing else consumes it yet.
-
-    async def did_open(
-        self,
-        session_id: str,
-        uri: str,
-        language_id: str,
-        version: int,
-        text: str,
-        **kwargs: object,
-    ) -> None:
-        """Record a document the client opened."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        state.documents[uri] = DocumentState(
-            uri=uri, language_id=language_id, version=version, text=text
-        )
-
-    async def did_change(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        content_changes: list[schema.TextDocumentContentChangeEvent],
-        **kwargs: object,
-    ) -> None:
-        """Apply the client's document edits to the tracked text."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        document = state.documents.get(uri)
-        if document is None:
-            return
-        document.text = apply_content_changes(document.text, content_changes)
-        document.version = version
-        document.saved = False
-
-    async def did_close(self, session_id: str, uri: str, **kwargs: object) -> None:
-        """Forget a document the client closed."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is not None:
-            state.documents.pop(uri, None)
-
-    async def did_save(self, session_id: str, uri: str, **kwargs: object) -> None:
-        """Mark a tracked document as saved."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        document = state.documents.get(uri)
-        if document is not None:
-            document.saved = True
-
-    async def did_focus(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        position: schema.Position,
-        visible_range: schema.Range,
-        **kwargs: object,
-    ) -> None:
-        """Record where the client's cursor and viewport are."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        document = state.documents.get(uri)
-        if document is None:
-            return
-        document.version = version
-        document.focus = position
-        document.visible_range = visible_range

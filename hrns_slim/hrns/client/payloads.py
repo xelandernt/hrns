@@ -81,6 +81,8 @@ def normalize_permission(
     options: list[PermissionOption],
 ) -> PermissionRequest:
     title = getattr(tool_call, "title", None) or getattr(tool_call, "kind", None) or "tool call"
+    raw_name = getattr(tool_call, "name", None)
+    name = raw_name if isinstance(raw_name, str) and raw_name else None
     raw_input = _raw_arguments(getattr(tool_call, "raw_input", None))
     detail = ""
     if raw_input is not None:
@@ -95,6 +97,7 @@ def normalize_permission(
         title=str(title),
         kind=str(getattr(tool_call, "kind", "") or ""),
         status=str(getattr(tool_call, "status", "") or ""),
+        name=name,
         options=tuple(
             {
                 "optionId": option.option_id,

@@ -176,6 +176,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 prefix = " > ".join(str(part) for part in agent_path)
                 fields = _ToolCallFields(
                     title=f"[{prefix}] {fields.title}",
+                    name=fields.name,
                     kind=fields.kind,
                     content=fields.content,
                     locations=fields.locations,
@@ -342,6 +343,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 tool_call=schema.ToolCallUpdate(
                     tool_call_id=acp_call_id,
                     title=fields.title,
+                    name=fields.name,
                     kind=fields.kind,
                     status="pending",
                     content=fields.content,

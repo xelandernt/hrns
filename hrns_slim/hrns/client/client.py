@@ -241,6 +241,9 @@ class HrnsAcpClient:
     async def close_session(self, session_id: str) -> None:
         await self.sessions.close_session(session_id)
 
+    async def set_session_title(self, session_id: str, title: str) -> str:
+        return await self.sessions.set_session_title(session_id, title)
+
     async def delete_session(self, session_id: str) -> None:
         await self.sessions.delete_session(session_id)
 
@@ -358,6 +361,11 @@ class HrnsAcpClient:
         return DeclineElicitationResponse(action="decline")
 
     async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
+        return None
+
+    async def auth_status_update(
+        self, state: str, accounts: list[Any] | None = None, **kwargs: Any
+    ) -> None:
         return None
 
     async def read_text_file(

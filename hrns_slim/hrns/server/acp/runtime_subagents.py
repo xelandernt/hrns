@@ -15,6 +15,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ToolCallPart,
 )
+from pydantic_ai_harness.shell import CommandFinishedEvent
 
 from . import updates
 from .runtime_types import _TurnState
@@ -89,8 +90,14 @@ async def stream_subagent_events(
             ),
         )
 
+    shell_exit_codes: dict[str, int | None] = {}
     async for event in events:
-        if isinstance(event, FunctionToolCallEvent):
+        if isinstance(event, CommandFinishedEvent):
+            if event.tool_call_id is not None:
+                shell_exit_codes[_child_call_key(call_id_path, event.tool_call_id)] = (
+                    event.exit_code
+                )
+        elif isinstance(event, FunctionToolCallEvent):
             call = event.part
             label = _step_label(call, agent_path)
             key = _child_call_key(call_id_path, call.tool_call_id)
@@ -105,7 +112,12 @@ async def stream_subagent_events(
             part = event.part
             key = _child_call_key(call_id_path, part.tool_call_id)
             idx = step_index.get(key)
-            failed = isinstance(part, RetryPromptPart) or key in turn.denied
+            exit_code = shell_exit_codes.pop(key, None)
+            failed = (
+                isinstance(part, RetryPromptPart)
+                or key in turn.denied
+                or exit_code not in (None, 0)
+            )
             mark = "✕" if failed else "✓"
             if idx is not None and idx < len(log):
                 label = log[idx][2:] if len(log[idx]) > 2 else part.tool_name or "tool"

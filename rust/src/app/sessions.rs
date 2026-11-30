@@ -1,10 +1,8 @@
 use std::path::PathBuf;
 
-use agent_client_protocol::v1::schema::{
-    PlanEntry, SessionConfigOption, SessionConfigOptionCategory,
-};
+use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigOptionCategory};
 
-use crate::acp::{Action, ExecutionStatus, ModelChange, SessionTarget};
+use crate::acp::{Action, ExecutionStatus, ModelChange, PlanUpdateEvent, SessionTarget};
 use crate::attachments::{MAX_PROMPT_BYTES, Prompt};
 use crate::options;
 use crate::preferences::ApprovalMode;
@@ -225,6 +223,78 @@ impl App {
             .is_ok()
     }
 
+    pub fn rename_session(&mut self, title: &str) {
+        let title = title.trim();
+        if !self.title_supported && self.agent_command("/rename").is_some() {
+            let prompt = if title.is_empty() {
+                "/rename".to_owned()
+            } else {
+                format!("/rename {title}")
+            };
+            self.send_message(prompt);
+            return;
+        }
+        if let Some(message) = self.session_rename_blocker() {
+            self.transcript.push(Role::Warning, message.into());
+            return;
+        }
+        if title.is_empty() {
+            let message = match self.session_title.as_deref() {
+                Some(current) => {
+                    format!("Current session title: \"{current}\". Use /rename <title>")
+                }
+                None => "Use /rename <title>".into(),
+            };
+            self.transcript.push(Role::Warning, message);
+            return;
+        }
+        let Some(id) = self.session.clone() else {
+            self.command_status = Some("There is no current session to rename".into());
+            return;
+        };
+        if let Err(message) = self.request_session_title(&id, title) {
+            self.transcript.push(Role::Warning, message.into());
+        }
+    }
+
+    pub(super) fn session_rename_blocker(&self) -> Option<&'static str> {
+        if !self.ready {
+            Some("Connect before renaming a session")
+        } else if !self.title_supported {
+            Some("The agent does not advertise session/set_title")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn request_session_title(&self, id: &str, title: &str) -> Result<(), &'static str> {
+        if let Some(message) = self.session_rename_blocker() {
+            return Err(message);
+        }
+        self.actions
+            .unbounded_send(Action::SetSessionTitle {
+                id: id.to_owned(),
+                title: title.to_owned(),
+            })
+            .map_err(|_| "Disconnected from the agent")
+    }
+
+    pub(super) fn session_title_result(&mut self, id: String, result: Result<String, String>) {
+        match result {
+            Ok(title) => {
+                if self.session.as_deref() == Some(&id) {
+                    self.session_title = Some(title.clone());
+                }
+                self.agents_rename_completed(&id, title);
+            }
+            Err(error) => {
+                if !self.agents_rename_failed(&id, &error) {
+                    self.transcript.push(Role::Error, error);
+                }
+            }
+        }
+    }
+
     pub fn close_session(&mut self, id: Option<String>) {
         if !self.ready {
             self.transcript
@@ -303,23 +373,36 @@ impl App {
         }
     }
 
-    pub(super) fn update_plan(&mut self, plan: Vec<PlanEntry>) {
-        if !plan.is_empty() && !self.todo_auto_opened {
-            self.todo_auto_opened = true;
-            self.todo_open = true;
-        }
-        self.plan = plan;
+    pub(super) fn reset_plans(&mut self) {
+        self.plans.clear();
+        self.plan_open = false;
+        self.plan_auto_opened = false;
+        self.plan_scroll = None;
     }
 
-    pub(super) fn show_todos(&mut self) {
-        self.todo_open = true;
-        self.todo_scroll = Some(0);
+    pub(super) fn update_plan(&mut self, update: PlanUpdateEvent) {
+        let non_empty = self.plans.apply(update);
+        if non_empty && !self.plan_auto_opened {
+            self.plan_auto_opened = true;
+            self.plan_open = true;
+        }
+        if self.plans.is_empty() {
+            self.plan_auto_opened = false;
+            if self.plan_scroll.is_none() {
+                self.plan_open = false;
+            }
+        }
+    }
+
+    pub(super) fn show_plan(&mut self) {
+        self.plan_open = true;
+        self.plan_scroll = Some(0);
     }
 
     pub fn toggle_sidebar(&mut self) {
-        if self.todo_open {
-            self.todo_open = false;
-            self.todo_scroll = None;
+        if self.plan_open {
+            self.plan_open = false;
+            self.plan_scroll = None;
             self.preferences.sidebar = false;
             self.save_preferences();
             return;
@@ -473,11 +556,15 @@ impl App {
     }
 
     pub(super) fn update_options(&mut self, options: Vec<SessionConfigOption>) {
-        if options::selected_model(&options).map(|choice| &choice.value)
-            != options::selected_model(&self.options).map(|choice| &choice.value)
-        {
+        let model_changed = options::selected_model(&options).map(|choice| &choice.value)
+            != options::selected_model(&self.options).map(|choice| &choice.value);
+        let model_config_changed = options::model_config_snapshot(&options)
+            != options::model_config_snapshot(&self.options);
+        if model_changed || model_config_changed {
             self.usage = None;
-            self.last_usage_tokens = None;
+            if model_changed {
+                self.last_usage_tokens = None;
+            }
         }
         if let Some(mode) = options::permissions_value(&options).and_then(ApprovalMode::parse) {
             self.approval_mode = mode;
@@ -485,9 +572,18 @@ impl App {
         self.options = options;
         self.refresh_completion();
         if let Some(picker) = &self.picker {
-            let last = self.picker_rows(picker).len().saturating_sub(1);
-            if let Some(picker) = &mut self.picker {
-                picker.selected = picker.selected.min(last);
+            let empty_config = matches!(
+                picker.source,
+                super::picker::Source::ModelConfig { .. }
+                    | super::picker::Source::Setting(SessionConfigOptionCategory::ThoughtLevel)
+            ) && self.picker_rows(picker).is_empty();
+            if empty_config {
+                self.picker = None;
+            } else {
+                let last = self.picker_rows(picker).len().saturating_sub(1);
+                if let Some(picker) = &mut self.picker {
+                    picker.selected = picker.selected.min(last);
+                }
             }
         }
     }
@@ -506,6 +602,10 @@ impl App {
             }
         };
         self.update_options(options);
+        // The context gauge and the cost estimate describe the model that produced them,
+        // and a model without a known context window reports no gauge to replace them.
+        self.usage = None;
+        self.usage_cost = None;
         if let ModelChange::Explicit { choose_effort } = change {
             if self.provider_model_missing() {
                 self.selected_provider = None;
@@ -515,14 +615,14 @@ impl App {
                 && self.picker.is_none()
                 && self.providers.is_none()
             {
-                self.choose_model_effort();
+                self.choose_model_followups();
             }
         }
         self.flush_queue();
     }
 
     pub(super) fn active_model_provider(&self) -> Option<&str> {
-        options::selected_model(&self.options).and_then(options::model_provider)
+        options::selected_model_provider(&self.options)
     }
 
     pub(super) fn provider_model_missing(&self) -> bool {

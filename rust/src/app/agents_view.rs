@@ -8,9 +8,12 @@ use ratatui::widgets::{
 };
 
 use super::App;
-use super::agents_actions::{DeleteDialog, DeleteProgress, SessionDialog, WorkspaceInput};
+use super::agents_actions::{
+    DeleteDialog, DeleteProgress, RenameDialog, RenameProgress, SessionDialog, WorkspaceInput,
+};
 use super::picker::{Picker, Row, SessionDetails, Source};
 use crate::acp::ExecutionStatus;
+use crate::composer::Composer;
 use crate::theme::Palette;
 
 impl App {
@@ -154,12 +157,16 @@ impl App {
                 Span::styled(action, Style::default().fg(color)),
             ])]
         };
-        let actions = if !self.delete_supported {
-            "Ctrl+N  New session"
-        } else if footer.width >= 44 {
-            "Ctrl+N  New session    Delete  Delete session"
-        } else {
-            "Ctrl+N New    Del Delete"
+        let actions = match (self.title_supported, self.delete_supported) {
+            (true, true) if footer.width >= 66 => {
+                "Ctrl+N  New session    F2  Rename session    Delete  Delete session"
+            }
+            (true, true) => "Ctrl+N New    F2 Rename    Del Delete",
+            (true, false) if footer.width >= 44 => "Ctrl+N  New session    F2  Rename session",
+            (true, false) => "Ctrl+N New    F2 Rename",
+            (false, true) if footer.width >= 44 => "Ctrl+N  New session    Delete  Delete session",
+            (false, true) => "Ctrl+N New    Del Delete",
+            (false, false) => "Ctrl+N  New session",
         };
         footer_text.insert(0, Line::from(actions).fg(palette.accent));
         frame.render_widget(Paragraph::new(footer_text), footer);
@@ -167,6 +174,7 @@ impl App {
             Some(SessionDialog::Workspace(input)) => {
                 draw_workspace_input(frame, area, input, palette)
             }
+            Some(SessionDialog::Rename(dialog)) => draw_rename_dialog(frame, area, dialog, palette),
             Some(SessionDialog::Delete(dialog)) => draw_delete_dialog(frame, area, dialog, palette),
             None => {}
         }
@@ -186,16 +194,7 @@ fn draw_workspace_input(frame: &mut Frame, area: Rect, input: &WorkspaceInput, p
         Constraint::Length(1),
     ])
     .areas(body);
-    if !field.is_empty() {
-        let (rows, (row, col)) = input.editor.display(field.width);
-        let scroll = row.saturating_sub(field.height - 1);
-        let text: Vec<_> = rows
-            .into_iter()
-            .map(|range| Line::from(&input.editor.text()[range]))
-            .collect();
-        frame.render_widget(Paragraph::new(text).scroll((scroll, 0)), field);
-        frame.set_cursor_position(Position::new(field.x + col, field.y + row - scroll));
-    }
+    draw_editor_field(frame, field, &input.editor, true);
     if !input.suggestions.is_empty() {
         let mut state = ListState::default().with_selected(Some(input.selected));
         let list = List::new(input.suggestions.iter().map(String::as_str))
@@ -211,6 +210,55 @@ fn draw_workspace_input(frame: &mut Frame, area: Rect, input: &WorkspaceInput, p
         "↑/↓  Select    Tab/Enter  Insert    Esc  Close suggestions"
     };
     frame.render_widget(Paragraph::new(hint).fg(palette.muted), footer);
+}
+
+fn draw_rename_dialog(frame: &mut Frame, area: Rect, dialog: &RenameDialog, palette: &Palette) {
+    let body = agents_dialog(frame, area, "Rename session", 7, palette);
+    if body.is_empty() {
+        return;
+    }
+    let [workspace, field, feedback, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    frame.render_widget(
+        Paragraph::new(dialog.workspace.as_str()).fg(palette.muted),
+        workspace,
+    );
+    draw_editor_field(
+        frame,
+        field,
+        &dialog.editor,
+        !matches!(dialog.progress, RenameProgress::Pending),
+    );
+    let hint = match &dialog.progress {
+        RenameProgress::Edit => "Enter  Rename    Esc  Cancel",
+        RenameProgress::Pending => "Renaming session…",
+        RenameProgress::Failed(error) => {
+            frame.render_widget(Paragraph::new(error.as_str()).fg(palette.error), feedback);
+            "Enter  Retry    Esc  Cancel"
+        }
+    };
+    frame.render_widget(Paragraph::new(hint).fg(palette.muted), footer);
+}
+
+fn draw_editor_field(frame: &mut Frame, field: Rect, editor: &Composer, show_cursor: bool) {
+    if field.is_empty() {
+        return;
+    }
+    let (rows, (row, col)) = editor.display(field.width);
+    let scroll = row.saturating_sub(field.height - 1);
+    let text: Vec<_> = rows
+        .into_iter()
+        .map(|range| Line::from(&editor.text()[range]))
+        .collect();
+    frame.render_widget(Paragraph::new(text).scroll((scroll, 0)), field);
+    if show_cursor {
+        frame.set_cursor_position(Position::new(field.x + col, field.y + row - scroll));
+    }
 }
 
 fn draw_delete_dialog(frame: &mut Frame, area: Rect, dialog: &DeleteDialog, palette: &Palette) {

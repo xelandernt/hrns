@@ -11,7 +11,6 @@ _COPILOT_URL = "https://api.githubcopilot.com"
 _COPILOT_VERSION_HEADER = "X-GitHub-Api-Version"
 _COPILOT_DEFAULT_VERSION = "2025-04-01"
 _COPILOT_EXTENDED_VERSION = "2026-08-01"
-_COPILOT_LONG_SUFFIX = "@long-context"
 _CopilotEndpoint = Literal["/chat/completions", "/responses"]
 # Codex catalog compatibility level, based on minimal_client_version in its bundled catalog.
 _CODEX_CATALOG_CLIENT_VERSION = "0.166.0"

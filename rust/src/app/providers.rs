@@ -298,21 +298,22 @@ impl App {
             return;
         }
         let category = SessionConfigOptionCategory::Model;
-        let Some(option) = self
-            .options
+        let Some(option) = options::model_option(&self.options) else {
+            return;
+        };
+        let Some(group) = options::groups(option)
             .iter()
-            .find(|option| options::matches_category(option, &category))
+            .find(|group| group.group.0.as_ref() == selected.id.as_str())
         else {
             return;
         };
-        let Some(preferred) = options::choices(option).into_iter().find(|choice| {
-            options::model_provider(choice) == Some(selected.id.as_str())
-                && choice
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("hrns/model/preferred"))
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
+        let Some(preferred) = group.options.iter().find(|choice| {
+            choice
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("hrns/model/preferred"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
         }) else {
             return;
         };

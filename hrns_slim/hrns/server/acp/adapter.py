@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Generic, Literal
 
 import acp
@@ -30,6 +31,7 @@ from .store import (
     SessionStoreError,
     SessionSummary,
     StoredSession,
+    normalize_title,
 )
 
 _logger = logging.getLogger(__name__)
@@ -73,8 +75,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self._mcp_channel = None
 
     def on_connect(self, conn: Client) -> None:
-        self._conn = conn
+        self.attach_client(conn)
         self._mcp_channel = bind_caller(conn, self._mcp_caller)
+
+    def attach_client(self, conn: Client) -> None:
+        """Adopt a client connection without the MCP-over-ACP binding.
+
+        ``bind_caller`` installs routes on the SDK's ``MessageRouter``, which an ACP v2
+        client connection does not use, so the v2 leg runs without MCP-over-ACP until
+        the bridge carries it.
+        """
+        self._conn = conn
 
     def detach(self) -> None:
         for session in self._sessions.values():
@@ -126,6 +137,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[
+            schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2
+        ]
+        | None = None,
         **kwargs: object,
     ) -> schema.NewSessionResponse:
         try:
@@ -135,12 +151,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         runtime = session._runtime
         try:
-            config_options = runtime._config_options(runtime.state)
+            response_options = runtime._config_options(runtime.state)
             meta = await runtime._session_meta()
             await self._attach(session, mcp_servers)
             return schema.NewSessionResponse(
                 session_id=session.session_id,
-                config_options=config_options,
+                config_options=response_options,
                 field_meta={**meta, "hrns/session/state": session.status()},
             )
         except BaseException:
@@ -153,6 +169,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         session_id: str,
         mcp_servers: McpServers = None,
         additional_directories: list[str] | None = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[
+            schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2
+        ]
+        | None = None,
         **kwargs: object,
     ) -> schema.LoadSessionResponse:
         try:
@@ -171,11 +192,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         if workspace != session.cwd:
             raise acp.RequestError.invalid_params({"reason": "session cwd does not match"})
         runtime = session._runtime
-        config_options = runtime._config_options(runtime.state)
+        response_options = runtime._config_options(runtime.state)
         meta = await runtime._session_meta()
         await self._attach(session, mcp_servers)
         return schema.LoadSessionResponse(
-            config_options=config_options,
+            config_options=response_options,
             field_meta={**meta, "hrns/session/state": session.status()},
         )
 
@@ -184,12 +205,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.PromptResponse:
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
-            builtin = session._runtime.match_builtin_command(prompt)
-            needs_model = builtin is None or builtin[0] == "btw"
-            if needs_model:
+            is_command = session._runtime.is_slash_command(prompt)
+            if session._runtime.requires_model_for_prompt(prompt):
                 await session._runtime._ensure_model_ready(session._runtime.state.model)
                 session._runtime.check_prompt_setup()
-            handle = await session._accept(prompt, self._conn, steer=builtin is None)
+            handle = await session._accept(prompt, self._conn, steer=not is_command)
         try:
             with _store_errors():
                 result = await handle.result()
@@ -276,6 +296,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         session_capabilities = schema.SessionCapabilities(
             close=schema.SessionCloseCapabilities(),
             fork=schema.SessionForkCapabilities(),
+            title=schema.SessionTitleCapabilities(),
         )
         if self._listable_store is not None:
             session_capabilities.list = schema.SessionListCapabilities()
@@ -304,6 +325,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self,
         cwd: str | None = None,
         cursor: str | None = None,
+        archived: Literal["exclude", "include", "only"] | str | None = None,
         **kwargs: object,
     ) -> schema.ListSessionsResponse:
         """Return one page of stored sessions and the next page's cursor."""
@@ -339,6 +361,28 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             },
         )
 
+    async def set_session_title(
+        self, session_id: str, title: str, **kwargs: object
+    ) -> schema.SetSessionTitleResponse:
+        """Persist a client-chosen title for a loaded or stored session."""
+        normalized = normalize_title(title)
+        if normalized is None:
+            raise acp.RequestError(-32602, "Title must not be empty.")
+        async with self._registration._lock:
+            with _store_errors():
+                stored = await self._session_store.load(
+                    session_id, principal=self._principal, operation="session/set_title"
+                )
+            if stored is None:
+                raise acp.RequestError.resource_not_found(session_id)
+            session = self._registration._sessions.get(session_id)
+            with _store_errors():
+                if session is not None and not session._closed:
+                    await session._runtime.set_title(normalized)
+                else:
+                    await self._session_store.save(session_id, replace(stored, title=normalized))
+        return schema.SetSessionTitleResponse(title=normalized)
+
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: object
     ) -> schema.SetSessionModeResponse | None:
@@ -365,8 +409,14 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[
+            schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2
+        ]
+        | None = None,
         **kwargs: object,
     ) -> schema.ForkSessionResponse:
         try:
@@ -380,12 +430,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         runtime = session._runtime
         try:
-            config_options = runtime._config_options(runtime.state)
+            response_options = runtime._config_options(runtime.state)
             meta = await runtime._session_meta()
             await self._attach(session, mcp_servers, replay=False)
             return schema.ForkSessionResponse(
                 session_id=session.session_id,
-                config_options=config_options,
+                config_options=response_options,
                 field_meta={**meta, "hrns/session/state": session.status()},
             )
         except BaseException:
@@ -404,10 +454,42 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         cwd: str,
         additional_directories: list[str] | None = None,
         mcp_servers: McpServers = None,
+        system_prompt: schema.SystemPrompt | None = None,
+        config_options: list[
+            schema.InitialSessionConfigOption1 | schema.InitialSessionConfigOption2
+        ]
+        | None = None,
         **kwargs: object,
     ) -> schema.ResumeSessionResponse:
         """Resuming is not implemented by this adapter; use ``session/load``."""
         raise acp.RequestError.method_not_found("session/resume")
+
+    async def archive_session(
+        self, session_id: str, **kwargs: object
+    ) -> schema.ArchiveSessionResponse:
+        raise acp.RequestError.method_not_found("session/archive")
+
+    async def unarchive_session(
+        self, session_id: str, **kwargs: object
+    ) -> schema.UnarchiveSessionResponse:
+        raise acp.RequestError.method_not_found("session/unarchive")
+
+    async def session_status(
+        self, session_id: str, **kwargs: object
+    ) -> schema.SessionStatusResponse:
+        raise acp.RequestError.method_not_found("session/status")
+
+    async def session_options(
+        self,
+        cwd: str,
+        additional_directories: list[str] | None = None,
+        session_id: str | None = None,
+        **kwargs: object,
+    ) -> schema.SessionOptionsResponse:
+        raise acp.RequestError.method_not_found("session/options")
+
+    async def auth_status(self, **kwargs: object) -> schema.AuthStatusResponse:
+        raise acp.RequestError.method_not_found("auth/status")
 
     async def authenticate(
         self, method_id: str, **kwargs: object
@@ -418,69 +500,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     async def logout(self, **kwargs: object) -> schema.LogoutResponse:
         """No authentication is configured, so there is nothing to log out of."""
         return schema.LogoutResponse()
-
-    async def did_open(
-        self,
-        session_id: str,
-        uri: str,
-        language_id: str,
-        version: int,
-        text: str,
-        **kwargs: object,
-    ) -> None:
-        session = await self._session(session_id, "document/didOpen")
-        return await session._runtime.did_open(
-            session_id=session_id,
-            uri=uri,
-            language_id=language_id,
-            version=version,
-            text=text,
-            **kwargs,
-        )
-
-    async def did_change(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        content_changes: list[schema.TextDocumentContentChangeEvent],
-        **kwargs: object,
-    ) -> None:
-        session = await self._session(session_id, "document/didChange")
-        return await session._runtime.did_change(
-            session_id=session_id,
-            uri=uri,
-            version=version,
-            content_changes=content_changes,
-            **kwargs,
-        )
-
-    async def did_close(self, session_id: str, uri: str, **kwargs: object) -> None:
-        session = await self._session(session_id, "document/didClose")
-        return await session._runtime.did_close(session_id=session_id, uri=uri, **kwargs)
-
-    async def did_save(self, session_id: str, uri: str, **kwargs: object) -> None:
-        session = await self._session(session_id, "document/didSave")
-        return await session._runtime.did_save(session_id=session_id, uri=uri, **kwargs)
-
-    async def did_focus(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        position: schema.Position,
-        visible_range: schema.Range,
-        **kwargs: object,
-    ) -> None:
-        session = await self._session(session_id, "document/didFocus")
-        return await session._runtime.did_focus(
-            session_id=session_id,
-            uri=uri,
-            version=version,
-            position=position,
-            visible_range=visible_range,
-            **kwargs,
-        )
 
     async def list_providers(self, **kwargs: object) -> schema.ListProvidersResponse:
         """Report the providers a client may route and their current non-secret routing."""
@@ -545,64 +564,14 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         await self._push_option_changes(before)
         return schema.DisableProviderResponse()
 
-    async def mcp_message(
-        self,
-        connection_id: str,
-        method: str,
-        params: dict[str, object] | None = None,
-        **kwargs: object,
-    ) -> object:
-        raise acp.RequestError.method_not_found("mcp/message")
-
     async def notify_mcp(
         self,
-        connection_id: str,
+        server_id: str,
+        request_id: str,
         method: str,
         params: dict[str, object] | None = None,
         **kwargs: object,
     ) -> None:
-        return None
-
-    async def start_nes(
-        self,
-        workspace_uri: str | None = None,
-        workspace_folders: list[schema.WorkspaceFolder] | None = None,
-        repository: schema.NesRepository | None = None,
-        **kwargs: object,
-    ) -> schema.StartNesResponse:
-        """Unsupported: this adapter has no next-edit-suggestion service."""
-        raise acp.RequestError.method_not_found("nes/start")
-
-    async def suggest_nes(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        position: schema.Position,
-        trigger_kind: Literal["automatic", "diagnostic", "manual"],
-        selection: schema.Range | None = None,
-        context: schema.NesSuggestContext | None = None,
-        **kwargs: object,
-    ) -> schema.SuggestNesResponse:
-        """Unsupported: this adapter has no next-edit-suggestion service."""
-        raise acp.RequestError.method_not_found("nes/suggest")
-
-    async def close_nes(self, session_id: str, **kwargs: object) -> schema.CloseNesResponse:
-        """Unsupported: this adapter has no next-edit-suggestion service."""
-        raise acp.RequestError.method_not_found("nes/close")
-
-    async def accept_nes(self, session_id: str, id: str, **kwargs: object) -> None:  # noqa: A002
-        """Unsupported: NES acceptance notifications are ignored."""
-        return None
-
-    async def reject_nes(
-        self,
-        session_id: str,
-        id: str,  # noqa: A002
-        reason: Literal["rejected", "ignored", "replaced", "cancelled"] | None = None,
-        **kwargs: object,
-    ) -> None:
-        """Unsupported: NES rejection notifications are ignored."""
         return None
 
     async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:

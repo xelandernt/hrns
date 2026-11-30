@@ -12,12 +12,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ClientCapabilities, ClientSessionCapabilities, CompactionCapabilities,
-    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, ElicitationCapabilities,
-    ElicitationContentValue, ElicitationFormCapabilities, FileSystemCapabilities,
-    ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    RequestPermissionResponse, SessionConfigOption, SessionId,
+    AgentCapabilities, BooleanConfigOptionCapabilities, ClientCapabilities,
+    ClientSessionCapabilities, CompactionCapabilities, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationCapabilities, ElicitationContentValue,
+    ElicitationFormCapabilities, FileSystemCapabilities, ForkSessionRequest, ForkSessionResponse,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer,
+    NewSessionRequest, PlanCapabilities, PromptRequest, RequestPermissionRequest,
+    RequestPermissionResponse, SessionConfigOption, SessionConfigOptionsCapabilities, SessionId,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -41,8 +42,9 @@ pub use tools::{ToolDisplay, status_label};
 pub use types::{
     Action, Actions, AgentCommand, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget,
     Connection, Event, Events, ExecutionState, ExecutionStatus, LoginMethod, ModelChange,
-    PermissionChoice, PermissionRequest, ProviderEdit, ProviderInfo, ProviderLoginState, Services,
-    SessionActivity, SessionConnection, SessionPage, SessionTarget, session_activity,
+    PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo,
+    ProviderLoginState, Services, SessionActivity, SessionConnection, SessionPage, SessionTarget,
+    session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -72,6 +74,7 @@ struct SessionFeatures {
     fork_supported: bool,
     close_supported: bool,
     delete_supported: bool,
+    title_supported: bool,
     provider_editor: bool,
     provider_routing: bool,
 }
@@ -338,6 +341,7 @@ async fn run_connection(
         fork_supported: caps.session_capabilities.fork.is_some(),
         close_supported: caps.session_capabilities.close.is_some(),
         delete_supported: caps.session_capabilities.delete.is_some(),
+        title_supported: caps.session_capabilities.title.is_some(),
         provider_editor,
         provider_routing: !provider_editor && caps.providers.is_some(),
     };
@@ -427,7 +431,15 @@ async fn initialize_connection(
             .read_text_file(services.client_io.reads())
             .write_text_file(services.client_io.writes()))
         .terminal(services.client_io.terminal())
-        .session(ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()))
+        .session(
+            ClientSessionCapabilities::new()
+                .compaction(CompactionCapabilities::new())
+                .config_options(
+                    SessionConfigOptionsCapabilities::new()
+                        .boolean(BooleanConfigOptionCapabilities::new()),
+                ),
+        )
+        .plan(PlanCapabilities::new())
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     connection
         .send_request(
@@ -540,6 +552,7 @@ fn emit_ready(
         fork_supported: features.fork_supported,
         close_supported: features.close_supported,
         delete_supported: features.delete_supported,
+        title_supported: features.title_supported,
         managed_sessions,
         provider_editor: features.provider_editor,
         provider_routing: features.provider_routing,

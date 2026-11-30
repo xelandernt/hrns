@@ -1,4 +1,4 @@
-"""Agent-owned todos, independent of client protocols."""
+"""Agent-owned plan, independent of client protocols."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 
 
-class TodoItem(BaseModel):
-    """One entry in an ordered todo snapshot."""
+class PlanItem(BaseModel):
+    """One entry in an ordered plan snapshot."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -26,31 +26,31 @@ class TodoItem(BaseModel):
 
 
 @dataclass
-class TodoStore:
+class PlanStore:
     """Reusable in-memory state; use a separate store for each conversation."""
 
-    items: tuple[TodoItem, ...] = ()
+    items: tuple[PlanItem, ...] = ()
 
 
 @dataclass(kw_only=True)
-class TodoUpdated(CapabilityEvent, namespace="hrns.todo", name="updated"):
+class PlanUpdated(CapabilityEvent, namespace="hrns.plan", name="updated"):
     """The complete list after a successful write, including an empty clear."""
 
-    items: tuple[TodoItem, ...]
+    items: tuple[PlanItem, ...]
 
 
 @dataclass
 class _SessionBinding:
-    store: TodoStore
+    store: PlanStore
     run_id: str | None = None
 
 
-_session_store: ContextVar[_SessionBinding | None] = ContextVar("hrns_todo_store", default=None)
+_session_store: ContextVar[_SessionBinding | None] = ContextVar("hrns_plan_store", default=None)
 
 
 @contextmanager
-def _bind_todo_store(store: TodoStore) -> Iterator[None]:
-    """Bind an ACP session's state without mutating the shared agent."""
+def bind_plan_store(store: PlanStore) -> Iterator[None]:
+    """Bind an ACP session's plan store without mutating the shared agent."""
     token = _session_store.set(_SessionBinding(store))
     try:
         yield
@@ -59,52 +59,52 @@ def _bind_todo_store(store: TodoStore) -> Iterator[None]:
 
 
 @dataclass
-class Todo(AbstractCapability[AgentDepsT]):
+class Plan(AbstractCapability[AgentDepsT]):
     """Planning tools with typed events and no model-request reminder injection.
 
     Standalone runs get fresh state unless ``store`` is supplied. The hrns ACP
-    adapter binds its session store so todos survive prompts and session loading.
+    adapter binds its session store so the plan survives prompts and session loading.
     """
 
-    store: TodoStore | None = None
-    id: str | None = "hrns.todo"
-    _resolved_store: TodoStore = field(default_factory=TodoStore, init=False, repr=False)
+    store: PlanStore | None = None
+    id: str | None = "hrns.plan"
+    _resolved_store: PlanStore = field(default_factory=PlanStore, init=False, repr=False)
 
-    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Todo[AgentDepsT]:
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> Plan[AgentDepsT]:
         clone = replace(self)
         binding = _session_store.get()
         if binding is not None and binding.run_id in (None, ctx.run_id):
             binding.run_id = ctx.run_id
             clone._resolved_store = binding.store
         else:
-            clone._resolved_store = self.store or TodoStore()
+            clone._resolved_store = self.store or PlanStore()
         return clone
 
     def get_instructions(self) -> str:
         return (
-            "For multi-step work, use write_todos to maintain an ordered todo list. "
+            "For multi-step work, use write_plan to maintain an ordered plan. "
             "Send the complete list on each write, preserving completed steps. "
             "Mark the current step in_progress and finished steps completed. "
-            "Use read_todos to inspect the current list. Write an empty list to clear it. "
-            "Skip todos for trivial tasks."
+            "Use read_plan to inspect the current plan. Write an empty list to clear it. "
+            "Skip planning for trivial tasks."
         )
 
     def get_toolset(self) -> FunctionToolset[AgentDepsT]:
-        tools = FunctionToolset[AgentDepsT](id="hrns.todo")
+        tools = FunctionToolset[AgentDepsT](id="hrns.plan")
 
         @tools.tool_plain
-        async def read_todos() -> tuple[TodoItem, ...]:
-            """Read the current ordered todo list."""
+        async def read_plan() -> tuple[PlanItem, ...]:
+            """Read the current ordered plan."""
             return self._resolved_store.items
 
         @tools.tool
-        async def write_todos(
-            ctx: RunContext[AgentDepsT], items: list[TodoItem]
-        ) -> tuple[TodoItem, ...]:
-            """Replace the complete todo list. An empty list clears it."""
+        async def write_plan(
+            ctx: RunContext[AgentDepsT], items: list[PlanItem]
+        ) -> tuple[PlanItem, ...]:
+            """Replace the complete plan. An empty list clears it."""
             snapshot = tuple(items)
             self._resolved_store.items = snapshot
-            await ctx.emit(TodoUpdated(items=snapshot))
+            await ctx.emit(PlanUpdated(items=snapshot))
             return snapshot
 
         return tools

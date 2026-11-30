@@ -117,6 +117,16 @@ impl SessionRunner<'_> {
         } else {
             format!("{operation} {}", display.subject)
         };
+        if let Some(prefix) = request
+            .tool_call
+            .fields
+            .title
+            .as_deref()
+            .and_then(leading_bracket_prefix)
+            && !title.contains(prefix)
+        {
+            title = format!("{prefix} {title}");
+        }
         title.retain(|ch| !ch.is_control());
         display.prepare_detail();
         self.send_event(Event::Permission(PermissionRequest {
@@ -377,4 +387,10 @@ impl SessionRunner<'_> {
             responder.respond_with_error(Error::method_not_found())
         }
     }
+}
+
+fn leading_bracket_prefix(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix('[')?;
+    let end = rest.find("] ")?;
+    (end > 0).then_some(&title[..=end + 1])
 }

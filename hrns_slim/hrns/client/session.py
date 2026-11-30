@@ -85,6 +85,9 @@ class SessionProxy:
         await self.client.set_mode(self.session_id, mode_id)
         self.current_mode_id = mode_id
 
+    async def set_title(self, title: str) -> str:
+        return await self.client.set_session_title(self.session_id, title)
+
     async def close(self) -> None:
         await self.client.close_session(self.session_id)
 
@@ -250,6 +253,16 @@ class SessionLifecycle:
         except RequestError as exc:
             raise HrnsClientError(describe_rpc_error("session/close", exc)) from exc
         client.turns.forget_session(session_id)
+
+    async def set_session_title(self, session_id: str, title: str) -> str:
+        client = self.client
+        if not self.has_capability("title"):
+            raise ProtocolError("This agent does not advertise session/set_title.")
+        try:
+            response = await client.connection.set_session_title(session_id=session_id, title=title)
+        except RequestError as exc:
+            raise HrnsClientError(describe_rpc_error("session/set_title", exc)) from exc
+        return response.title
 
     async def delete_session(self, session_id: str) -> None:
         client = self.client

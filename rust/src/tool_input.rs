@@ -125,13 +125,18 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             for change in changes {
                 let write = text(change, "kind") == Some("write");
                 let path = text(change, "path").unwrap_or("Unknown path");
-                let title = if write { "Write" } else { "Edit" };
-                detail.push(DetailBlock::Subheading(format!("{title} {path}")));
                 let meta = fields(change, &[("expected_hash", "Expected hash")]);
-                if !meta.is_empty() {
+                if !has_diff {
+                    let title = if write { "Write" } else { "Edit" };
+                    detail.push(DetailBlock::Subheading(format!("{title} {path}")));
+                    if !meta.is_empty() {
+                        detail.push(DetailBlock::Text(meta));
+                    }
+                    append_file_input(&mut detail, path, change, write);
+                } else if !meta.is_empty() {
+                    detail.push(DetailBlock::Subheading(path.to_owned()));
                     detail.push(DetailBlock::Text(meta));
                 }
-                append_file_input(&mut detail, path, change, write);
             }
             let first_path = changes.first().and_then(|change| text(change, "path"));
             let count = count_label(changes.len(), "file change", "file changes");
@@ -261,8 +266,8 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                 first.map_or_else(|| count.clone(), |header| format!("{count} · {header}"));
             ("Ask", summary, text_block(detail))
         }
-        "read_todos" => ("Read", "todos".into(), Vec::new()),
-        "write_todos" => {
+        "read_plan" => ("Read", "plan".into(), Vec::new()),
+        "write_plan" => {
             let items = input.get("items")?.as_array()?;
             let mut detail = String::new();
             for item in items {
@@ -279,9 +284,9 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                 );
             }
             let summary = if items.is_empty() {
-                "todos · clear list".into()
+                "plan · clear".into()
             } else {
-                count_label(items.len(), "todo", "todos")
+                format!("plan · {}", count_label(items.len(), "step", "steps"))
             };
             ("Update", summary, text_block(detail))
         }

@@ -296,7 +296,7 @@ The data classes are the vocabulary both share:
 
 | Type                 | Fields                                            | Meaning                                                                                       |
 |----------------------|---------------------------------------------------|-----------------------------------------------------------------------------------------------|
-| `ModelChoice`        | `model_id`, `provider_id`, `name`                 | One value of the `model` option. `provider_id` is required and reported as `_meta.providerId` |
+| `ModelChoice`        | `model_id`, `provider_id`, `name`                 | One value of the `model` option. `provider_id` is required and groups choices via `SessionConfigSelectGroup` |
 | `ResolvedModel`      | `model`, `settings`                               | The model for one turn, plus settings it requires                                             |
 | `ProviderDescriptor` | `provider_id`, `supported`, `required`, `current` | One provider as `providers/list` reports it; `current=None` means the client disabled it      |
 | `ProviderConfig`     | `route`, `headers`                                | What a client configured for one provider; `headers` may hold secrets                         |

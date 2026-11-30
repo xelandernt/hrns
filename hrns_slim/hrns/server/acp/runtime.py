@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Sequence
+from dataclasses import replace
 from decimal import Decimal
 from inspect import isawaitable
 from typing import Generic
@@ -51,36 +52,36 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.output import OutputDataT, OutputSpec
 from pydantic_ai.run import AgentRunResultEvent
-from pydantic_ai.settings import merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import resolve_context_window
+from pydantic_ai_harness.shell import CommandFinishedEvent
 
 from hrns.server.capabilities import (
+    CompactionCancelled,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
     CompactionSummaryChunkEvent,
+    PlanStore,
+    PlanUpdated,
     SubAgentModelContext,
-    TodoStore,
-    TodoUpdated,
     bind_invoked_skills,
+    bind_plan_store,
     bind_subagent_deferred_handler,
     bind_subagent_event_handler,
     bind_subagent_model_context,
     find_skills,
     find_subagents,
 )
-from hrns.server.capabilities.compaction import COMPACTION_META_KEY, _compaction_meta
-from hrns.server.capabilities.todo import _bind_todo_store
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
 from .interactions import Interactions
-from .models import ModelResolver
+from .models import ModelResolver, merge_settings
 from .permission import (
     DEFAULT_PERMISSION_MODES,
     PermissionPolicy,
@@ -110,6 +111,8 @@ from .runtime_types import (
     _finish_reason_to_stop_reason,
     _last_response,
     _LiveUsage,
+    _shell_tool_result,
+    _ShellOutcome,
     _to_acp_usage,
     _ToolCallFields,
     _TurnCancelled,
@@ -145,6 +148,7 @@ __all__ = [
 ]
 
 _logger = logging.getLogger(__name__)
+_DEFAULT_PLAN_ID = "plan"
 
 
 class SessionRuntime(
@@ -210,15 +214,20 @@ class SessionRuntime(
         #: The session title the attached client has been told (explicit or derived).
         self._title: str | None = None
         #: The last usage gauge sent, so a turn that changes nothing does not repeat it.
-        self._usage_update: schema.UsageUpdate | schema.SessionInfoUpdate | None = None
-        self._reasoning_tokens: int | None = None
+        self._usage_update: schema.UsageUpdate | None = None
 
     def _supports_compaction_updates(self) -> bool:
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.compaction is not None
 
+    def _supports_plan_updates(self) -> bool:
+        caps = self._client_capabilities
+        return caps is not None and caps.plan is not None
+
     def _replayable_update(self, update: SessionUpdate) -> SessionUpdate | None:
-        """Translate persisted compaction updates for clients without compaction support."""
+        """Translate or gate persisted updates for the attached client's capabilities."""
+        if isinstance(update, (schema.AgentPlanContentUpdate, schema.AgentPlanRemovedUpdate)):
+            return update if self._supports_plan_updates() else None
         if self._supports_compaction_updates():
             return update
         if isinstance(update, schema.SessionUpdateCompactionSummaryChunk):
@@ -229,7 +238,7 @@ class SessionRuntime(
                 return updates.update_agent_message_text(f"[Compaction failed: {error}]")
             if update.status != "completed":
                 return None
-            meta = (update.field_meta or {}).get(COMPACTION_META_KEY)
+            meta = (update.field_meta or {}).get(updates.COMPACTION_META_KEY)
             meta_dict = meta if isinstance(meta, dict) else {}
             mode = "auto" if meta_dict.get("mode") == "auto" else "manual"
             tokens_before = meta_dict.get("tokens_before")
@@ -278,7 +287,7 @@ class SessionRuntime(
             model=stored.model,
             setting_selections=dict(stored.setting_selections),
             permission_mode=stored.permission_mode,
-            todos=TodoStore(items=stored.todos),
+            plan=PlanStore(items=stored.plan),
             invoked_skills=set(stored.skills),
             title=stored.title,
         )
@@ -300,7 +309,7 @@ class SessionRuntime(
             model=state.model,
             setting_selections=dict(state.setting_selections),
             permission_mode=state.permission_mode,
-            todos=state.todos.items,
+            plan=state.plan.items,
             skills=tuple(sorted(state.invoked_skills)),
             title=state.title,
         )
@@ -366,7 +375,6 @@ class SessionRuntime(
         reconnect = self._conn is None
         if reconnect:
             self._attachment_generation += 1
-            self._reasoning_tokens = None
             self._usage_update = None
         self._conn = conn
         self._mcp_caller = caller
@@ -434,7 +442,7 @@ class SessionRuntime(
                 if commands:
                     post_replay.append(
                         updates.update_available_commands(
-                            [command.to_acp() for command in commands]
+                            [updates.available_command(command) for command in commands]
                         )
                     )
                 if self._title is not None:
@@ -476,7 +484,6 @@ class SessionRuntime(
         self._client_capabilities = None
         self._outbox = None
         self.attachment_toolsets = ()
-        self.state.documents.clear()
         delivery, self._delivery = self._delivery, None
         if delivery is not None and delivery is not asyncio.current_task():
             delivery.cancel()
@@ -504,7 +511,7 @@ class SessionRuntime(
         spent: Decimal | None = None,
     ) -> None:
         """Publish an estimated context-usage gauge immediately after compaction."""
-        resolved = self._resolve_run_model(state.model)
+        resolved = self._resolve_run_model(state)
         model = resolved.model if resolved is not None else self._agent.model
         size = _context_window(model)
         if size is None and model is not None:
@@ -517,7 +524,6 @@ class SessionRuntime(
             used=max(used_tokens, 0),
             size=size,
             cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
-            field_meta={"hrns/usage/estimated_cost": True} if amount is not None else None,
         )
         if update == self._usage_update:
             return
@@ -538,8 +544,6 @@ class SessionRuntime(
         builtin = self.match_builtin_command(prompt)
         if builtin is not None:
             try:
-                if builtin[0] == "rename":
-                    return await self._handle_rename_command(self.state, prompt, builtin[1])
                 if builtin[0] == "btw":
                     return await self._handle_btw_command(self.state, prompt, builtin[1])
             except (asyncio.CancelledError, _TurnCancelled):
@@ -605,12 +609,10 @@ class SessionRuntime(
 
         steering = Hooks[AgentDepsT](before_node_run=inject_steering)
         try:
-            skills = await self._resolve_skills(prompt)
-            requested_subagents = self._resolve_subagents(prompt)
-            await self._record_user_blocks(turn, prompt)
-            matched_command = self._find_slash_command(prompt)
-            if matched_command is not None and matched_command[0].handler is not None:
+            matched_command = self.match_handled_command(prompt)
+            if matched_command is not None:
                 command, arguments = matched_command
+                await self._record_user_blocks(turn, prompt)
                 handled_response, rewritten_text = await self._dispatch_slash_command(
                     state, turn, command, arguments
                 )
@@ -618,6 +620,16 @@ class SessionRuntime(
                     return handled_response
                 if rewritten_text is not None:
                     user_content = [rewritten_text]
+                # A command that declared ``requires_model=False`` skipped model validation at
+                # admission; validate setup now before announcing skills or starting the agent.
+                await self._ensure_model_ready(state.model)
+                self.check_prompt_setup()
+                skills = await self._resolve_skills(prompt)
+                requested_subagents = self._resolve_subagents(prompt)
+            else:
+                skills = await self._resolve_skills(prompt)
+                requested_subagents = self._resolve_subagents(prompt)
+                await self._record_user_blocks(turn, prompt)
             run_input = await self._with_skill_instructions(state, user_content, skills)
             run_input = self._with_subagent_requests(run_input, requested_subagents)
             await self._announce_skills(turn, skills)
@@ -645,7 +657,7 @@ class SessionRuntime(
                 result = None
                 native_run_id = uuid4().hex
                 await self._ensure_model_ready(state.model)
-                resolved_model = self._resolve_run_model(state.model)
+                resolved_model = self._resolve_run_model(state)
                 raw_agent_settings = (
                     self._agent.model_settings if isinstance(self._agent, Agent) else None
                 )
@@ -661,9 +673,9 @@ class SessionRuntime(
                         current_model_id=state.model,
                         current_setting_selections=state.setting_selections,
                         base_model_settings=agent_base_settings,
-                        resolved_model_settings=lambda: merge_model_settings(
+                        resolved_model_settings=lambda: merge_settings(
                             agent_base_settings,
-                            merge_model_settings(
+                            merge_settings(
                                 resolved_base_settings,
                                 self._resolver_settings(state),
                             ),
@@ -673,7 +685,7 @@ class SessionRuntime(
                     else None
                 )
                 with (
-                    _bind_todo_store(state.todos),
+                    bind_plan_store(state.plan),
                     bind_invoked_skills(state.invoked_skills),
                     bind_subagent_event_handler(handle_subagent_stream),
                     bind_subagent_deferred_handler(handle_subagent_deferred),
@@ -771,11 +783,15 @@ class SessionRuntime(
                 await self._fail_outstanding_tool_calls(
                     turn, record=True, raw_output=INTERRUPTED_TOOL_RETURN_CONTENT
                 )
+                await self._finish_outstanding_compactions(turn, status="cancelled", record=True)
                 state.history = history
                 await self._commit_turn(state, turn)
             raise
         except (ModelConnectionError, UsageLimitExceeded) as exc:
             await self._fail_outstanding_tool_calls(turn, record=True)
+            await self._finish_outstanding_compactions(
+                turn, status="failed", error=str(exc) or type(exc).__name__, record=True
+            )
             if captured:
                 earlier_runs = {message.run_id for message in history}
                 for message in captured:
@@ -798,11 +814,14 @@ class SessionRuntime(
                 if captured:
                     history = _committable_history(captured, turn.started)
                 stop_reason = _usage_limit_stop_reason(exc)
-        except Exception:
+        except Exception as exc:
             if self.observer is not None:
                 self.observer.interrupted(captured)
             await self._fail_outstanding_tool_calls(turn)
-            await self._persist_interrupted_todos(state, turn)
+            await self._finish_outstanding_compactions(
+                turn, status="failed", error=str(exc) or type(exc).__name__
+            )
+            await self._persist_interrupted_plan(state, turn)
             raise
 
         if usage.cost is not None:
@@ -827,6 +846,18 @@ class SessionRuntime(
             await save
             raise
 
+    async def set_title(self, title: str) -> None:
+        """Persist an explicit session title and notify the attached client."""
+        state = self.state
+        async with self._persist_lock:
+            await self._session_store.save(
+                state.session_id, replace(self._snapshot(state), title=title)
+            )
+            state.title = title
+        if self._title != title:
+            self._title = title
+            await self._deliver_update(schema.SessionInfoUpdate(title=title))
+
     async def _announce_title(self, state: SessionState[AgentDepsT]) -> None:
         """Name the session from its explicit title or first user text, matching ``session/list``.
 
@@ -841,11 +872,15 @@ class SessionRuntime(
         self._title = title
         await self._deliver_update(schema.SessionInfoUpdate(title=title))
 
-    async def _persist_interrupted_todos(
+    async def _persist_interrupted_plan(
         self, state: SessionState[AgentDepsT], turn: _TurnState
     ) -> None:
-        """Retain published todo changes even when the turn does not commit history."""
-        plans = [update for update in turn.updates if isinstance(update, schema.AgentPlanUpdate)]
+        """Retain published plan changes even when the turn does not commit history."""
+        plans = [
+            update
+            for update in turn.updates
+            if isinstance(update, (schema.AgentPlanContentUpdate, schema.AgentPlanRemovedUpdate))
+        ]
         if plans:
             state.transcript.append(plans[-1])
             self.live_updates = []
@@ -863,6 +898,25 @@ class SessionRuntime(
             with contextlib.suppress(Exception):
                 await self._deliver_update(update)
 
+    async def _finish_outstanding_compactions(
+        self,
+        turn: _TurnState,
+        *,
+        status: updates.CompactionStatus,
+        error: str | None = None,
+        record: bool = False,
+    ) -> None:
+        """Close any ``in_progress`` compaction entities that lost their terminal event."""
+        for compaction_id, meta in list(turn.active_compactions.items()):
+            turn.active_compactions.pop(compaction_id, None)
+            update = updates.update_compaction(compaction_id, status, error=error, meta=meta)
+            if record:
+                turn.updates.append(update)
+            translated = self._replayable_update(update)
+            if translated is not None:
+                with contextlib.suppress(Exception):
+                    await self._deliver_update(translated)
+
     async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None:
         turn.updates.append(update)
         translated = self._replayable_update(update)
@@ -878,42 +932,24 @@ class SessionRuntime(
     ) -> None:
         """Publish context usage and estimated session cost when available.
 
-        ACP usage updates require a context size. A session info update carries
-        the estimate when the model has no known context window. During a turn,
-        ``spent`` includes the committed session cost and completed requests in the run.
+        An ACP usage update needs a context size, so a model with no known context
+        window reports no gauge at all. During a turn, ``spent`` includes the
+        committed session cost and completed requests in the run.
         """
         if response is None:
             return
-        reported_reasoning = response.usage.details.get("reasoning_tokens")
-        reasoning_tokens = (
-            reported_reasoning if reported_reasoning and reported_reasoning > 0 else None
-        )
-        if reasoning_tokens != self._reasoning_tokens:
-            self._reasoning_tokens = reasoning_tokens
-            await self._deliver_update(
-                schema.SessionInfoUpdate(
-                    field_meta={"hrns/usage/reasoning_tokens": reasoning_tokens}
-                )
-            )
-        resolved = self._resolve_run_model(state.model)
+        resolved = self._resolve_run_model(state)
         size = _context_window(resolved.model if resolved is not None else self._agent.model)
         used = _context_tokens(response)
+        if size is None or used <= 0:
+            return
         total = state.cost if spent is None else spent
         amount = float(total) if total is not None else None
-        update: schema.UsageUpdate | schema.SessionInfoUpdate
-        if size is not None and used > 0:
-            update = schema.UsageUpdate(
-                used=used,
-                size=size,
-                cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
-                field_meta={"hrns/usage/estimated_cost": True} if amount is not None else None,
-            )
-        else:
-            if amount is None and self._usage_update is None:
-                return
-            update = schema.SessionInfoUpdate(
-                field_meta={"hrns/usage/cost_without_context": amount}
-            )
+        update = schema.UsageUpdate(
+            used=used,
+            size=size,
+            cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
+        )
         if update == self._usage_update:
             return
         self._usage_update = update
@@ -955,6 +991,7 @@ class SessionRuntime(
         )
         return _ToolCallFields(
             title=presentation.title or call.tool_name,
+            name=call.tool_name,
             kind=presentation.kind or default_kind,
             content=list(presentation.content) or None,
             locations=list(presentation.locations) or None,
@@ -962,18 +999,16 @@ class SessionRuntime(
 
     async def _emit_event(self, turn: _TurnState, event: AgentStreamEvent) -> None:
         if isinstance(event, CompactionStarted):
+            meta = updates.compaction_meta(
+                mode=event.mode,
+                tokens_before=event.tokens_before,
+                messages_before=event.messages_before,
+                focus=event.focus,
+            )
+            turn.active_compactions[event.compaction_id] = meta
             await self._send_update(
                 turn,
-                updates.update_compaction(
-                    event.compaction_id,
-                    "in_progress",
-                    meta=_compaction_meta(
-                        mode=event.mode,
-                        tokens_before=event.tokens_before,
-                        messages_before=event.messages_before,
-                        focus=event.focus,
-                    ),
-                ),
+                updates.update_compaction(event.compaction_id, "in_progress", meta=meta),
             )
         elif isinstance(event, CompactionSummaryChunkEvent):
             await self._send_update(
@@ -981,13 +1016,18 @@ class SessionRuntime(
                 updates.update_compaction_summary_chunk(event.compaction_id, event.delta),
             )
         elif isinstance(event, CompactionCompleted):
+            turn.active_compactions.pop(event.compaction_id, None)
+            state = self.state
+            spent = state.cost
+            if event.cost is not None:
+                spent = (spent or Decimal(0)) + event.cost
             await self._send_update(
                 turn,
                 updates.update_compaction(
                     event.compaction_id,
                     "completed",
                     summary=event.summary,
-                    meta=_compaction_meta(
+                    meta=updates.compaction_meta(
                         mode=event.mode,
                         tokens_before=event.tokens_before,
                         tokens_after=event.tokens_after,
@@ -997,30 +1037,60 @@ class SessionRuntime(
                     ),
                 ),
             )
-            await self._emit_context_usage_estimate(self.state, used_tokens=event.tokens_after)
+            await self._emit_context_usage_estimate(
+                state, used_tokens=event.tokens_after, spent=spent
+            )
         elif isinstance(event, CompactionFailed):
+            turn.active_compactions.pop(event.compaction_id, None)
             await self._send_update(
                 turn,
                 updates.update_compaction(
                     event.compaction_id,
                     "failed",
                     error=event.error,
-                    meta=_compaction_meta(mode=event.mode),
+                    meta=updates.compaction_meta(
+                        mode=event.mode,
+                        tokens_before=event.tokens_before,
+                        messages_before=event.messages_before,
+                        focus=event.focus,
+                    ),
                 ),
             )
-        elif isinstance(event, TodoUpdated):
+        elif isinstance(event, CompactionCancelled):
+            turn.active_compactions.pop(event.compaction_id, None)
             await self._send_update(
                 turn,
-                schema.AgentPlanUpdate(
-                    session_update="plan",
-                    entries=[
+                updates.update_compaction(
+                    event.compaction_id,
+                    "cancelled",
+                    meta=updates.compaction_meta(
+                        mode=event.mode,
+                        tokens_before=event.tokens_before,
+                        messages_before=event.messages_before,
+                        focus=event.focus,
+                    ),
+                ),
+            )
+        elif isinstance(event, PlanUpdated):
+            plan_update: SessionUpdate = (
+                updates.update_plan_items(
+                    _DEFAULT_PLAN_ID,
+                    [
                         schema.PlanEntry(
                             content=item.content, priority=item.priority, status=item.status
                         )
                         for item in event.items
                     ],
-                ),
+                )
+                if event.items
+                else updates.update_plan_removed(_DEFAULT_PLAN_ID)
             )
+            await self._send_update(turn, plan_update)
+        elif isinstance(event, CommandFinishedEvent):
+            if event.tool_call_id is not None:
+                turn.shell_outcomes[event.tool_call_id] = _ShellOutcome(
+                    pid=event.pid, exit_code=event.exit_code
+                )
         elif isinstance(event, PartStartEvent):
             part = event.part
             if isinstance(part, TextPart) and part.content:
@@ -1048,6 +1118,7 @@ class SessionRuntime(
                 updates.start_tool_call(
                     tool_call_id=call.tool_call_id,
                     title=fields.title,
+                    name=fields.name,
                     kind=fields.kind,
                     status=status,
                     content=fields.content,
@@ -1057,14 +1128,20 @@ class SessionRuntime(
             )
         elif isinstance(event, FunctionToolResultEvent):
             part = event.part
+            shell_outcome = turn.shell_outcomes.pop(part.tool_call_id, None)
+            content: list[updates.ToolCallContent] | None = None
+            meta: dict[str, object] | None = None
             if isinstance(part, RetryPromptPart):
                 status, raw_output = "failed", part.model_response()
             elif part.tool_call_id in turn.denied:
                 status, raw_output = "failed", part.content
+            elif shell_outcome is not None:
+                raw_output = part.content
+                status, content, meta = _shell_tool_result(shell_outcome, raw_output)
             else:
                 status, raw_output = "completed", part.content
+                content = final_subagent_content(turn, part.tool_call_id, raw_output)
             turn.resulted.add(part.tool_call_id)
-            content = final_subagent_content(turn, part.tool_call_id, raw_output)
             await self._send_update(
                 turn,
                 updates.update_tool_call(
@@ -1076,5 +1153,6 @@ class SessionRuntime(
                         if part.tool_name == "shell" and isinstance(raw_output, str)
                         else bounded_jsonable(raw_output)
                     ),
+                    meta=meta,
                 ),
             )

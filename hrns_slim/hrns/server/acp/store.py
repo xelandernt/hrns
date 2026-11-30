@@ -11,7 +11,7 @@ from acp import schema
 from pydantic_ai.messages import ModelMessage
 
 from hrns.server._types import PrincipalT
-from hrns.server.capabilities import TodoItem
+from hrns.server.capabilities import PlanItem
 from hrns.shared.config import PermissionMode
 
 from .session import SessionUpdate
@@ -25,12 +25,8 @@ SessionAccess: TypeAlias = Literal[
     "session/cancel",
     "session/close",
     "session/delete",
+    "session/set_title",
     "session/set_config_option",
-    "document/didOpen",
-    "document/didChange",
-    "document/didClose",
-    "document/didSave",
-    "document/didFocus",
     "ag-ui/snapshot",
     "ag-ui/events",
 ]
@@ -49,7 +45,7 @@ class StoredSession:
     setting_selections: dict[str, str] = field(default_factory=dict[str, str])
     #: Server-owned permission mode; revalidated against the live allowed modes on load.
     permission_mode: PermissionMode = "ask"
-    todos: tuple[TodoItem, ...] = ()
+    plan: tuple[PlanItem, ...] = ()
     #: Skill ids a person invoked in this session, so ``session/load`` restores them.
     skills: tuple[str, ...] = ()
     #: Explicit user-set session title, taking precedence over ``title_from_updates``.

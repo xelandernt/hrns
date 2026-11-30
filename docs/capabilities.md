@@ -10,7 +10,7 @@ approval handling.
 | [ApplyChanges](#apply_changes) | `hrns.server.capabilities.changes.ApplyChanges` | Batched file writes and edits; included in `Coder` |
 | [Compaction](#compaction) | `hrns.server.capabilities.Compaction` | Automatic tiered compaction and manual `/compact [focus]` over ACP |
 | [SlashCommands](#slash-commands) | `hrns.server.capabilities.SlashCommands` | Declare capability-owned ACP slash commands (`available_commands_update`) |
-| [Todo](#todo) | `hrns.server.capabilities.Todo` | Task lists and `TodoUpdated` events |
+| [Plan](#plan) | `hrns.server.capabilities.Plan` | Ordered plans and `PlanUpdated` events |
 | [Skills](#skills) | `hrns.server.capabilities.Skills` | Skill discovery, a host catalog, and `$name` invocation |
 | [AskUser](#ask-user) | `hrns.server.capabilities.AskUser` | Questions delivered through ACP form elicitation |
 | [Approval](#approval) | `hrns.server.approvals.require_approval` | Tool approval policy |
@@ -159,29 +159,30 @@ The decision covers every file in the batch.
 The capability itself is `hrns.server.capabilities.changes.ApplyChanges` if you compose your own
 coder; `Coder` is the supported way to get it.
 
-## Todo
+## Plan
 
 ```python
-from hrns.server.capabilities import Coder, Todo
+from hrns.server.capabilities import Coder, Plan
 
-agent = Agent(..., capabilities=[Coder(), Todo()])
+agent = Agent(..., capabilities=[Coder(), Plan()])
 ```
 
-`Todo` adds two tools:
+`Plan` adds two tools:
 
 | Tool | Returns | Notes |
 | --- | --- | --- |
-| `read_todos` | `tuple[TodoItem, ...]` | The current ordered list |
-| `write_todos` | `tuple[TodoItem, ...]` | Replaces the complete list; an empty list clears it |
+| `read_plan` | `tuple[PlanItem, ...]` | The current ordered plan |
+| `write_plan` | `tuple[PlanItem, ...]` | Replaces the complete plan; an empty list clears it |
 
-A `TodoItem` is `{content, priority: "high" | "medium" | "low", status: "pending" |
-"in_progress" | "completed"}`. Every successful write emits a `TodoUpdated` capability
-event (`namespace="hrns.todo"`, `name="updated"`) carrying the full snapshot, including an
-empty one when the list is cleared.
+A `PlanItem` is `{content, priority: "high" | "medium" | "low", status: "pending" |
+"in_progress" | "completed"}`. Every successful write emits a `PlanUpdated` capability
+event (`namespace="hrns.plan"`, `name="updated"`) carrying the full snapshot, including an
+empty one when the plan is cleared.
 
-State is a `TodoStore`. A standalone run gets a fresh one each turn unless you pass
-`store=`; the ACP adapter binds its own per-session store, so todos survive prompts and
-`session/load`, and each session receives its own ACP plan updates.
+State is a `PlanStore`. A standalone run gets a fresh one each turn unless you pass
+`store=`; the ACP adapter binds its own per-session store via `bind_plan_store`, so the
+plan survives prompts and `session/load`, and each session receives ACP `plan_update` /
+`plan_removed` updates when the client advertises `clientCapabilities.plan`.
 
 ## Skills
 
@@ -274,8 +275,8 @@ READ_ONLY_TOOLS = frozenset(
         "read_file",
         "list_files",
         "grep",
-        "read_todos",
-        "write_todos",
+        "read_plan",
+        "write_plan",
         "ask_user_question",
         "load_capability",
         "search_tools",
@@ -324,7 +325,7 @@ session runtime. See `examples/fastapi_app.py` for a complete custom command exa
 ## Default agent composition
 
 `build_agent` composes `LocalWorkspace(cwd)`, `Coder(sub_agents=False)`,
-`ToolOutputLimits(...)`, `Compaction()`, `Todo()`, `AskUser()`,
+`ToolOutputLimits(...)`, `Compaction()`, `Plan()`, `AskUser()`,
 `Skills.from_settings(...)` (when a library exists), and `require_approval()` (unless
 `approval=False`) in that order. `LocalWorkspace` roots the tools at `cwd`. `Coder`
 supplies the coding tools, including `apply_changes`, with delegation disabled.

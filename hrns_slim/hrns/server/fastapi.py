@@ -13,6 +13,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from starlette.requests import HTTPConnection
 
 from ._types import PrincipalT
+from .acp.negotiation import AcpProtocolRouter
+from .acp.v2_bridge import bridge_factory
 
 if TYPE_CHECKING:
     from .acp.host import AcpServer
@@ -42,14 +44,8 @@ async def _acp_streams(
     local_reader, local_writer = await asyncio.open_connection(sock=local, limit=_ACP_MESSAGE_LIMIT)
     remote_reader, remote_writer = await asyncio.open_connection(sock=remote)
 
-    task = asyncio.create_task(
-        acp.run_agent(
-            agent,
-            input_stream=remote_writer,
-            output_stream=remote_reader,
-            use_unstable_protocol=True,
-        )
-    )
+    router = AcpProtocolRouter(agent, bridge_factory(agent))
+    task = asyncio.create_task(router.run(input_stream=remote_writer, output_stream=remote_reader))
     try:
         yield local_reader, local_writer
     finally:

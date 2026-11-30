@@ -266,7 +266,15 @@ highlighted slash commands share the theme's system, warning, or error color
 according to severity. The rest of the body uses the normal text color.
 
 ACP tool calls are keyed by `tool_call_id`, merged from start and progress updates, and
-shown as compact rows with status markers and disclosure arrows. Click a tool
+shown as compact rows with status markers and disclosure arrows. The server populates
+ACP's `ToolCall.name` (`name=call.tool_name`) on every `tool_call` start and
+`session/request_permission` payload alongside a human-readable `title`, `kind`,
+`locations`, and `diff` content (including `apply_changes` batches and capability tools).
+For `shell` calls, the server consumes `CommandFinishedEvent` to mark non-zero exits
+`status="failed"`, strip the supervisor handle trailer into clean text `content`, and
+attach `_meta["hrns/shell/exit_code"]`; the Rust TUI matches built-in renderers against
+`name` (falling back to `title` for third-party ACP agents) and relies on the server's
+status and metadata rather than parsing raw output text. Click a tool
 header to expand or collapse its output. `Ctrl-O` toggles details in bulk for
 the current transcript. New tool calls start collapsed. Shell, read, list,
 search, and failed calls show up to two output rows and an indicator when
@@ -367,9 +375,13 @@ change visibility for the current session. `/details always-on` and
 `/details always-off` save the client default in the TUI state. The initial
 default is on. Bare `/details` opens a picker for the four visibility options.
 
-ACP plan snapshots populate the Todos panel with completion counts, item
-status and priority. The first nonempty snapshot for a session opens Todos.
-`/todo` focuses it for scrolling, and narrow layouts render it as a drawer.
+ACP `plan_update` (`items` and `markdown`, with optional `path`) and `plan_removed`
+notifications populate the Plan panel. Plans are tracked by `planId`, displaying
+the most recently updated non-empty plan with completion counts, item status and
+priority for checklists or formatted Markdown (with `path` in the header when set)
+for Markdown plans. The first non-empty plan update for a session opens the Plan
+panel, and removing all plans closes it unless focused. `/plan` focuses it for
+scrolling, and narrow layouts render it as a drawer.
 
 Form elicitation uses a question dock with a tab per field and a confirmation
 view for multiple questions. Harness choice fields and their `_text` companions
@@ -388,11 +400,14 @@ provider-routing capability expose their routes through `providers/list`,
 ### ACP SDK pin and extension surface
 
 The Rust client pins `agent-client-protocol = 5.4.0` (schema 1.19.0) and uses
-the stable v1 types plus the unstable `session.compaction` client capability. It sends
-`clientCapabilities` (including `session.compaction`) and reads the agent's
-`loadSession`, prompt, MCP and session capabilities at initialize. It handles
+the stable v1 types plus the unstable `session.compaction` and `plan` client
+capabilities and the `unstable_llm_providers`, `unstable_plan_operations`,
+`unstable_session_fork`, and `unstable_session_set_title` Cargo features. It sends
+`clientCapabilities` (including `session.compaction` and `plan: {}`) and reads the
+agent's `loadSession`, prompt, MCP and session capabilities at initialize. It handles
 `session/update` for user, agent and thought chunks (including non-text blocks
-as labels), tool calls and updates, plans, session titles, current mode, config
+as labels), tool calls and updates, `plan_update` (`items` and `markdown`) and
+`plan_removed`, session titles, current mode, config
 options, available commands, compaction updates (`compaction_update` and
 `compaction_summary_chunk`) and usage with cost. It reads `_hrns/session/state`
 as a notification and from the `session/new` or `session/load` `_meta`, along
@@ -402,8 +417,9 @@ block. It answers `session/request_permission`, `elicitation/create`, `fs/*` and
 session-scoped requests. Provider methods and extension requests use the SDK's
 untyped message type because the stable schema does not expose them.
 
-The built-in server supplies session titles through `session_info_update` and
-advertises built-in (`/btw`, `/rename`) and capability-declared slash commands through
+The built-in server supplies session titles through `session_info_update`, accepts
+client-set titles through `session/set_title` (`sessionCapabilities.title: {}`), and
+advertises built-in (`/btw`) and capability-declared slash commands through
 `available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
@@ -411,10 +427,23 @@ marker; local TUI commands always win on name collision, and `/agent <name>` lis
 and invokes any advertised agent command (including overlaps).
 The built-in `hrns` agent replaces `PruneToolResults` with the reusable `Compaction`
 capability (automatic `TieredCompaction` during turns plus manual `/compact [focus]`
-via `SummarizingCompaction` / `compact_now`). Compaction emits ACP `compaction_update`
-and `compaction_summary_chunk` updates (falling back to agent text for clients that do
-not advertise `session.compaction`), refreshes the context usage gauge, and renders as
+via `SummarizingCompaction` / `compact_now`). Both automatic and manual compaction emit
+protocol-agnostic `CapabilityEvent`s (`CompactionStarted`, `CompactionSummaryChunkEvent`,
+`CompactionCompleted`, `CompactionFailed`, `CompactionCancelled`), which `SessionRuntime`
+translates into ACP `compaction_update` and `compaction_summary_chunk` updates with
+`hrns/compaction` `_meta` (falling back to agent text for v1 clients that do not
+advertise `session.compaction`), refreshes the context usage gauge, and renders as
 an expandable transcript banner with live spinner, token delta, and summary.
+`hrns.server.capabilities.commands` and `hrns.server.capabilities.compaction` have no
+`acp` or `hrns.server.acp` imports: `CommandContext` exposes protocol-agnostic helpers
+(`emit(CapabilityEvent)`, `emit_text`, `replace_history`), and
+ACP formatting (`available_command`, `COMPACTION_META_KEY`, `compaction_meta`) lives in
+`hrns.server.acp.updates`. Capability slash commands skip mid-turn steering (queueing
+behind an active turn), skip skill/subagent resolution when handled directly, keep the
+raw `/<command>` `user_message_chunk` in the persisted transcript to match live ACP
+rendering, and only require model readiness at admission when `SlashCommand.requires_model`
+is set (letting model-free commands like `/status` succeed before a model is configured,
+while commands that fall through to the agent validate model setup before running).
 The built-in server omits `session/resume`.
 `session/delete` returning `-32002` is treated as success. Listing defaults to
 the current workspace.
@@ -774,9 +803,11 @@ provider config is what builds it, leaving `list_models` and `build_model` to th
 ids from `settings.model_targets()`, and raises `ProviderDisabled` instead of silently
 falling back to a configured endpoint.
 
-ACP model options carry `_meta.providerId` when the resolver supplies a provider
-association. The model picker uses that metadata as context for the advertised
-display name and value.
+The ACP `model` config option carries `category: "model"` and groups models by
+provider using standard `SessionConfigSelectGroup` entries (including empty groups for
+configured providers that currently advertise no models). The native client also
+advertises `clientCapabilities.session.configOptions.boolean: {}` during `initialize`
+so agents may expose boolean config options alongside selects.
 
 The built-in agent advertises `hrns/providers/manage`. The native
 client enables it for the local Harness server. The private
@@ -801,8 +832,9 @@ provider entry; for Codex it keeps selectable model IDs in catalog priority orde
 alongside configured custom IDs. Provider SDKs (`anthropic`, `openai`, `botocore`)
 and MCP client/server transports (`mcp`, `fastmcp`) are imported lazily so daemon
 startup only pays for providers and MCP servers that are actually used. The model
-picker uses ACP model option metadata to group models by provider and switches
-tabs with Tab and Shift+Tab.
+picker reads the `model` option's `SessionConfigSelectGroup` entries to build provider
+tabs (switched with Tab and Shift+Tab) and steps through any advertised `model_config`
+options and then `thought_level` after selecting a model.
 The ACP runtime reports the latest provider-supplied reasoning token count at
 model-response boundaries, including when the model's context window is unknown.
 The built-in agent remembers explicit model selections in its local session
@@ -852,8 +884,7 @@ shrank.
 
 `hrns agent` intersects its `[thinking]` policy with verified effort settings for the
 effective provider route and model. Copilot supplies its effort levels through
-`capabilities.supports.reasoning_effort` on the authenticated model catalog. Both
-context tiers use the catalog entry for their shared model ID. Native routes use
+`capabilities.supports.reasoning_effort` on the authenticated model catalog. Native routes use
 provider-specific levels and Pydantic AI settings so the selected effort reaches the
 provider with its intended value. Pydantic AI's unified thinking setting can map
 different input levels to the same provider value. Routes without verified levels use the provider
@@ -890,35 +921,100 @@ to the one already sent is dropped rather than repeated for every parallel tool 
 `used` is the last request's normalized input plus output tokens. Input already
 includes cached prompt tokens. `size` comes from the resolved model's profile
 `context_window`, which for locally configured Copilot models can come from the
-authenticated catalog. With no known size, the client shows the turn's token total,
-and the adapter can send the cost separately in `session_info_update` metadata
-under `hrns/usage/cost_without_context`.
+authenticated catalog. An unknown size means no gauge: `usage_update` requires one, so
+the adapter sends nothing rather than reporting usage outside the standard field. The
+client falls back to the turn's token total from `PromptResponse.usage`.
+
+Usage and reasoning tokens travel only over the standard fields. Nothing is attached to
+`session_info_update` metadata, so that update always means what the protocol says it
+means: a title. A reasoning-token count is not reported at all, because `usage_update`
+has no token-type breakdown and `PromptResponse.usage.thought_tokens` is the end-of-turn
+field that carries it.
 
 The local Copilot resolver reads prompt limits from the versioned catalog's
 default and long-context tiers. When both limits are available and differ, it
-advertises two model config values with a shared `hrns/model/context_group`
-and per-value `hrns/model/context_size`. The native picker groups the values
-into one row with left and right tier selection. The session and startup model
-selection persist the selected value. Both values use the same Copilot model
-ID for inference. Hosted Copilot requests select the API version for their tier, and
-the resolved profile uses the tier's prompt limit plus its output allowance,
-capped by the catalog's full window. The picker follows Copilot's size labels
-for Carbon by showing the default prompt limit and the extended full window.
+advertises a `context_window` `SettingOption` with `category: "model_config"` offering
+`default` and `extended` choices (labelled with the default prompt limit and extended
+full window) instead of duplicate model IDs. The selection persists in
+`SessionState.setting_selections`. Hosted Copilot requests select the API version for
+the active tier via `X-GitHub-Api-Version`, and `resolve(model_id, setting_selections)`
+sets the resolved profile's `context_window` to the tier's prompt limit plus its output
+allowance, capped by the catalog's full window. The native picker steps through any
+`model_config` options (supporting both select and boolean kinds) immediately after
+selecting a model in `/models`.
 
 The estimated cost sums priced requests in USD through `RunUsage.cost`. The
 official Copilot endpoint uses GitHub's published Gemini 4 Carbon rates, including
 the UTC December 1, 2026 transition from promotional to standard rates. Other
-available token rates come from Pydantic AI's pricing integration. The adapter
-labels the estimate via `hrns/usage/estimated_cost` on standard usage updates.
+available token rates come from Pydantic AI's pricing integration. The
+estimate travels in `UsageUpdate.cost` and nowhere else.
 
 The gauge is sent straight to the connection rather than recorded in the session
 transcript: replaying a stale percentage into a loaded session would describe context
 that session does not have.
 
+## ACP v2 migration
+
+Usage and execution state must travel only over standard ACP fields: no `_meta` usage
+key and no `_hrns` notification carries either. ACP v2 supplies the two things v1
+cannot. Its `state_update` session update reports the session's aggregate foreground
+activity (`running`, `requires_action`, `idle`) for every connection that loaded the
+session, with `stopReason` and `usage` on `idle`; that replaces `_hrns/session/state`
+wholesale. Its `PromptResponse` has no `usage` field, so `state_update.usage` is the v2
+per-turn usage channel where `PromptResponse.usage` is the v1 one.
+
+`hrns/session/activity` has no successor. Attachment ownership (`attachedElsewhere`)
+is dropped, and `activeTurnId` and `revision` become client-local knowledge: v2 state
+is a replacing snapshot, so there is no revision to order and no turn id to mirror.
+
+Step 1 is in place: the server serves v2 alongside v1. `server/acp/negotiation.py`
+selects a version per connection at `initialize` and hands the connection to either
+`AgentSideConnection` (v1) or the v2 connection. It does not use the SDK's
+`AgentProtocolRouter` because that router attaches the v1 side without
+`use_unstable_protocol`, which turns every unstable v1 method — providers, session
+titles, fork, archive, compaction — into `method_not_found`. The v1 leg here keeps
+them.
+
+`server/acp/v2_bridge.py` is the v2 leg while the runtime is still v1-shaped. It
+hands the v1 adapter a client connection whose sink is the v2 connection, so the
+adapter keeps emitting v1 session updates, and converts those plus
+`hrns/session/state` into v2 objects. A v2 client therefore receives
+`running`/`requires_action`/`idle` ``state_update`` notifications (with ``stopReason``
+and ``usage`` on idle) and standard updates for everything else, and never
+`_hrns/session/state` itself. v2 replaced `session/load` with `session/resume`, so the
+bridge answers `session/resume` with the v1 attach-with-replay. v2 requires a message
+id on every streamed chunk; the bridge allocates one per prompt and starts a new one
+whenever a tool call ends the assistant message, since v1 carries no ids at all. Three v1 channels have no v2 counterpart and are not
+forwarded: current-mode updates, prompt suggestions and cursor updates. Plan entries
+are sent in their v2 plan-content form rather than the v1 entry list. A v2 client also
+has no filesystem or terminal methods, so the v2 leg serves those tools from the
+workspace instead of from the client. MCP-over-ACP is not bound on the v2 leg:
+`bind_caller` installs routes on the SDK's `MessageRouter`, which a v2 connection does
+not use, so the adapter adopts the bridged connection with `attach_client` and runs
+without it until the bridge carries the v2 `mcp/message` channel.
+
+Remaining work keeps the tree working at every step, because deleting the extension
+before `state_update` is live would remove cross-client execution state:
+
+1. Done: the server serves v2 alongside v1 and emits `state_update` from the same
+   runtime state that feeds `_hrns/session/state` today.
+2. The Rust terminal and the Python client negotiate v2 and read `state_update`. The
+   Rust client reads `state_update.usage` on v2 and keeps `PromptResponse.usage` for
+   the v1 leg.
+3. Remove `_hrns/session/state` and `hrns/session/activity` with their plumbing:
+   `host.status`/`publish_state`, the three `field_meta` sites in the adapter,
+   `ExecutionState`/`ExecutionStatus`/`TurnUsage`/`session_activity` in Rust, and the
+   state-derived turn lifecycle in `client/turn.py`. The bridge's state translation is
+   what disappears from the server, replaced by updates the runtime emits itself.
+
+There is no v1 derivation fallback. A connection that negotiates v1 reports no
+execution state, and the terminal's own in-flight prompt bookkeeping (`turns`,
+`remote_busy`) covers only turns it started itself.
+
 ## Session titles
 
 A session's name is either an explicit title stored in `StoredSession.title` (set via the
-built-in `/rename <title>` ACP slash command) or derived by `title_from_updates`, which
+ACP `session/set_title` RPC) or derived by `title_from_updates`, which
 takes the first user text in its transcript, collapses whitespace, and truncates it to 80
 characters. Both explicit and derived titles use the same `normalize_title` normalization
 (whitespace collapsed, truncated to 80 characters). `session_title(session)` resolves the
@@ -930,18 +1026,21 @@ session is called. A session with neither an explicit title nor user text — be
 prompt, or one that carried only attachments — is untitled in both places rather than named
 after its id.
 
-`/rename <title>` and `/btw <question>` are advertised automatically by `SessionRuntime`
-via standard ACP `available_commands_update` (strictly standard ACP v1, with no custom
-extension methods or `_meta` fields; a capability defining the same command name takes
-precedence). Running `/rename <title>` on the active session persists
-`StoredSession.title`, emits `session_info_update` when changed, and sends a live-only
-confirmation (or usage text on blank input) without appending the command or confirmation
-to the persisted transcript or model history. `session/load`, reconnects, and
+`PydanticAIACPAgent` advertises `sessionCapabilities.title: {}` unconditionally and handles
+`session/set_title` for both loaded (including mid-turn and attached-elsewhere) and unloaded
+persisted sessions: it normalizes the title, rejects blank titles with `-32602` and unknown
+sessions with `-32002`, persists `StoredSession.title`, emits `session_info_update` when the
+session is loaded, and returns `{ "title": <normalized> }`. `session/load`, reconnects, and
 `session/fork` restore and re-announce the title from `StoredSession.title` (or
 `title_from_updates` when unset). A title that has not changed is not repeated on later
-turns.
+turns. In the Rust TUI, `/rename <title>` calls `session/set_title` quietly for the active
+session (falling back to an agent-advertised `/rename` prompt command only when the agent
+does not advertise `sessionCapabilities.title`), and `F2` in `/agents` opens a rename dialog
+for any listed session.
 
-Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a
+`/btw <question>` is advertised automatically by `SessionRuntime` via standard ACP
+`available_commands_update` (strictly standard ACP v1, with no custom extension methods or
+`_meta` fields; a capability defining the same command name takes precedence). Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a
 one-shot, strictly tool-free model request against a snapshot of the session's committed
 `history` using the session's current model and settings (`UsageLimits(request_limit=1)`
 plus an innermost hook setting `tool_choice="none"`, clearing `output_tools` with
@@ -1034,44 +1133,50 @@ against the stored cwd. If listing is unavailable or the session is absent from
 the listing, the client asks for `--cwd`. New sessions retain profile and local
 cwd defaults.
 
-## Todos
+## Plan
 
-`hrns.server.capabilities.Todo` is a standalone Pydantic AI capability with two tools:
-`read_todos` reads the ordered list; `write_todos` replaces it completely (an empty
-list clears it). `TodoItem` has content, priority (`high`, `medium`, `low`), and
+`hrns.server.capabilities.Plan` is a standalone Pydantic AI capability with two tools:
+`read_plan` reads the ordered plan; `write_plan` replaces it completely (an empty
+list clears it). `PlanItem` has content, priority (`high`, `medium`, `low`), and
 status (`pending`, `in_progress`, `completed`). Items are immutable snapshots.
 Static instructions explain the workflow; there is no model-request reminder injection.
 
 ```python
 from pydantic_ai import Agent
-from hrns.server.capabilities import Todo, TodoStore
+from hrns.server.capabilities import Plan, PlanStore
 
 # Fresh state per standalone run:
-agent = Agent("provider:model", capabilities=[Todo()])
+agent = Agent("provider:model", capabilities=[Plan()])
 
 # Explicitly share state across standalone runs in one conversation:
-store = TodoStore()
-conversation_agent = Agent("provider:model", capabilities=[Todo(store=store)])
+store = PlanStore()
+conversation_agent = Agent("provider:model", capabilities=[Plan(store=store)])
 ```
 
-Writes emit a typed `TodoUpdated` capability event through `RunContext.emit`.
-Consumers of `agent.run_stream_events()` can inspect `event.items` without ACP.
-The ACP adapter translates these events into standard `AgentPlanUpdate` full
-snapshots through its existing transcript/update path. The client already maps
-these notifications to `PlanChanged` and renders them in the sidebar Plan section.
+Writes emit a typed `PlanUpdated` capability event (`namespace="hrns.plan"`,
+`name="updated"`) through `RunContext.emit`. Consumers of `agent.run_stream_events()`
+can inspect `event.items` without ACP. The ACP v1 adapter translates these events
+into ACP `plan-operations` updates through its existing transcript/update path:
+non-empty writes emit `AgentPlanContentUpdate` (`sessionUpdate: "plan_update"`,
+`type: "items"`, `planId: "plan"`) and clearing emits `AgentPlanRemovedUpdate`
+(`sessionUpdate: "plan_removed"`, `planId: "plan"`). Plan updates are gated on
+`clientCapabilities.plan` (on both live delivery and `session/load` replay) and the
+server never emits legacy `sessionUpdate: "plan"`. Both the Python client and the
+Rust TUI advertise `clientCapabilities.plan: {}` and handle `plan_update` (`items`
+and `markdown`) and `plan_removed`.
 
-The adapter binds a session-owned `TodoStore` during each run using task-local
-context, without mutating the shared agent. That binding takes precedence over
-an explicitly supplied standalone store. Nested runs use separate state. Each
-session retains todos across prompts; `StoredSession.todos` preserves them across
-load/reconnect when a session store is configured. Cancelling a turn saves
-published todo changes alongside its captured history and transcript.
+The adapter binds a session-owned `PlanStore` via public `bind_plan_store` during each
+run using task-local context, without mutating the shared agent. That binding takes
+precedence over an explicitly supplied standalone store. Nested runs use separate
+state. Each session retains its plan across prompts; `StoredSession.plan` preserves
+it across load/reconnect when a session store is configured. Cancelling a turn saves
+published plan changes alongside its captured history and transcript.
 Durability across process restarts depends on the chosen session-store backend;
 the example's `InMemorySessionStore` is process-local.
 
-`build_agent()` and `examples/fastapi_app.py` enable `Todo()`. The default approval
-policy permits both todo tools because they only change planning state. Agents
-without the capability receive no todo tools. The client displays the list;
+`build_agent()` and `examples/fastapi_app.py` enable `Plan()`. The default approval
+policy permits both plan tools because they only change planning state. Agents
+without the capability receive no plan tools. The client displays the plan;
 the agent controls it.
 
 ## Skills

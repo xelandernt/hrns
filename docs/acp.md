@@ -59,26 +59,13 @@ Every method in `acp.AGENT_METHODS`, in wire order.
 | `mcp/message` | request | **Conditional** | The stateless binding routes registered provider requests; client-provided servers are consumed through `McpOverAcpCaller` |
 | `session/list` | request | **Conditional** | Requires a `ListableSessionStore`; supports `cwd` filter and cursor paging |
 | `session/delete` | request | **Conditional** | Requires a `DeletableSessionStore`; closes live state first |
-| `session/fork` | request | **Yes** | Clones a session's committed history, transcript, model/settings, permissions, todos, and invoked skills into a new session ID without replaying history; works even while a turn is running by snapshotting committed state |
+| `session/fork` | request | **Yes** | Clones a session's committed history, transcript, model/settings, permissions, plan, and invoked skills into a new session ID without replaying history; works even while a turn is running by snapshotting committed state |
+| `session/set_title` | request | **Yes** | Normalizes and persists an explicit title on a loaded or stored session (including mid-turn), returns `{ "title": ... }`, and emits `session_info_update` when loaded; returns `-32602` on blank titles and `-32002` on unknown sessions |
 | `session/resume` | request | **No** | Restore saved sessions with `session/load` |
 | `session/close` | request | **Yes** | Cancels any active turn and discards session state |
 | `logout` | request | **Yes** | Returns `null` |
-| `nes/start` | request | **No** | Returns `method_not_found` |
-| `nes/suggest` | request | **No** | Same |
-| `nes/accept` | notification | **Ignored** | Accepted and dropped |
-| `nes/reject` | notification | **Ignored** | Accepted and dropped |
-| `nes/close` | request | **No** | Same |
-| `document/didOpen` | notification | **Yes** | Records the document on the session |
-| `document/didChange` | notification | **Yes** | Applies the content changes to the tracked text |
-| `document/didClose` | notification | **Yes** | Forgets the document |
-| `document/didSave` | notification | **Yes** | Marks the tracked document saved |
-| `document/didFocus` | notification | **Yes** | Records cursor and viewport |
 
-Document notifications maintain a session-local view of open files, cursor, and viewport.
-Detach clears this document state.
-
-`mcp/message` is routed by `hrns_slim/hrns/shared/acp_mcp/router.py`. The adapter's `mcp_message` fallback
-still answers `method_not_found` on an unbound connection.
+`mcp/message` is routed by `hrns_slim/hrns/shared/acp_mcp/router.py`.
 
 ## Client methods the agent calls
 
@@ -86,7 +73,7 @@ The adapter calls these methods on the connected client:
 
 | Method | Sent when |
 | --- | --- |
-| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), `available_commands_update` (built-in `/btw` and `/rename` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
+| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, `plan_update` / `plan_removed` (from `Plan`, when the client advertises `plan`), `available_commands_update` (built-in `/btw` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
 | `session/request_permission` | A tool call that is `unapproved` (see [approval](capabilities.md#approval)) needs a decision; one request per batch for `apply_changes` |
 | `fs/read_text_file` | Only when the agent uses `AcpFileSystemToolset` / `acp_filesystem`, and the client advertises `fs.readTextFile` |
 | `fs/write_text_file` | Same, when the client also advertises `fs.writeTextFile`; otherwise writes fall back to a local `FileSystem` bounded by the session `cwd` |
@@ -128,12 +115,14 @@ Models and settings such as reasoning effort are session config options.
 The adapter advertises them when a
 [`ModelResolver`](mount-acp.md#the-resolver-object) is supplied:
 
-- `session/new` and `session/load` return `configOptions` containing a `model` select,
-  with each choice tagged `_meta.providerId`, followed by every
-  [`SettingOption`](mount-acp.md#session-settings) `list_options(model_id)` returns. The
-  effort option carries `category: "thought_level"`. The bundled terminal client's
-  `/effort` uses that option for any connected agent and saves choices by model in
-  Local mode and in named profiles. See [Saved reasoning effort](configuration.md#saved-reasoning-effort).
+- `session/new` and `session/load` return `configOptions` containing a `model` select
+  (`category: "model"`) with choices grouped by provider via `SessionConfigSelectGroup`,
+  followed by every [`SettingOption`](mount-acp.md#session-settings) `list_options(model_id)`
+  returns (such as `model_config` options like Copilot `context_window` and the
+  `thought_level` effort option). The bundled terminal client's `/models` picker steps
+  through `model_config` and `thought_level` options in sequence, and `/effort` saves
+  choices by model in Local mode and in named profiles. See
+  [Saved reasoning effort](configuration.md#saved-reasoning-effort).
 - `session/set_config_option` accepts `model` and any advertised setting id; a value
   outside the advertised choices is `invalid_params`. Selections are persisted with the
   session and revalidated on `session/load`, so a value that a model switch or provider
@@ -155,9 +144,8 @@ The adapter advertises them when a
 
 ## Built-in and capability slash commands
 
-Every `hrns.server.acp` session advertises the built-in `/btw <question>` and
-`/rename <title>` slash commands via `available_commands_update` (unless overridden by a
-capability):
+Every `hrns.server.acp` session advertises the built-in `/btw <question>` slash command
+via `available_commands_update` (unless overridden by a capability):
 
 - Sending `/btw <question>` through `session/prompt` runs a one-shot, strictly tool-free
   answer against a snapshot of the session's committed model history using the session's
@@ -166,18 +154,25 @@ capability):
   ask `/btw` while a main turn is running can follow the standard ACP `session/fork`
   pattern: fork the session (which snapshots committed history even mid-turn), send
   `/btw <question>` on the fork, and call `session/close` + `session/delete` when done.
-- Sending `/rename <title>` through `session/prompt` persists an explicit title on the
-  active session (`StoredSession.title`), emits a standard `session_info_update` with the
-  new title, and replies with a live confirmation without recording the command in the
-  persisted transcript or model history. Subsequent turns keep the explicit title rather
-  than overwriting it with `title_from_updates`, and `session/list`, `session/load`, and
-  `session/fork` preserve it.
+
+Session renaming uses the ACP `session/set_title` RPC (advertised via
+`sessionCapabilities.title: {}`), which normalizes and persists `StoredSession.title` on
+loaded or unloaded sessions (including mid-turn), returns `{ "title": ... }`, and emits
+`session_info_update` when the session is loaded. Subsequent turns keep the explicit title
+rather than overwriting it with `title_from_updates`, and `session/list`, `session/load`,
+and `session/fork` preserve it.
 
 Capabilities attached to an agent (or to per-session `AcpSessionConfig.capabilities`)
 can implement `SupportsSlashCommands` (or use `SlashCommands`) to advertise ACP slash
-commands via `available_commands_update`. When a `session/prompt` begins with `/<name>`,
-the runtime dispatches to the matching command handler before invoking the agent: the
-handler can complete the turn directly (`CommandHandled`), rewrite it into a prompt
+commands via `available_commands_update`. Slash commands queue cleanly behind an active
+turn rather than steering mid-turn. Model-free commands (the default
+`requires_model=False`, such as `/status`) can run even before a provider/model is
+configured; commands that invoke the session model (such as `/compact`) declare
+`requires_model=True` so prompt admission checks model readiness upfront. When a
+`session/prompt` begins with `/<name>`, the runtime records the user message and
+dispatches to the matching command handler before resolving skills/subagents or invoking
+the agent: the handler can emit protocol-agnostic `CapabilityEvent`s via `ctx.emit(...)`,
+complete the turn directly (`CommandHandled`), rewrite it into a prompt
 (`CommandPrompt`), or fall through.
 
 The built-in `hrns` agent includes the reusable `Compaction` capability, which runs
