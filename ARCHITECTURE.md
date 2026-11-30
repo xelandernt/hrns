@@ -388,7 +388,9 @@ provider-routing capability expose their routes through `providers/list`,
 ### ACP SDK pin and extension surface
 
 The Rust client pins `agent-client-protocol = 5.4.0` (schema 1.19.0) and uses
-the stable v1 types plus the unstable `session.compaction` client capability. It sends
+the stable v1 types plus the unstable `session.compaction` client capability and the
+`unstable_llm_providers`, `unstable_session_fork`, and `unstable_session_set_title`
+Cargo features. It sends
 `clientCapabilities` (including `session.compaction`) and reads the agent's
 `loadSession`, prompt, MCP and session capabilities at initialize. It handles
 `session/update` for user, agent and thought chunks (including non-text blocks
@@ -402,8 +404,9 @@ block. It answers `session/request_permission`, `elicitation/create`, `fs/*` and
 session-scoped requests. Provider methods and extension requests use the SDK's
 untyped message type because the stable schema does not expose them.
 
-The built-in server supplies session titles through `session_info_update` and
-advertises built-in (`/btw`, `/rename`) and capability-declared slash commands through
+The built-in server supplies session titles through `session_info_update`, accepts
+client-set titles through `session/set_title` (`sessionCapabilities.title: {}`), and
+advertises built-in (`/btw`) and capability-declared slash commands through
 `available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
@@ -918,7 +921,7 @@ that session does not have.
 ## Session titles
 
 A session's name is either an explicit title stored in `StoredSession.title` (set via the
-built-in `/rename <title>` ACP slash command) or derived by `title_from_updates`, which
+ACP `session/set_title` RPC) or derived by `title_from_updates`, which
 takes the first user text in its transcript, collapses whitespace, and truncates it to 80
 characters. Both explicit and derived titles use the same `normalize_title` normalization
 (whitespace collapsed, truncated to 80 characters). `session_title(session)` resolves the
@@ -930,18 +933,21 @@ session is called. A session with neither an explicit title nor user text — be
 prompt, or one that carried only attachments — is untitled in both places rather than named
 after its id.
 
-`/rename <title>` and `/btw <question>` are advertised automatically by `SessionRuntime`
-via standard ACP `available_commands_update` (strictly standard ACP v1, with no custom
-extension methods or `_meta` fields; a capability defining the same command name takes
-precedence). Running `/rename <title>` on the active session persists
-`StoredSession.title`, emits `session_info_update` when changed, and sends a live-only
-confirmation (or usage text on blank input) without appending the command or confirmation
-to the persisted transcript or model history. `session/load`, reconnects, and
+`PydanticAIACPAgent` advertises `sessionCapabilities.title: {}` unconditionally and handles
+`session/set_title` for both loaded (including mid-turn and attached-elsewhere) and unloaded
+persisted sessions: it normalizes the title, rejects blank titles with `-32602` and unknown
+sessions with `-32002`, persists `StoredSession.title`, emits `session_info_update` when the
+session is loaded, and returns `{ "title": <normalized> }`. `session/load`, reconnects, and
 `session/fork` restore and re-announce the title from `StoredSession.title` (or
 `title_from_updates` when unset). A title that has not changed is not repeated on later
-turns.
+turns. In the Rust TUI, `/rename <title>` calls `session/set_title` quietly for the active
+session (falling back to an agent-advertised `/rename` prompt command only when the agent
+does not advertise `sessionCapabilities.title`), and `F2` in `/agents` opens a rename dialog
+for any listed session.
 
-Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a
+`/btw <question>` is advertised automatically by `SessionRuntime` via standard ACP
+`available_commands_update` (strictly standard ACP v1, with no custom extension methods or
+`_meta` fields; a capability defining the same command name takes precedence). Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a
 one-shot, strictly tool-free model request against a snapshot of the session's committed
 `history` using the session's current model and settings (`UsageLimits(request_limit=1)`
 plus an innermost hook setting `tool_choice="none"`, clearing `output_tools` with

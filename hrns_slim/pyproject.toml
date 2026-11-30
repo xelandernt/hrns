@@ -26,14 +26,14 @@ dependencies = [
 client = [
 ]
 headless = [
-    "agent-client-protocol>=1.0.0,<2",
+    "agent-client-protocol>=1.1.0,<2",
     "websockets>=13,<16",
     "PyYAML>=6,<7",
     "fastmcp-slim[client]>=3.3,<5",
     "mcp>=2.3,<3",
 ]
 server = [
-    "agent-client-protocol>=1.0.0,<2",
+    "agent-client-protocol>=1.1.0,<2",
     "fastmcp-slim[client]>=3.3,<5",
     "mcp>=2.3,<3",
     "pydantic-ai-slim[mcp,openai,anthropic,bedrock]>=2.74.0,<3",

@@ -25,12 +25,8 @@ SessionAccess: TypeAlias = Literal[
     "session/cancel",
     "session/close",
     "session/delete",
+    "session/set_title",
     "session/set_config_option",
-    "document/didOpen",
-    "document/didChange",
-    "document/didClose",
-    "document/didSave",
-    "document/didFocus",
     "ag-ui/snapshot",
     "ag-ui/events",
 ]

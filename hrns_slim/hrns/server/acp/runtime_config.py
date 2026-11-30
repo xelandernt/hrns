@@ -32,10 +32,8 @@ from .runtime_types import (
     _TurnState,
 )
 from .session import (
-    DocumentState,
     SessionState,
     SessionUpdate,
-    apply_content_changes,
 )
 
 if TYPE_CHECKING:
@@ -530,78 +528,3 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         await self._persist(state)
         options = self._config_options(state)
         return schema.SetSessionConfigOptionResponse(config_options=options or [])
-
-    # --- Document synchronization (unstable ACP) -------------------------------------
-    # The state is tracked per session so a future NES implementation has a correct view
-    # of the client's open documents. Nothing else consumes it yet.
-
-    async def did_open(
-        self,
-        session_id: str,
-        uri: str,
-        language_id: str,
-        version: int,
-        text: str,
-        **kwargs: object,
-    ) -> None:
-        """Record a document the client opened."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        state.documents[uri] = DocumentState(
-            uri=uri, language_id=language_id, version=version, text=text
-        )
-
-    async def did_change(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        content_changes: list[schema.TextDocumentContentChangeEvent],
-        **kwargs: object,
-    ) -> None:
-        """Apply the client's document edits to the tracked text."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        document = state.documents.get(uri)
-        if document is None:
-            return
-        document.text = apply_content_changes(document.text, content_changes)
-        document.version = version
-        document.saved = False
-
-    async def did_close(self, session_id: str, uri: str, **kwargs: object) -> None:
-        """Forget a document the client closed."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is not None:
-            state.documents.pop(uri, None)
-
-    async def did_save(self, session_id: str, uri: str, **kwargs: object) -> None:
-        """Mark a tracked document as saved."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        document = state.documents.get(uri)
-        if document is not None:
-            document.saved = True
-
-    async def did_focus(
-        self,
-        session_id: str,
-        uri: str,
-        version: int,
-        position: schema.Position,
-        visible_range: schema.Range,
-        **kwargs: object,
-    ) -> None:
-        """Record where the client's cursor and viewport are."""
-        state = self.state if session_id == self.state.session_id else None
-        if state is None:
-            return
-        document = state.documents.get(uri)
-        if document is None:
-            return
-        document.version = version
-        document.focus = position
-        document.visible_range = visible_range

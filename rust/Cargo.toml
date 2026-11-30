@@ -10,7 +10,7 @@ license = "MIT"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-agent-client-protocol = { version = "=5.4.0", features = ["unstable_llm_providers", "unstable_session_fork"] }
+agent-client-protocol = { version = "=5.4.0", features = ["unstable_llm_providers", "unstable_session_fork", "unstable_session_set_title"] }
 base64 = "0.22"
 diffy = "0.4"
 futures = "0.3"

@@ -35,6 +35,7 @@ impl App {
                 fork_supported,
                 close_supported,
                 delete_supported,
+                title_supported,
                 managed_sessions,
                 provider_editor,
                 provider_routing,
@@ -58,6 +59,7 @@ impl App {
                 self.fork_supported = fork_supported;
                 self.close_supported = close_supported;
                 self.delete_supported = delete_supported;
+                self.title_supported = title_supported;
                 self.forking = false;
                 self.managed_sessions = managed_sessions;
                 self.provider_editor = provider_editor;
@@ -184,7 +186,12 @@ impl App {
                 }
                 self.refresh_completion();
             }
-            Event::SessionTitle(title) => self.session_title = title,
+            Event::SessionTitle(title) => {
+                if let (Some(id), Some(title)) = (self.session.clone(), title.clone()) {
+                    self.update_agent_session_title(&id, title);
+                }
+                self.session_title = title;
+            }
             Event::ReasoningTokens(tokens) => self.reasoning_tokens = tokens,
             Event::Mode(mode) => self.mode = Some(mode),
             Event::Providers(result) => self.provider_list(result),
@@ -238,6 +245,7 @@ impl App {
                 }
             }
             Event::SessionDeleteResult { id, result } => self.session_delete_result(id, result),
+            Event::SessionTitleResult { id, result } => self.session_title_result(id, result),
             Event::SessionForked {
                 session,
                 options,
@@ -351,6 +359,7 @@ impl App {
                 self.forking = false;
                 self.model_change_pending = false;
                 self.agents_delete_interrupted();
+                self.agents_rename_interrupted();
                 self.sessions_received(
                     self.session_request,
                     Err("Disconnected from the agent".into()),
@@ -410,6 +419,7 @@ impl App {
                 self.fork_supported = false;
                 self.close_supported = false;
                 self.delete_supported = false;
+                self.title_supported = false;
                 self.forking = false;
                 self.approval_scope = None;
                 self.managed_sessions = false;

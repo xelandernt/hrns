@@ -275,7 +275,7 @@ impl App {
             Key::LatestOutput => self.transcript.follow(),
             Key::ToggleTools => self.transcript.toggle_tools(),
             Key::ToggleSidebar => self.toggle_sidebar(),
-            Key::Agents | Key::NewSession => {}
+            Key::Agents | Key::NewSession | Key::RenameSession => {}
             Key::Reconnect => self.reconnect(),
             Key::Escape
                 if self.status != "Cancelling" && (self.turns > 0 || self.remote_busy()) =>

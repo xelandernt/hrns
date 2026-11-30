@@ -225,6 +225,78 @@ impl App {
             .is_ok()
     }
 
+    pub fn rename_session(&mut self, title: &str) {
+        let title = title.trim();
+        if !self.title_supported && self.agent_command("/rename").is_some() {
+            let prompt = if title.is_empty() {
+                "/rename".to_owned()
+            } else {
+                format!("/rename {title}")
+            };
+            self.send_message(prompt);
+            return;
+        }
+        if let Some(message) = self.session_rename_blocker() {
+            self.transcript.push(Role::Warning, message.into());
+            return;
+        }
+        if title.is_empty() {
+            let message = match self.session_title.as_deref() {
+                Some(current) => {
+                    format!("Current session title: \"{current}\". Use /rename <title>")
+                }
+                None => "Use /rename <title>".into(),
+            };
+            self.transcript.push(Role::Warning, message);
+            return;
+        }
+        let Some(id) = self.session.clone() else {
+            self.command_status = Some("There is no current session to rename".into());
+            return;
+        };
+        if let Err(message) = self.request_session_title(&id, title) {
+            self.transcript.push(Role::Warning, message.into());
+        }
+    }
+
+    pub(super) fn session_rename_blocker(&self) -> Option<&'static str> {
+        if !self.ready {
+            Some("Connect before renaming a session")
+        } else if !self.title_supported {
+            Some("The agent does not advertise session/set_title")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn request_session_title(&self, id: &str, title: &str) -> Result<(), &'static str> {
+        if let Some(message) = self.session_rename_blocker() {
+            return Err(message);
+        }
+        self.actions
+            .unbounded_send(Action::SetSessionTitle {
+                id: id.to_owned(),
+                title: title.to_owned(),
+            })
+            .map_err(|_| "Disconnected from the agent")
+    }
+
+    pub(super) fn session_title_result(&mut self, id: String, result: Result<String, String>) {
+        match result {
+            Ok(title) => {
+                if self.session.as_deref() == Some(&id) {
+                    self.session_title = Some(title.clone());
+                }
+                self.agents_rename_completed(&id, title);
+            }
+            Err(error) => {
+                if !self.agents_rename_failed(&id, &error) {
+                    self.transcript.push(Role::Error, error);
+                }
+            }
+        }
+    }
+
     pub fn close_session(&mut self, id: Option<String>) {
         if !self.ready {
             self.transcript

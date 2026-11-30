@@ -12,7 +12,58 @@ use crate::composer::Composer;
 
 pub(super) enum SessionDialog {
     Workspace(WorkspaceInput),
+    Rename(RenameDialog),
     Delete(DeleteDialog),
+}
+
+pub(super) struct RenameDialog {
+    id: String,
+    pub workspace: String,
+    pub editor: Composer,
+    pub progress: RenameProgress,
+}
+
+pub(super) enum RenameProgress {
+    Edit,
+    Pending,
+    Failed(String),
+}
+
+impl RenameDialog {
+    fn new(id: String, current_title: Option<&str>, workspace: String) -> Self {
+        let mut editor = Composer::default();
+        if let Some(title) = current_title {
+            editor.set_text(title);
+        }
+        Self {
+            id,
+            workspace,
+            editor,
+            progress: RenameProgress::Edit,
+        }
+    }
+
+    fn edit_key(&mut self, key: Key) {
+        match key {
+            Key::Left => self.editor.left(),
+            Key::Right => self.editor.right(),
+            Key::Home => self.editor.home(),
+            Key::End => self.editor.end(),
+            Key::Text(ch) if !ch.is_control() => {
+                self.editor.insert(ch.encode_utf8(&mut [0; 4]));
+                self.progress = RenameProgress::Edit;
+            }
+            Key::Backspace => {
+                self.editor.backspace();
+                self.progress = RenameProgress::Edit;
+            }
+            Key::Delete => {
+                self.editor.delete();
+                self.progress = RenameProgress::Edit;
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(super) struct DeleteDialog {
@@ -137,6 +188,10 @@ impl App {
             self.agents_delete_key(key);
             return true;
         }
+        if matches!(dialog.as_deref(), Some(SessionDialog::Rename(_))) {
+            self.agents_rename_key(key);
+            return true;
+        }
         if let Some(SessionDialog::Workspace(input)) = dialog.as_deref_mut() {
             if matches!(key, Key::Agents)
                 || matches!(key, Key::Escape) && input.suggestions.is_empty()
@@ -164,6 +219,10 @@ impl App {
         match key {
             Key::Delete => {
                 self.begin_agents_delete();
+                return true;
+            }
+            Key::RenameSession => {
+                self.begin_agents_rename();
                 return true;
             }
             Key::NewSession => *notice = None,
@@ -195,12 +254,22 @@ impl App {
             ..
         }) = &mut self.picker
         {
-            if let (SessionDialog::Workspace(input), Some(workspace)) =
-                (dialog.as_mut(), self.workspace.as_deref())
-            {
-                let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                input.editor.insert(&text);
-                input.complete(workspace, items, self.remote, false);
+            match dialog.as_mut() {
+                SessionDialog::Workspace(input) => {
+                    if let Some(workspace) = self.workspace.as_deref() {
+                        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                        input.editor.insert(&text);
+                        input.complete(workspace, items, self.remote, false);
+                    }
+                }
+                SessionDialog::Rename(dialog)
+                    if !matches!(dialog.progress, RenameProgress::Pending) =>
+                {
+                    let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                    dialog.editor.insert(&text);
+                    dialog.progress = RenameProgress::Edit;
+                }
+                SessionDialog::Rename(_) | SessionDialog::Delete(_) => {}
             }
         } else {
             self.paste_into_picker(text);
@@ -225,8 +294,116 @@ impl App {
     fn agents_delete_dialog(&mut self) -> Option<&mut DeleteDialog> {
         match self.agents_dialog()?.as_deref_mut()? {
             SessionDialog::Delete(dialog) => Some(dialog),
-            SessionDialog::Workspace(_) => None,
+            SessionDialog::Workspace(_) | SessionDialog::Rename(_) => None,
         }
+    }
+
+    fn agents_rename_dialog(&mut self) -> Option<&mut RenameDialog> {
+        match self.agents_dialog()?.as_deref_mut()? {
+            SessionDialog::Rename(dialog) => Some(dialog),
+            SessionDialog::Workspace(_) | SessionDialog::Delete(_) => None,
+        }
+    }
+
+    fn begin_agents_rename(&mut self) {
+        let Some(picker) = &self.picker else { return };
+        let rows = self.picker_rows(picker);
+        let Some((row, session)) = rows
+            .get(picker.selected)
+            .and_then(|row| Some((row, row.session.as_ref()?)))
+        else {
+            return;
+        };
+        if let Some(message) = self.session_rename_blocker() {
+            if let Some(Picker {
+                source: Source::Sessions { notice, .. },
+                ..
+            }) = &mut self.picker
+            {
+                *notice = Some(message.into());
+            }
+            return;
+        }
+        let current_title = match &picker.source {
+            Source::Sessions { items, .. } => items
+                .iter()
+                .find(|item| item.session_id.0.as_ref() == row.value)
+                .and_then(|item| item.title.clone())
+                .filter(|title| !title.is_empty()),
+            _ => None,
+        };
+        let id = row.value.clone();
+        let workspace = session.workspace.clone();
+        if let Some(dialog) = self.agents_dialog() {
+            *dialog = Some(Box::new(SessionDialog::Rename(RenameDialog::new(
+                id,
+                current_title.as_deref(),
+                workspace,
+            ))));
+        }
+    }
+
+    fn agents_rename_key(&mut self, key: Key) {
+        let Some(dialog) = self.agents_rename_dialog() else {
+            return;
+        };
+        if matches!(dialog.progress, RenameProgress::Pending) {
+            return;
+        }
+        match key {
+            Key::Escape | Key::Agents => {
+                if let Some(dialog) = self.agents_dialog() {
+                    *dialog = None;
+                }
+            }
+            Key::Enter => {
+                let id = dialog.id.clone();
+                let title = dialog.editor.text().trim().to_owned();
+                if title.is_empty() {
+                    dialog.progress = RenameProgress::Failed("Enter a session title".into());
+                    return;
+                }
+                let result = self.request_session_title(&id, &title);
+                if let Some(dialog) = self.agents_rename_dialog() {
+                    dialog.progress = match result {
+                        Ok(()) => RenameProgress::Pending,
+                        Err(error) => RenameProgress::Failed(error.into()),
+                    };
+                }
+            }
+            other => dialog.edit_key(other),
+        }
+    }
+
+    pub(super) fn agents_rename_failed(&mut self, id: &str, error: &str) -> bool {
+        if let Some(dialog) = self.agents_rename_dialog()
+            && dialog.id == id
+            && matches!(dialog.progress, RenameProgress::Pending)
+        {
+            dialog.progress = RenameProgress::Failed(error.into());
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn agents_rename_interrupted(&mut self) {
+        if let Some(dialog) = self.agents_rename_dialog()
+            && matches!(dialog.progress, RenameProgress::Pending)
+        {
+            dialog.progress =
+                RenameProgress::Failed("Disconnected before rename was confirmed".into());
+        }
+    }
+
+    pub(super) fn agents_rename_completed(&mut self, id: &str, title: String) {
+        if self
+            .agents_rename_dialog()
+            .is_some_and(|dialog| dialog.id == id)
+            && let Some(dialog) = self.agents_dialog()
+        {
+            *dialog = None;
+        }
+        self.update_agent_session_title(id, title);
     }
 
     fn begin_agents_delete(&mut self) {

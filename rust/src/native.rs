@@ -824,6 +824,7 @@ fn translate(key: KeyEvent) -> Option<Key> {
         KeyCode::Enter => Some(Key::Enter),
         KeyCode::Backspace => Some(Key::Backspace),
         KeyCode::Delete => Some(Key::Delete),
+        KeyCode::F(2) => Some(Key::RenameSession),
         KeyCode::Left if key.modifiers == KeyModifiers::SHIFT => Some(Key::EditQueuedPrompt),
         KeyCode::Left => Some(Key::Left),
         KeyCode::Right => Some(Key::Right),

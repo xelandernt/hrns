@@ -4,7 +4,7 @@ use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
     CancelNotification, CloseSessionRequest, ForkSessionRequest, ListProvidersRequest,
     ListSessionsRequest, SessionConfigId, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SetSessionConfigOptionRequest,
+    SetSessionConfigOptionRequest, SetSessionTitleRequest,
 };
 #[cfg(not(target_family = "wasm"))]
 use futures::FutureExt;
@@ -82,6 +82,7 @@ impl SessionRunner<'_> {
             }
             Action::CloseSession(id) => self.handle_close_session(id).await,
             Action::DeleteSession(id) => self.handle_delete_session(id).await,
+            Action::SetSessionTitle { id, title } => self.handle_set_session_title(id, title).await,
             Action::ForkSession => self.handle_fork_session().await,
             Action::AskBtw {
                 request_id,
@@ -271,6 +272,21 @@ impl SessionRunner<'_> {
             Err("The agent does not advertise session/delete".into())
         };
         self.send_event(Event::SessionDeleteResult { id, result });
+    }
+
+    async fn handle_set_session_title(&self, id: String, title: String) {
+        let result = if self.features.title_supported {
+            self.session
+                .connection()
+                .send_request(SetSessionTitleRequest::new(id.clone(), title))
+                .block_task()
+                .await
+                .map(|response| response.title)
+                .map_err(|error| request_error(&error))
+        } else {
+            Err("The agent does not advertise session/set_title".into())
+        };
+        self.send_event(Event::SessionTitleResult { id, result });
     }
 
     async fn handle_fork_session(&mut self) {

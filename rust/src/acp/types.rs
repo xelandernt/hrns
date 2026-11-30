@@ -150,6 +150,10 @@ pub enum Action {
     },
     CloseSession(String),
     DeleteSession(String),
+    SetSessionTitle {
+        id: String,
+        title: String,
+    },
     ForkSession,
     AskBtw {
         request_id: u64,
@@ -318,6 +322,7 @@ pub enum Event {
         fork_supported: bool,
         close_supported: bool,
         delete_supported: bool,
+        title_supported: bool,
         managed_sessions: bool,
         provider_editor: bool,
         provider_routing: bool,
@@ -367,6 +372,10 @@ pub enum Event {
     SessionDeleteResult {
         id: String,
         result: Result<(), String>,
+    },
+    SessionTitleResult {
+        id: String,
+        result: Result<String, String>,
     },
     SessionForked {
         session: String,

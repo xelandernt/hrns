@@ -402,6 +402,34 @@ impl App {
         self.request_sessions(false);
     }
 
+    pub(super) fn update_agent_session_title(&mut self, id: &str, title: String) {
+        let selection = self.picker.as_ref().and_then(|picker| {
+            self.picker_rows(picker)
+                .get(picker.selected)
+                .map(|row| row.value.clone())
+        });
+        let Some(Picker {
+            source: Source::Sessions { items, refresh, .. },
+            ..
+        }) = &mut self.picker
+        else {
+            return;
+        };
+        for item in items.iter_mut() {
+            if item.session_id.0.as_ref() == id {
+                item.title = Some(title.clone());
+            }
+        }
+        if let Some(snapshot) = refresh.as_mut() {
+            for item in snapshot.iter_mut() {
+                if item.session_id.0.as_ref() == id {
+                    item.title = Some(title.clone());
+                }
+            }
+        }
+        self.restore_agents_selection(selection.as_deref());
+    }
+
     pub(super) fn maybe_page_sessions(&mut self) {
         let Some(picker) = self.picker.as_ref() else {
             return;

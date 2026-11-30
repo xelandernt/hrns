@@ -101,67 +101,14 @@ class SessionConfigFunc(Protocol[AgentDepsT]):
 
 
 @dataclass(kw_only=True)
-class DocumentState:
-    """The client's live view of one open document in a session."""
-
-    uri: str
-    language_id: str
-    version: int
-    text: str
-    saved: bool = False
-    focus: schema.Position | None = None
-    visible_range: schema.Range | None = None
-
-
-def _line_starts(text: str) -> list[int]:
-    starts = [0]
-    for index, char in enumerate(text):
-        if char == "\n":
-            starts.append(index + 1)
-    return starts
-
-
-def _position_to_offset(text: str, position: schema.Position) -> int:
-    """Convert a zero-based line/character position to a string offset, clamped to the text."""
-    starts = _line_starts(text)
-    line = min(max(position.line, 0), len(starts) - 1)
-    start = starts[line]
-    end = starts[line + 1] - 1 if line + 1 < len(starts) else len(text)
-    character = min(max(position.character, 0), end - start)
-    return start + character
-
-
-def apply_content_changes(
-    text: str, changes: Sequence[schema.TextDocumentContentChangeEvent]
-) -> str:
-    """Apply ACP content changes to a document's text.
-
-    A change without a range replaces the whole document; otherwise its range is replaced
-    in order. Positions outside the document are clamped rather than rejected, matching how
-    editors recover from a stale version.
-    """
-    for change in changes:
-        if change.range is None:
-            text = change.text
-            continue
-        start = _position_to_offset(text, change.range.start)
-        end = _position_to_offset(text, change.range.end)
-        if end < start:
-            start, end = end, start
-        text = text[:start] + change.text + text[end:]
-    return text
-
-
-@dataclass(kw_only=True)
 class SessionState(Generic[AgentDepsT]):
-    """Conversation configuration, committed history, and attachment document state."""
+    """Conversation configuration and committed history."""
 
     session_id: str
     config: AcpSessionConfig[AgentDepsT]
     cwd: str
     history: list[ModelMessage] = field(default_factory=list[ModelMessage])
     transcript: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
-    documents: dict[str, DocumentState] = field(default_factory=dict[str, DocumentState])
     # The model the client selected via the ``model`` config option, or ``None`` to use the
     # agent's own model. Applied as a per-run override so the shared agent is never mutated.
     model: str | None = None
@@ -176,7 +123,7 @@ class SessionState(Generic[AgentDepsT]):
     invoked_skills: set[str] = field(default_factory=set[str])
     always_allow: set[Hashable] = field(default_factory=set[Hashable])
     always_reject: set[Hashable] = field(default_factory=set[Hashable])
-    # Explicit user-set session title (from ``/rename``); ``None`` falls back to the first prompt.
+    # Explicit user-set session title (from ``session/set_title``); ``None`` falls back to the first prompt.
     title: str | None = None
     # Session-cumulative spend in USD, as priced by genai-prices across turns. ``None``
     # until a turn is priced, so "unpriced" stays distinct from a genuine zero.

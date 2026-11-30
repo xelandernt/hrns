@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterable, Callable, Sequence
+from dataclasses import replace
 from decimal import Decimal
 from inspect import isawaitable
 from typing import Generic
@@ -475,7 +476,6 @@ class SessionRuntime(
         self._client_capabilities = None
         self._outbox = None
         self.attachment_toolsets = ()
-        self.state.documents.clear()
         delivery, self._delivery = self._delivery, None
         if delivery is not None and delivery is not asyncio.current_task():
             delivery.cancel()
@@ -537,8 +537,6 @@ class SessionRuntime(
         builtin = self.match_builtin_command(prompt)
         if builtin is not None:
             try:
-                if builtin[0] == "rename":
-                    return await self._handle_rename_command(self.state, prompt, builtin[1])
                 if builtin[0] == "btw":
                     return await self._handle_btw_command(self.state, prompt, builtin[1])
             except (asyncio.CancelledError, _TurnCancelled):
@@ -815,6 +813,18 @@ class SessionRuntime(
             # A cancellation during the save must settle before the next turn starts.
             await save
             raise
+
+    async def set_title(self, title: str) -> None:
+        """Persist an explicit session title and notify the attached client."""
+        state = self.state
+        async with self._persist_lock:
+            await self._session_store.save(
+                state.session_id, replace(self._snapshot(state), title=title)
+            )
+            state.title = title
+        if self._title != title:
+            self._title = title
+            await self._deliver_update(schema.SessionInfoUpdate(title=title))
 
     async def _announce_title(self, state: SessionState[AgentDepsT]) -> None:
         """Name the session from its explicit title or first user text, matching ``session/list``.

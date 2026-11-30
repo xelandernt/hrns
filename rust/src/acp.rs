@@ -72,6 +72,7 @@ struct SessionFeatures {
     fork_supported: bool,
     close_supported: bool,
     delete_supported: bool,
+    title_supported: bool,
     provider_editor: bool,
     provider_routing: bool,
 }
@@ -338,6 +339,7 @@ async fn run_connection(
         fork_supported: caps.session_capabilities.fork.is_some(),
         close_supported: caps.session_capabilities.close.is_some(),
         delete_supported: caps.session_capabilities.delete.is_some(),
+        title_supported: caps.session_capabilities.title.is_some(),
         provider_editor,
         provider_routing: !provider_editor && caps.providers.is_some(),
     };
@@ -540,6 +542,7 @@ fn emit_ready(
         fork_supported: features.fork_supported,
         close_supported: features.close_supported,
         delete_supported: features.delete_supported,
+        title_supported: features.title_supported,
         managed_sessions,
         provider_editor: features.provider_editor,
         provider_routing: features.provider_routing,

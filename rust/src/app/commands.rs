@@ -31,7 +31,7 @@ impl App {
             "/help" => {
                 self.draft.submit();
                 let mut commands = vec![
-                    "Sessions  /agents · /new [path] · /fork · /load <id> · /close · /delete <id>"
+                    "Sessions  /agents · /new [path] · /fork · /load <id> · /rename <title> · /close · /delete <id>"
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
@@ -110,6 +110,14 @@ impl App {
                 } else {
                     self.load_session(id.to_owned());
                 }
+            }
+            "/rename" => {
+                self.draft.submit();
+                self.rename_session("");
+            }
+            text if text.starts_with("/rename ") => {
+                self.draft.submit();
+                self.rename_session(&text["/rename ".len()..]);
             }
             "/close" => {
                 self.draft.submit();
@@ -500,7 +508,7 @@ impl App {
         }
     }
 
-    fn send_message(&mut self, input: String) {
+    pub(super) fn send_message(&mut self, input: String) {
         if !self.ready {
             self.transcript.push(
                 Role::Warning,

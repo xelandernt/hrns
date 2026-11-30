@@ -47,7 +47,6 @@ from .models import ResolvedModel
 from .runtime_types import _finish_reason_to_stop_reason, _to_acp_usage, _TurnState
 from .serialize import chunk_text
 from .session import SessionState, SessionUpdate
-from .store import normalize_title
 
 if TYPE_CHECKING:
     from pydantic_ai.agent import AbstractAgent
@@ -65,7 +64,6 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
     _agent: AbstractAgent[AgentDepsT, OutputDataT]
     _conn: Client | None
     _state: SessionState[AgentDepsT] | None
-    _title: str | None
     prompt_origin: Client | None
 
     @property
@@ -105,11 +103,6 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
                 name="btw",
                 description="Ask a quick, tool-free side question using session context",
                 input_hint="question",
-            ),
-            SlashCommand[AgentDepsT](
-                name="rename",
-                description="Rename the current session",
-                input_hint="new title",
             ),
         )
 
@@ -157,50 +150,6 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         """Deliver a live-only agent message without recording it in the transcript."""
         for chunk in chunk_text(text):
             await self._deliver_update(updates.update_agent_message_text(chunk))
-
-    async def _handle_rename_command(
-        self,
-        state: SessionState[AgentDepsT],
-        prompt: Sequence[PromptContentBlock],
-        arguments: str,
-    ) -> schema.PromptResponse:
-        if not (self._conn is self.prompt_origin and self.prompt_origin is not None):
-            for block in prompt:
-                await self._deliver_update(updates.update_user_message(block))
-        title = normalize_title(arguments)
-        if title is None:
-            current = state.title or self._title
-            message = (
-                f'Current session title: "{current}". Use /rename <title> to change it.'
-                if current
-                else "Use /rename <title> to name this session."
-            )
-            await self._deliver_text(message)
-            return schema.PromptResponse(stop_reason="end_turn")
-
-        previous_title = state.title
-        state.title = title
-        save = asyncio.create_task(self._save(state))
-        cancelled = False
-        try:
-            await asyncio.shield(save)
-        except asyncio.CancelledError:
-            cancelled = True
-            try:
-                await save
-            except Exception:
-                state.title = previous_title
-                raise
-        except Exception:
-            state.title = previous_title
-            raise
-        if self._title != title:
-            self._title = title
-            await self._deliver_update(schema.SessionInfoUpdate(title=title))
-        if cancelled:
-            raise asyncio.CancelledError
-        await self._deliver_text(f'Renamed session to "{title}".')
-        return schema.PromptResponse(stop_reason="end_turn")
 
     async def _handle_btw_command(
         self,
