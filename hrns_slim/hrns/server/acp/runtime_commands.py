@@ -9,9 +9,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Generic
 from uuid import uuid4
 
+import acp
+import anyio
 from acp import schema
 from acp.interfaces import Client
-from pydantic_ai import UsageLimitExceeded
+from pydantic_ai import CapabilityEvent, UsageLimitExceeded
 from pydantic_ai.capabilities import CapabilityOrdering, Hooks
 from pydantic_ai.messages import (
     ModelMessage,
@@ -21,7 +23,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ToolCallPart,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, merge_model_settings
@@ -69,6 +71,8 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
     @property
     def state(self) -> SessionState[AgentDepsT]: ...
 
+    def check_prompt_setup(self) -> None: ...
+
     async def _ensure_model_ready(self, model_id: str | None) -> None: ...
 
     def _resolve_run_model(self, model_id: str | None) -> ResolvedModel | None: ...
@@ -85,14 +89,17 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
 
     async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None: ...
 
+    async def _emit_event(self, turn: _TurnState, event: CapabilityEvent) -> None: ...
+
     async def _emit_text(self, turn: _TurnState, text: str, *, thought: bool) -> None: ...
 
-    async def _emit_context_usage_estimate(
+    async def _finish_outstanding_compactions(
         self,
-        state: SessionState[AgentDepsT],
+        turn: _TurnState,
         *,
-        used_tokens: int,
-        spent: Decimal | None = None,
+        status: updates.CompactionStatus,
+        error: str | None = None,
+        record: bool = False,
     ) -> None: ...
 
     async def _commit_turn(self, state: SessionState[AgentDepsT], turn: _TurnState) -> None: ...
@@ -145,6 +152,37 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         if any(command.name.lower() == name for command in self._builtin_slash_commands()):
             return name, matched[1]
         return None
+
+    def match_handled_command(
+        self, prompt: Sequence[PromptContentBlock]
+    ) -> tuple[SlashCommand[AgentDepsT], str] | None:
+        """Return ``(command, arguments)`` if ``prompt`` invokes a capability-handled command."""
+        matched = self._find_slash_command(prompt)
+        if matched is None or matched[0].handler is None:
+            return None
+        return matched
+
+    def is_slash_command(self, prompt: Sequence[PromptContentBlock]) -> bool:
+        """Return whether ``prompt`` matches a built-in or capability-handled slash command."""
+        return (
+            self.match_builtin_command(prompt) is not None
+            or self.match_handled_command(prompt) is not None
+        )
+
+    def requires_model_for_prompt(self, prompt: Sequence[PromptContentBlock]) -> bool:
+        """Return whether admitting ``prompt`` requires a ready, configured model upfront.
+
+        Regular prompts, built-in model commands (``/btw``), and capability commands that
+        declare ``requires_model=True`` check model readiness at prompt admission. Model-free
+        capability commands (such as ``/status``) defer the check so they can succeed even
+        before a provider/model is configured; if a handler falls through into the agent loop
+        (by returning ``CommandPrompt`` or ``None``), the turn validates setup before calling
+        the model.
+        """
+        handled = self.match_handled_command(prompt)
+        if handled is not None:
+            return handled[0].requires_model
+        return True
 
     async def _deliver_text(self, text: str) -> None:
         """Deliver a live-only agent message without recording it in the transcript."""
@@ -255,6 +293,34 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(result.usage))
 
+    async def _resolve_command_model(
+        self, state: SessionState[AgentDepsT], *, required: bool
+    ) -> tuple[Model | str | None, ModelSettings]:
+        """Resolve the session's model and settings for a capability slash command.
+
+        When ``required`` is ``False``, expected model-unavailability errors fall back to the
+        agent's base model and empty settings so model-free commands can run before setup.
+        """
+        if not required and state.model is None:
+            return self._agent.model, ModelSettings()
+        await self._ensure_model_ready(state.model)
+        try:
+            resolved_model = self._resolve_run_model(state.model)
+            effective_model = (
+                resolved_model.model if resolved_model is not None else self._agent.model
+            )
+            effective_settings = self._resolver_settings(state)
+            if resolved_model is not None and resolved_model.settings is not None:
+                effective_settings = (
+                    merge_model_settings(resolved_model.settings, effective_settings)
+                    or effective_settings
+                )
+            return effective_model, effective_settings
+        except (acp.RequestError, ValueError):
+            if required:
+                raise
+            return self._agent.model, ModelSettings()
+
     async def _dispatch_slash_command(
         self,
         state: SessionState[AgentDepsT],
@@ -269,15 +335,9 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         ``rewritten_text`` replacing the prompt when provided).
         """
         config = state.config
-        await self._ensure_model_ready(state.model)
-        resolved_model = self._resolve_run_model(state.model)
-        effective_model = resolved_model.model if resolved_model is not None else self._agent.model
-        effective_settings = self._resolver_settings(state)
-        if resolved_model is not None and resolved_model.settings is not None:
-            effective_settings = (
-                merge_model_settings(resolved_model.settings, effective_settings)
-                or effective_settings
-            )
+        effective_model, effective_settings = await self._resolve_command_model(
+            state, required=command.requires_model
+        )
 
         new_history: list[ModelMessage] | None = None
 
@@ -285,17 +345,11 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             nonlocal new_history
             new_history = list(messages)
 
-        async def emit_update(update: SessionUpdate) -> None:
-            await self._send_update(turn, update)
+        async def emit(event: CapabilityEvent) -> None:
+            await self._emit_event(turn, event)
 
         async def emit_text(text: str) -> None:
             await self._emit_text(turn, text, thought=False)
-
-        async def emit_context_usage(used_tokens: int, delta_cost: Decimal | None) -> None:
-            spent = state.cost
-            if delta_cost is not None:
-                spent = (spent or Decimal(0)) + delta_cost
-            await self._emit_context_usage_estimate(state, used_tokens=used_tokens, spent=spent)
 
         command_ctx = CommandContext[AgentDepsT](
             session_id=state.session_id,
@@ -306,12 +360,17 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             deps=config.deps,
             model=effective_model,
             model_settings=effective_settings,
-            emit_update=emit_update,
+            emit=emit,
             emit_text=emit_text,
-            emit_context_usage=emit_context_usage,
             replace_history=replace_history,
         )
-        result = await run_command_handler(command, command_ctx)
+        try:
+            result = await run_command_handler(command, command_ctx)
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                await self._finish_outstanding_compactions(turn, status="cancelled", record=True)
+                await self._commit_turn(state, turn)
+            return schema.PromptResponse(stop_reason="cancelled"), None
         if isinstance(result, CommandHandled):
             if result.message:
                 await self._emit_text(turn, result.message, thought=False)

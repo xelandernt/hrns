@@ -8,6 +8,7 @@ from .commands import (
     CommandHandler,
     CommandPrompt,
     CommandResult,
+    CommandStopReason,
     SlashCommand,
     SlashCommands,
     SupportsSlashCommands,
@@ -15,8 +16,8 @@ from .commands import (
     parse_slash_command,
 )
 from .compaction import (
-    COMPACTION_META_KEY,
     Compaction,
+    CompactionCancelled,
     CompactionCompleted,
     CompactionFailed,
     CompactionMode,
@@ -39,14 +40,15 @@ from .subagents import (
 
 __all__ = [
     "AskUser",
-    "COMPACTION_META_KEY",
     "Coder",
     "CommandContext",
     "CommandHandled",
     "CommandHandler",
     "CommandPrompt",
     "CommandResult",
+    "CommandStopReason",
     "Compaction",
+    "CompactionCancelled",
     "CompactionCompleted",
     "CompactionFailed",
     "CompactionMode",

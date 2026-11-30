@@ -60,6 +60,7 @@ from pydantic_ai_harness.compaction import resolve_context_window
 from pydantic_ai_harness.shell import CommandFinishedEvent
 
 from hrns.server.capabilities import (
+    CompactionCancelled,
     CompactionCompleted,
     CompactionFailed,
     CompactionStarted,
@@ -74,7 +75,6 @@ from hrns.server.capabilities import (
     find_skills,
     find_subagents,
 )
-from hrns.server.capabilities.compaction import COMPACTION_META_KEY, _compaction_meta
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
@@ -239,7 +239,7 @@ class SessionRuntime(
                 return updates.update_agent_message_text(f"[Compaction failed: {error}]")
             if update.status != "completed":
                 return None
-            meta = (update.field_meta or {}).get(COMPACTION_META_KEY)
+            meta = (update.field_meta or {}).get(updates.COMPACTION_META_KEY)
             meta_dict = meta if isinstance(meta, dict) else {}
             mode = "auto" if meta_dict.get("mode") == "auto" else "manual"
             tokens_before = meta_dict.get("tokens_before")
@@ -444,7 +444,7 @@ class SessionRuntime(
                 if commands:
                     post_replay.append(
                         updates.update_available_commands(
-                            [command.to_acp() for command in commands]
+                            [updates.available_command(command) for command in commands]
                         )
                     )
                 if self._title is not None:
@@ -612,12 +612,10 @@ class SessionRuntime(
 
         steering = Hooks[AgentDepsT](before_node_run=inject_steering)
         try:
-            skills = await self._resolve_skills(prompt)
-            requested_subagents = self._resolve_subagents(prompt)
-            await self._record_user_blocks(turn, prompt)
-            matched_command = self._find_slash_command(prompt)
-            if matched_command is not None and matched_command[0].handler is not None:
+            matched_command = self.match_handled_command(prompt)
+            if matched_command is not None:
                 command, arguments = matched_command
+                await self._record_user_blocks(turn, prompt)
                 handled_response, rewritten_text = await self._dispatch_slash_command(
                     state, turn, command, arguments
                 )
@@ -625,6 +623,16 @@ class SessionRuntime(
                     return handled_response
                 if rewritten_text is not None:
                     user_content = [rewritten_text]
+                # A command that declared ``requires_model=False`` skipped model validation at
+                # admission; validate setup now before announcing skills or starting the agent.
+                await self._ensure_model_ready(state.model)
+                self.check_prompt_setup()
+                skills = await self._resolve_skills(prompt)
+                requested_subagents = self._resolve_subagents(prompt)
+            else:
+                skills = await self._resolve_skills(prompt)
+                requested_subagents = self._resolve_subagents(prompt)
+                await self._record_user_blocks(turn, prompt)
             run_input = await self._with_skill_instructions(state, user_content, skills)
             run_input = self._with_subagent_requests(run_input, requested_subagents)
             await self._announce_skills(turn, skills)
@@ -768,11 +776,15 @@ class SessionRuntime(
                 await self._fail_outstanding_tool_calls(
                     turn, record=True, raw_output=INTERRUPTED_TOOL_RETURN_CONTENT
                 )
+                await self._finish_outstanding_compactions(turn, status="cancelled", record=True)
                 state.history = history
                 await self._commit_turn(state, turn)
             raise
         except (ModelConnectionError, UsageLimitExceeded) as exc:
             await self._fail_outstanding_tool_calls(turn, record=True)
+            await self._finish_outstanding_compactions(
+                turn, status="failed", error=str(exc) or type(exc).__name__, record=True
+            )
             if captured:
                 earlier_runs = {message.run_id for message in history}
                 for message in captured:
@@ -795,10 +807,13 @@ class SessionRuntime(
                 if captured:
                     history = _committable_history(captured, turn.started)
                 stop_reason = _usage_limit_stop_reason(exc)
-        except Exception:
+        except Exception as exc:
             if self.observer is not None:
                 self.observer.interrupted(captured)
             await self._fail_outstanding_tool_calls(turn)
+            await self._finish_outstanding_compactions(
+                turn, status="failed", error=str(exc) or type(exc).__name__
+            )
             await self._persist_interrupted_plan(state, turn)
             raise
 
@@ -875,6 +890,25 @@ class SessionRuntime(
                 turn.updates.append(update)
             with contextlib.suppress(Exception):
                 await self._deliver_update(update)
+
+    async def _finish_outstanding_compactions(
+        self,
+        turn: _TurnState,
+        *,
+        status: updates.CompactionStatus,
+        error: str | None = None,
+        record: bool = False,
+    ) -> None:
+        """Close any ``in_progress`` compaction entities that lost their terminal event."""
+        for compaction_id, meta in list(turn.active_compactions.items()):
+            turn.active_compactions.pop(compaction_id, None)
+            update = updates.update_compaction(compaction_id, status, error=error, meta=meta)
+            if record:
+                turn.updates.append(update)
+            translated = self._replayable_update(update)
+            if translated is not None:
+                with contextlib.suppress(Exception):
+                    await self._deliver_update(translated)
 
     async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None:
         turn.updates.append(update)
@@ -976,18 +1010,16 @@ class SessionRuntime(
 
     async def _emit_event(self, turn: _TurnState, event: AgentStreamEvent) -> None:
         if isinstance(event, CompactionStarted):
+            meta = updates.compaction_meta(
+                mode=event.mode,
+                tokens_before=event.tokens_before,
+                messages_before=event.messages_before,
+                focus=event.focus,
+            )
+            turn.active_compactions[event.compaction_id] = meta
             await self._send_update(
                 turn,
-                updates.update_compaction(
-                    event.compaction_id,
-                    "in_progress",
-                    meta=_compaction_meta(
-                        mode=event.mode,
-                        tokens_before=event.tokens_before,
-                        messages_before=event.messages_before,
-                        focus=event.focus,
-                    ),
-                ),
+                updates.update_compaction(event.compaction_id, "in_progress", meta=meta),
             )
         elif isinstance(event, CompactionSummaryChunkEvent):
             await self._send_update(
@@ -995,13 +1027,18 @@ class SessionRuntime(
                 updates.update_compaction_summary_chunk(event.compaction_id, event.delta),
             )
         elif isinstance(event, CompactionCompleted):
+            turn.active_compactions.pop(event.compaction_id, None)
+            state = self.state
+            spent = state.cost
+            if event.cost is not None:
+                spent = (spent or Decimal(0)) + event.cost
             await self._send_update(
                 turn,
                 updates.update_compaction(
                     event.compaction_id,
                     "completed",
                     summary=event.summary,
-                    meta=_compaction_meta(
+                    meta=updates.compaction_meta(
                         mode=event.mode,
                         tokens_before=event.tokens_before,
                         tokens_after=event.tokens_after,
@@ -1011,15 +1048,38 @@ class SessionRuntime(
                     ),
                 ),
             )
-            await self._emit_context_usage_estimate(self.state, used_tokens=event.tokens_after)
+            await self._emit_context_usage_estimate(
+                state, used_tokens=event.tokens_after, spent=spent
+            )
         elif isinstance(event, CompactionFailed):
+            turn.active_compactions.pop(event.compaction_id, None)
             await self._send_update(
                 turn,
                 updates.update_compaction(
                     event.compaction_id,
                     "failed",
                     error=event.error,
-                    meta=_compaction_meta(mode=event.mode),
+                    meta=updates.compaction_meta(
+                        mode=event.mode,
+                        tokens_before=event.tokens_before,
+                        messages_before=event.messages_before,
+                        focus=event.focus,
+                    ),
+                ),
+            )
+        elif isinstance(event, CompactionCancelled):
+            turn.active_compactions.pop(event.compaction_id, None)
+            await self._send_update(
+                turn,
+                updates.update_compaction(
+                    event.compaction_id,
+                    "cancelled",
+                    meta=updates.compaction_meta(
+                        mode=event.mode,
+                        tokens_before=event.tokens_before,
+                        messages_before=event.messages_before,
+                        focus=event.focus,
+                    ),
                 ),
             )
         elif isinstance(event, PlanUpdated):

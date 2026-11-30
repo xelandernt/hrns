@@ -162,9 +162,15 @@ and `session/fork` preserve it.
 
 Capabilities attached to an agent (or to per-session `AcpSessionConfig.capabilities`)
 can implement `SupportsSlashCommands` (or use `SlashCommands`) to advertise ACP slash
-commands via `available_commands_update`. When a `session/prompt` begins with `/<name>`,
-the runtime dispatches to the matching command handler before invoking the agent: the
-handler can complete the turn directly (`CommandHandled`), rewrite it into a prompt
+commands via `available_commands_update`. Slash commands queue cleanly behind an active
+turn rather than steering mid-turn. Model-free commands (the default
+`requires_model=False`, such as `/status`) can run even before a provider/model is
+configured; commands that invoke the session model (such as `/compact`) declare
+`requires_model=True` so prompt admission checks model readiness upfront. When a
+`session/prompt` begins with `/<name>`, the runtime records the user message and
+dispatches to the matching command handler before resolving skills/subagents or invoking
+the agent: the handler can emit protocol-agnostic `CapabilityEvent`s via `ctx.emit(...)`,
+complete the turn directly (`CommandHandled`), rewrite it into a prompt
 (`CommandPrompt`), or fall through.
 
 The built-in `hrns` agent includes the reusable `Compaction` capability, which runs

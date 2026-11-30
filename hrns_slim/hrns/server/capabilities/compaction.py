@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
 
+import anyio
 from pydantic_ai import CapabilityEvent, RunContext
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability
@@ -46,23 +47,20 @@ from pydantic_ai_harness.compaction._shared import (
 )
 from pydantic_ai_harness.compaction._summary import is_summary_part
 
-from hrns.server.acp.updates import update_compaction, update_compaction_summary_chunk
-
 from .commands import CommandContext, CommandHandled, SlashCommand
 
 __all__ = [
     "Compaction",
+    "CompactionCancelled",
     "CompactionCompleted",
     "CompactionFailed",
+    "CompactionMode",
     "CompactionStarted",
     "CompactionSummaryChunkEvent",
     "default_file_read_key",
 ]
 
 CompactionMode = Literal["auto", "manual"]
-
-#: The ``_meta`` key on ACP ``compaction_update`` carrying structured hrns metrics.
-COMPACTION_META_KEY = "hrns/compaction"
 
 
 def default_file_read_key(call: ToolCallPart) -> str | None:
@@ -87,7 +85,7 @@ def default_file_read_key(call: ToolCallPart) -> str | None:
 
 @dataclass(kw_only=True)
 class CompactionStarted(CapabilityEvent, namespace="hrns.compaction", name="started"):
-    """Emitted when automatic compaction begins before a model request."""
+    """Emitted when automatic or manual compaction begins."""
 
     compaction_id: str
     mode: CompactionMode
@@ -108,7 +106,7 @@ class CompactionSummaryChunkEvent(
 
 @dataclass(kw_only=True)
 class CompactionCompleted(CapabilityEvent, namespace="hrns.compaction", name="completed"):
-    """Emitted when automatic compaction finishes and changed the history."""
+    """Emitted when automatic or manual compaction finishes."""
 
     compaction_id: str
     mode: CompactionMode
@@ -118,15 +116,30 @@ class CompactionCompleted(CapabilityEvent, namespace="hrns.compaction", name="co
     messages_after: int
     summary: str | None = None
     focus: str | None = None
+    cost: Decimal | None = None
 
 
 @dataclass(kw_only=True)
 class CompactionFailed(CapabilityEvent, namespace="hrns.compaction", name="failed"):
-    """Emitted when automatic compaction fails."""
+    """Emitted when automatic or manual compaction fails."""
 
     compaction_id: str
     mode: CompactionMode
     error: str
+    tokens_before: int | None = None
+    messages_before: int | None = None
+    focus: str | None = None
+
+
+@dataclass(kw_only=True)
+class CompactionCancelled(CapabilityEvent, namespace="hrns.compaction", name="cancelled"):
+    """Emitted when compaction is cancelled before completing."""
+
+    compaction_id: str
+    mode: CompactionMode
+    tokens_before: int | None = None
+    messages_before: int | None = None
+    focus: str | None = None
 
 
 def _latest_summary_text(messages: Sequence[ModelMessage]) -> str | None:
@@ -138,29 +151,6 @@ def _latest_summary_text(messages: Sequence[ModelMessage]) -> str | None:
             if isinstance(part, CompactionPart) and part.content:
                 return part.content
     return None
-
-
-def _compaction_meta(
-    *,
-    mode: CompactionMode,
-    tokens_before: int | None = None,
-    tokens_after: int | None = None,
-    messages_before: int | None = None,
-    messages_after: int | None = None,
-    focus: str | None = None,
-) -> dict[str, object]:
-    payload: dict[str, object] = {"mode": mode}
-    if tokens_before is not None:
-        payload["tokens_before"] = tokens_before
-    if tokens_after is not None:
-        payload["tokens_after"] = tokens_after
-    if messages_before is not None:
-        payload["messages_before"] = messages_before
-    if messages_after is not None:
-        payload["messages_after"] = messages_after
-    if focus:
-        payload["focus"] = focus
-    return {COMPACTION_META_KEY: payload}
 
 
 def _summary_text_delta(event: AgentStreamEvent) -> str | None:
@@ -270,6 +260,7 @@ class Compaction(AbstractCapability[AgentDepsT]):
                 description="Summarize and compact conversation context",
                 input_hint="optional focus instructions",
                 handler=self._handle_compact_command,
+                requires_model=self.summarizer_model is None,
             ),
         )
 
@@ -330,12 +321,25 @@ class Compaction(AbstractCapability[AgentDepsT]):
                 ),
                 tokenizer=self.tokenizer,
             )
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                await ctx.emit(
+                    CompactionCancelled(
+                        compaction_id=compaction_id,
+                        mode="auto",
+                        tokens_before=tokens_before,
+                        messages_before=len(messages),
+                    )
+                )
+            raise
         except Exception as exc:
             await ctx.emit(
                 CompactionFailed(
                     compaction_id=compaction_id,
                     mode="auto",
                     error=str(exc) or type(exc).__name__,
+                    tokens_before=tokens_before,
+                    messages_before=len(messages),
                 )
             )
             raise
@@ -374,14 +378,16 @@ class Compaction(AbstractCapability[AgentDepsT]):
         compaction_id = f"cmp_{uuid4().hex[:12]}"
         tokens_before = estimate_token_count(messages, self.tokenizer)
         messages_before = len(messages)
-        start_meta = _compaction_meta(
-            mode="manual",
-            tokens_before=tokens_before,
-            messages_before=messages_before,
-            focus=focus,
-        )
 
-        await ctx.emit_update(update_compaction(compaction_id, "in_progress", meta=start_meta))
+        await ctx.emit(
+            CompactionStarted(
+                compaction_id=compaction_id,
+                mode="manual",
+                tokens_before=tokens_before,
+                messages_before=messages_before,
+                focus=focus,
+            )
+        )
 
         async def _stream_summary(
             _summary_ctx: RunContext[object],
@@ -390,7 +396,9 @@ class Compaction(AbstractCapability[AgentDepsT]):
             async for event in stream:
                 delta = _summary_text_delta(event)
                 if delta:
-                    await ctx.emit_update(update_compaction_summary_chunk(compaction_id, delta))
+                    await ctx.emit(
+                        CompactionSummaryChunkEvent(compaction_id=compaction_id, delta=delta)
+                    )
 
         summarizer = self._build_summarizer(
             keep_messages=1,
@@ -420,12 +428,28 @@ class Compaction(AbstractCapability[AgentDepsT]):
                 usage=usage,
             )
         except asyncio.CancelledError:
-            await ctx.emit_update(update_compaction(compaction_id, "cancelled", meta=start_meta))
+            with anyio.CancelScope(shield=True):
+                await ctx.emit(
+                    CompactionCancelled(
+                        compaction_id=compaction_id,
+                        mode="manual",
+                        tokens_before=tokens_before,
+                        messages_before=messages_before,
+                        focus=focus,
+                    )
+                )
             raise
         except Exception as exc:
             error_text = str(exc) or type(exc).__name__
-            await ctx.emit_update(
-                update_compaction(compaction_id, "failed", error=error_text, meta=start_meta)
+            await ctx.emit(
+                CompactionFailed(
+                    compaction_id=compaction_id,
+                    mode="manual",
+                    error=error_text,
+                    tokens_before=tokens_before,
+                    messages_before=messages_before,
+                    focus=focus,
+                )
             )
             return CommandHandled(usage=usage, cost=usage.cost)
 
@@ -437,18 +461,18 @@ class Compaction(AbstractCapability[AgentDepsT]):
         ctx.replace_history(compacted)
 
         cost: Decimal | None = usage.cost
-        await ctx.emit_context_usage(tokens_after, cost)
-
-        completed_meta = _compaction_meta(
-            mode="manual",
-            tokens_before=tokens_before,
-            tokens_after=tokens_after,
-            messages_before=messages_before,
-            messages_after=len(compacted),
-            focus=focus,
-        )
-        await ctx.emit_update(
-            update_compaction(compaction_id, "completed", summary=summary, meta=completed_meta)
+        await ctx.emit(
+            CompactionCompleted(
+                compaction_id=compaction_id,
+                mode="manual",
+                tokens_before=tokens_before,
+                tokens_after=tokens_after,
+                messages_before=messages_before,
+                messages_after=len(compacted),
+                summary=summary,
+                focus=focus,
+                cost=cost,
+            )
         )
 
         return CommandHandled(usage=usage, cost=cost)

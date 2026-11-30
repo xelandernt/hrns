@@ -427,10 +427,23 @@ marker; local TUI commands always win on name collision, and `/agent <name>` lis
 and invokes any advertised agent command (including overlaps).
 The built-in `hrns` agent replaces `PruneToolResults` with the reusable `Compaction`
 capability (automatic `TieredCompaction` during turns plus manual `/compact [focus]`
-via `SummarizingCompaction` / `compact_now`). Compaction emits ACP `compaction_update`
-and `compaction_summary_chunk` updates (falling back to agent text for clients that do
-not advertise `session.compaction`), refreshes the context usage gauge, and renders as
+via `SummarizingCompaction` / `compact_now`). Both automatic and manual compaction emit
+protocol-agnostic `CapabilityEvent`s (`CompactionStarted`, `CompactionSummaryChunkEvent`,
+`CompactionCompleted`, `CompactionFailed`, `CompactionCancelled`), which `SessionRuntime`
+translates into ACP `compaction_update` and `compaction_summary_chunk` updates with
+`hrns/compaction` `_meta` (falling back to agent text for v1 clients that do not
+advertise `session.compaction`), refreshes the context usage gauge, and renders as
 an expandable transcript banner with live spinner, token delta, and summary.
+`hrns.server.capabilities.commands` and `hrns.server.capabilities.compaction` have no
+`acp` or `hrns.server.acp` imports: `CommandContext` exposes protocol-agnostic helpers
+(`emit(CapabilityEvent)`, `emit_text`, `replace_history`), and
+ACP formatting (`available_command`, `COMPACTION_META_KEY`, `compaction_meta`) lives in
+`hrns.server.acp.updates`. Capability slash commands skip mid-turn steering (queueing
+behind an active turn), skip skill/subagent resolution when handled directly, keep the
+raw `/<command>` `user_message_chunk` in the persisted transcript to match live ACP
+rendering, and only require model readiness at admission when `SlashCommand.requires_model`
+is set (letting model-free commands like `/status` succeed before a model is configured,
+while commands that fall through to the agent validate model setup before running).
 The built-in server omits `session/resume`.
 `session/delete` returning `-32002` is treated as success. Listing defaults to
 the current workspace.

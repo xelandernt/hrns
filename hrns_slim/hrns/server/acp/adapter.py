@@ -196,10 +196,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.PromptResponse:
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
-            builtin = session._runtime.match_builtin_command(prompt)
-            await session._runtime._ensure_model_ready(session._runtime.state.model)
-            session._runtime.check_prompt_setup()
-            handle = await session._accept(prompt, self._conn, steer=builtin is None)
+            is_command = session._runtime.is_slash_command(prompt)
+            if session._runtime.requires_model_for_prompt(prompt):
+                await session._runtime._ensure_model_ready(session._runtime.state.model)
+                session._runtime.check_prompt_setup()
+            handle = await session._accept(prompt, self._conn, steer=not is_command)
         try:
             with _store_errors():
                 result = await handle.result()
