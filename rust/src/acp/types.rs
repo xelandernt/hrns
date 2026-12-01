@@ -122,7 +122,7 @@ pub struct Services {
     pub local_provider_management: bool,
     pub managed_sessions: bool,
     #[cfg(not(target_family = "wasm"))]
-    pub effort_profile: Option<crate::effort::EffortProfile>,
+    pub model_options_profile: Option<crate::model_options::ModelOptionsProfile>,
 }
 
 pub enum Action {

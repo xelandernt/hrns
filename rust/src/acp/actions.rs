@@ -134,6 +134,7 @@ impl SessionRunner<'_> {
         category: SessionConfigOptionCategory,
         model_change: Option<ModelChange>,
     ) {
+        let option_id = id.clone();
         let mut request =
             SetSessionConfigOptionRequest::new(self.session.session_id().clone(), id, value);
         if matches!(model_change, Some(ModelChange::Provider)) {
@@ -152,7 +153,7 @@ impl SessionRunner<'_> {
             Ok(reply) => {
                 let options = reply.config_options;
                 #[cfg(not(target_family = "wasm"))]
-                let options = if let Some(profile) = &self.services.effort_profile {
+                let options = if let Some(profile) = &self.services.model_options_profile {
                     match category {
                         SessionConfigOptionCategory::Model => {
                             profile
@@ -160,13 +161,13 @@ impl SessionRunner<'_> {
                                     self.session.connection(),
                                     self.session.session_id(),
                                     options,
-                                    true,
                                     &self.events,
                                 )
                                 .await
                         }
-                        SessionConfigOptionCategory::ThoughtLevel => {
-                            profile.remember(&options, &self.events).await;
+                        SessionConfigOptionCategory::ThoughtLevel
+                        | SessionConfigOptionCategory::ModelConfig => {
+                            profile.remember(&options, &option_id, &self.events).await;
                             options
                         }
                         _ => options,
@@ -175,7 +176,7 @@ impl SessionRunner<'_> {
                     options
                 };
                 #[cfg(target_family = "wasm")]
-                let _ = category;
+                let _ = (category, option_id);
                 Ok(options)
             }
             Err(error) => Err(error.message),

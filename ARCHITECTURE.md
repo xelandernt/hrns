@@ -892,16 +892,20 @@ default. The same allowed values drive advertisement and validation. An explicit
 session choice takes precedence over `[model_settings].thinking`, and the adapter
 validates the effective setting before inference.
 
-The terminal saves the selected effort in `[local_model_effort]` for Local mode and
-`[profile.<name>.model_effort]` for named connections. Each key is the model id advertised
-by the agent, such as `"work-openai:gpt-5.2"` for the built-in runtime. The terminal
-restores a saved value through ACP after creating a session or switching models if the
-agent still offers that value. A built-in model switch without an applicable preference
-uses the provider default. Loaded sessions retain their stored ACP selections, and
-external agents supply the session's effort when there is no applicable saved preference.
-The Python launcher supplies the resolved profile and its configuration file to the
-native client. Rust updates the profile's TOML table after a successful ACP option
-response. An in-app switch to a different transport has no saved profile.
+The terminal saves selected reasoning effort (`thought_level`) and model configuration
+(`model_config`) options in `[local_model_options.<model>]` for Local mode and
+`[profile.<name>.model_options.<model>]` for named connections. Each model key is the
+model id advertised by the agent, such as `"work-openai:gpt-5.2"` for the built-in
+runtime, and each inner key is the ACP config option id (such as `effort` or
+`context_window`). The terminal restores saved values through ACP after creating a session
+or switching models if the agent still offers each value. Switching to a different model on
+the built-in server clears session setting selections so options reset to the new model's
+defaults before saved preferences are applied. Loaded sessions retain their stored ACP
+selections, and external agents supply the session's defaults when there is no applicable
+saved preference. The Python launcher supplies the resolved profile and its configuration
+file to the native client via `--model-options-profile`. Rust updates the profile's TOML
+table after a successful ACP option response. An in-app switch to a different transport
+has no saved profile.
 
 ## Usage reporting
 

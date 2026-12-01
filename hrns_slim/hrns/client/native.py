@@ -39,9 +39,9 @@ def run_native_tui(
     env = dict(os.environ)
     env.pop("HRNS_TUI_TOKEN", None)
     argv = [executable, "--client-io", client_io]
-    effort = _effort_profile(config, target)
-    if effort is not None:
-        argv.extend(("--effort-profile", json.dumps(effort)))
+    model_options = _model_options_profile(config, target)
+    if model_options is not None:
+        argv.extend(("--model-options-profile", json.dumps(model_options)))
     if theme:
         argv.extend(("--theme", theme))
     if config.config_file:
@@ -84,7 +84,9 @@ def run_native_tui(
         raise HrnsClientError(f"Could not launch the native TUI: {exc.strerror}") from exc
 
 
-def _effort_profile(config: HrnsConfig, target: ConnectionTarget) -> dict[str, object] | None:
+def _model_options_profile(
+    config: HrnsConfig, target: ConnectionTarget
+) -> dict[str, object] | None:
     """Resolve the named connection and its TOML source in the launcher's workspace."""
     name = target.profile_name
     builtin = is_builtin_hrns(target.profile)
@@ -93,8 +95,7 @@ def _effort_profile(config: HrnsConfig, target: ConnectionTarget) -> dict[str, o
     return {
         "path": str(config.path.resolve()),
         "profile": name,
-        "builtin": builtin,
-        "values": config.local_model_effort if name is None else target.profile.model_effort,
+        "values": config.local_model_options if name is None else target.profile.model_options,
     }
 
 

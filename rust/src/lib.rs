@@ -19,9 +19,9 @@ mod client_io;
 #[cfg(not(target_family = "wasm"))]
 mod config_file;
 #[cfg(not(target_family = "wasm"))]
-mod effort;
-#[cfg(not(target_family = "wasm"))]
 mod mcp;
+#[cfg(not(target_family = "wasm"))]
+mod model_options;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(target_family = "wasm")]

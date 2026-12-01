@@ -135,7 +135,7 @@ class Profile(BaseModel):
     client_io: ClientIoMode | None = None
     default: bool = False
     notes: str = ""
-    model_effort: dict[str, str] = Field(default_factory=dict)
+    model_options: dict[str, dict[str, str]] = Field(default_factory=dict)
 
     @property
     def is_remote(self) -> bool:
@@ -368,7 +368,7 @@ class HrnsConfig(BaseSettings):
         default_factory=TuiSettings,
         description="Terminal preferences.",
     )
-    local_model_effort: dict[str, str] = Field(default_factory=dict)
+    local_model_options: dict[str, dict[str, str]] = Field(default_factory=dict)
 
     # ------------------------------------------------------------ runtime
 

@@ -25,7 +25,7 @@ use crate::acp::{
 };
 use crate::app::{App, Key, LocalEffect, Startup};
 use crate::attachments;
-use crate::effort::EffortProfile;
+use crate::model_options::ModelOptionsProfile;
 use crate::socket;
 use crate::transcript::ACTION_FRAME_MILLIS;
 
@@ -63,7 +63,7 @@ struct Options {
     client_io: ClientIoMode,
     theme: Option<String>,
     mcp_config: Option<PathBuf>,
-    effort_profile: Option<EffortProfile>,
+    model_options_profile: Option<ModelOptionsProfile>,
 }
 
 impl Options {
@@ -75,7 +75,7 @@ impl Options {
         let mut client_io = None;
         let mut theme = None;
         let mut mcp_config = None;
-        let mut effort_profile = None;
+        let mut model_options_profile = None;
         while let Some(arg) = argv.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
@@ -92,11 +92,13 @@ impl Options {
                         argv.next().ok_or("--mcp-config requires a path")?,
                     ));
                 }
-                "--effort-profile" if effort_profile.is_none() => {
-                    let settings = argv.next().ok_or("--effort-profile requires settings")?;
-                    effort_profile = Some(
+                "--model-options-profile" if model_options_profile.is_none() => {
+                    let settings = argv
+                        .next()
+                        .ok_or("--model-options-profile requires settings")?;
+                    model_options_profile = Some(
                         serde_json::from_str(&settings)
-                            .map_err(|_| "Invalid effort profile settings")?,
+                            .map_err(|_| "Invalid model options profile settings")?,
                     );
                 }
                 "--cwd" if cwd.is_none() => {
@@ -153,7 +155,7 @@ impl Options {
             client_io,
             theme,
             mcp_config,
-            effort_profile,
+            model_options_profile,
         }))
     }
 
@@ -202,7 +204,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let services = Services {
         client_io: options.client_io,
         mcp_config: options.mcp_config.clone(),
-        effort_profile: options.effort_profile.clone(),
+        model_options_profile: options.model_options_profile.clone(),
         ..Services::default()
     };
     let (shutdown, stop_rx) = mpsc::unbounded();
@@ -690,7 +692,7 @@ async fn connect(
     mut services: Services,
 ) -> Result<(), String> {
     if transport != startup {
-        services.effort_profile = None;
+        services.model_options_profile = None;
     }
     match transport {
         Target::Local { command, args } => {

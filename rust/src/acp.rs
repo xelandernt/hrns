@@ -507,15 +507,9 @@ async fn run_connection(
 
     let options = options.unwrap_or_default();
     #[cfg(not(target_family = "wasm"))]
-    let options = if !loaded && let Some(profile) = &services.effort_profile {
+    let options = if !loaded && let Some(profile) = &services.model_options_profile {
         profile
-            .restore(
-                session.connection(),
-                session.session_id(),
-                options,
-                false,
-                &events,
-            )
+            .restore(session.connection(), session.session_id(), options, &events)
             .await
     } else {
         options

@@ -45,8 +45,8 @@ options = { timeout = 60 }             # extra keyword arguments for the provide
 type = "openai"
 base_url = "http://127.0.0.1:11434/v1"
 
-[local_model_effort]
-"deepseek:deepseek-flash" = "high"
+[local_model_options."deepseek:deepseek-flash"]
+effort = "high"
 
 [thinking]
 levels = ["low", "medium", "high"]     # which reasoning efforts sessions may select
@@ -179,23 +179,30 @@ different endpoints and keys under one provider implementation.
 The built-in agent forwards ordinary request settings such as `max_tokens` to each
 run. See the [Pydantic AI model settings reference](https://ai.pydantic.dev/api/settings/).
 
-### Saved reasoning effort
+### Saved model options
 
-`/effort` applies the choice to the current session. The terminal remembers it in
-`[local_model_effort]` for Local mode or `[profile.<name>.model_effort]` for a named
-connection. Use the model ID advertised over ACP. The built-in agent uses
-`provider-entry:model` IDs.
+Reasoning effort (`/effort`) and `model_config` options (such as Copilot `context_window`
+in `/models`) apply to the current session. The terminal remembers them per model in
+`[local_model_options.<model>]` for Local mode or `[profile.<name>.model_options.<model>]`
+for a named connection. Each model key is the model ID advertised over ACP (the built-in
+agent uses `provider-entry:model` IDs), and each inner key is the ACP option ID.
 
 ```toml
-[local_model_effort]
-"openai:gpt-5.2" = "high"
+[local_model_options."openai:gpt-5.2"]
+effort = "high"
 
-[profile.work.model_effort]
-"openai:gpt-5.2" = "low"
+[local_model_options."copilot:gemini-4-neon"]
+effort = "high"
+context_window = "extended"
+
+[profile.work.model_options."openai:gpt-5.2"]
+effort = "low"
 ```
 
-The terminal restores a saved choice in new sessions and after a model switch when
-the server still offers it. A loaded session uses its stored ACP choice if available.
+The terminal restores saved choices in new sessions and after a model switch when
+the server still offers them. Switching to a model with no saved preference resets
+options to that model's defaults. A loaded session uses its stored ACP choices if
+available.
 
 ### `[thinking]`
 

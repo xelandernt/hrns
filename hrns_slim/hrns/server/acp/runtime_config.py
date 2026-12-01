@@ -430,6 +430,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         next_model = choices[0].model_id if choices else None
         if state.model == next_model:
             return False
+        state.setting_selections.clear()
         state.model = next_model
         return True
 
@@ -498,6 +499,8 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
                 )
             if remember_model is not None:
                 await remember_model(value)
+            if state.model != value:
+                state.setting_selections.clear()
             state.model = value
             self._reconcile_setting_selections(state)
         elif config_id == _PERMISSIONS_CONFIG_ID:
