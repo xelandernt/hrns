@@ -343,7 +343,7 @@ from collections.abc import Mapping, Sequence
 
 from pydantic_ai.settings import ModelSettings
 
-from hrns.server.acp import SettingChoice, SettingOption
+from hrns.server.models import SettingChoice, SettingOption
 
 
 def list_options(self, model_id: str) -> Sequence[SettingOption]:
@@ -399,13 +399,15 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.settings import ModelSettings
 
-from hrns.server.acp import (
+from hrns.server.models import (
     ModelChoice,
+    ProviderModelResolver,
+    ResolvedModel,
+)
+from hrns.server.providers import (
     ProviderConfig,
     ProviderDescriptor,
-    ProviderModelResolver,
     ProviderRoute,
-    ResolvedModel,
 )
 
 

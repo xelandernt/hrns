@@ -39,6 +39,7 @@ pub struct Field {
     pub description: Option<String>,
     pub kind: FieldKind,
     pub required: bool,
+    pub secret: bool,
     pub custom_key: Option<String>,
 }
 
@@ -410,12 +411,19 @@ impl Form {
 fn field_from_schema(key: &str, property: &ElicitationPropertySchema, required: bool) -> Field {
     let mut title = key.to_owned();
     let mut description = None;
+    let mut secret = false;
     let kind = match property {
         ElicitationPropertySchema::String(schema) => {
             if let Some(name) = &schema.title {
                 name.clone_into(&mut title);
             }
             description.clone_from(&schema.description);
+            secret = schema
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("hrns/secret"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_else(|| looks_like_secret_key(key));
             let options = schema
                 .one_of
                 .as_ref()
@@ -512,7 +520,106 @@ fn field_from_schema(key: &str, property: &ElicitationPropertySchema, required: 
         description,
         kind,
         required,
+        secret,
         custom_key: None,
+    }
+}
+
+fn looks_like_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.ends_with("_token")
+        || lower == "token"
+}
+
+/// Accept only `https://` or `http://` URLs with a non-empty host and no control chars.
+pub fn is_safe_http_url(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty() && !authority.starts_with('@')
+}
+
+#[derive(Clone, Debug)]
+pub enum Prompt {
+    Form(Form),
+    Url {
+        elicitation_id: String,
+        url: String,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct UrlState {
+    pub elicitation_id: String,
+    pub url: String,
+    pub message: String,
+    pub opened: bool,
+}
+
+impl UrlState {
+    pub fn new(elicitation_id: String, url: String, message: String) -> Self {
+        Self {
+            elicitation_id,
+            url,
+            message,
+            opened: false,
+        }
+    }
+}
+
+pub enum ElicitationState {
+    Form(FormState),
+    Url(UrlState),
+}
+
+impl ElicitationState {
+    pub fn from_prompt(prompt: Prompt) -> Self {
+        match prompt {
+            Prompt::Form(form) => Self::Form(FormState::new(form)),
+            Prompt::Url {
+                elicitation_id,
+                url,
+                message,
+            } => Self::Url(UrlState::new(elicitation_id, url, message)),
+        }
+    }
+
+    pub fn url_elicitation_id(&self) -> Option<&str> {
+        match self {
+            Self::Url(state) => Some(state.elicitation_id.as_str()),
+            Self::Form(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ElicitationReply {
+    Accept(BTreeMap<String, ElicitationContentValue>),
+    AcceptUrl,
+    Decline,
+    Cancel,
+}
+
+impl ElicitationReply {
+    pub fn into_response(self) -> CreateElicitationResponse {
+        match self {
+            Self::Accept(answers) => accept(answers),
+            Self::AcceptUrl => accept_url(),
+            Self::Decline => decline(),
+            Self::Cancel => cancel(),
+        }
     }
 }
 
@@ -522,17 +629,30 @@ pub fn accept(answers: BTreeMap<String, ElicitationContentValue>) -> CreateElici
     ))
 }
 
+pub fn accept_url() -> CreateElicitationResponse {
+    CreateElicitationResponse::new(ElicitationAction::Accept(ElicitationAcceptAction::new()))
+}
+
 pub fn decline() -> CreateElicitationResponse {
     CreateElicitationResponse::new(ElicitationAction::Decline)
 }
 
-/// Split a request into a displayable form, if the client can render its mode.
-pub fn display(request: &CreateElicitationRequest) -> Option<Form> {
+pub fn cancel() -> CreateElicitationResponse {
+    CreateElicitationResponse::new(ElicitationAction::Cancel)
+}
+
+/// Split a request into a displayable prompt, if the client can render its mode.
+pub fn display(request: &CreateElicitationRequest) -> Option<Prompt> {
     match &request.mode {
-        ElicitationMode::Form(form) => Some(Form::from_schema(
+        ElicitationMode::Form(form) => Some(Prompt::Form(Form::from_schema(
             request.message.clone(),
             &form.requested_schema,
-        )),
+        ))),
+        ElicitationMode::Url(url) => is_safe_http_url(&url.url).then(|| Prompt::Url {
+            elicitation_id: url.elicitation_id.0.to_string(),
+            url: url.url.clone(),
+            message: request.message.clone(),
+        }),
         _ => None,
     }
 }

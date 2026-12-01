@@ -80,10 +80,10 @@ from hrns.server.capabilities import (
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
+from ..models import ModelResolver, merge_settings
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
 from .interactions import Interactions
-from .models import ModelResolver, merge_settings
 from .permission import (
     DEFAULT_PERMISSION_MODES,
     PermissionPolicy,

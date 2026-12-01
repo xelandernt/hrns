@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Annotated
 
 from acp import schema
+from acp.interfaces import Client
 from cyclopts import App, Parameter
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.settings import ModelSettings
@@ -72,9 +73,24 @@ def run(
     cwd: Annotated[str, Parameter(help="Workspace root.")] = ".",
     setup: Annotated[bool, Parameter(show=False)] = False,
     local_daemon: Annotated[bool, Parameter(show=False)] = False,
+    terminal_login: Annotated[str | None, Parameter(show=False)] = None,
 ) -> None:
     """Run the configured agent as an ACP stdio server."""
     settings = load_settings(config, env_only=env_only)
+    if terminal_login is not None:
+        from .provider_login import ProviderLoginError, parse_auth_method_id, run_terminal_login
+
+        parsed = parse_auth_method_id(terminal_login)
+        if parsed is None:
+            raise SystemExit(f"Unknown sign-in method {terminal_login!r}.")
+        provider_name, method = parsed
+        try:
+            entry = settings.require_entry(provider_name)
+            asyncio.run(run_terminal_login(provider_name, entry, method))
+        except (ProviderLoginError, ValueError) as exc:
+            raise SystemExit(str(exc)) from None
+        print(f"Signed in to {provider_name}.")
+        return
 
     resolver = RuntimeModelResolver(settings)
     has_live_catalogs = any(
@@ -139,6 +155,21 @@ def run(
             _allow_unconfigured=True,
         )
 
+    async def _auth_handler(
+        method_id: str,
+        conn: Client,
+        capabilities: schema.ClientCapabilities | None,
+        request_id: int | str,
+    ) -> None:
+        await resolver.authenticate_method(
+            method_id, conn=conn, capabilities=capabilities, request_id=request_id
+        )
+
+    auth_methods_provider = (
+        None if env_only else lambda terminal: resolver.auth_methods(terminal_supported=terminal)
+    )
+    auth_handler = None if env_only else _auth_handler
+
     model_memory = remember_model if scope is not None else None
     mcp_capabilities = schema.McpCapabilities(acp=True, http=True, sse=True)
     background_refresh = has_live_catalogs and not env_only
@@ -158,6 +189,8 @@ def run(
         def adapter():
             connection = registration.connection()
             connection._provider_editor = None if env_only else resolver.provider_editor()
+            connection._auth_methods_provider = auth_methods_provider
+            connection._authenticate_handler = auth_handler
             connection._remember_model = model_memory
             return connection
 
@@ -178,6 +211,8 @@ def run(
         attachment_config=_attachment_config,
         mcp_capabilities=mcp_capabilities,
         _provider_editor=None if env_only else resolver.provider_editor(),
+        _auth_methods=auth_methods_provider,
+        _authenticate=auth_handler,
         _remember_model=model_memory,
         _on_start=refresh_catalogs if background_refresh else None,
     )

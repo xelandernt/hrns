@@ -223,13 +223,25 @@ server unless its configuration already grants consent. `always allow`
 updates the local TOML file. Local and remote Harness servers consume the same
 declarations. Browser sessions omit client MCP capabilities.
 
-Agent forms (`elicitation/create`) render as a dock above the composer. A form
-walks its fields in order: typing edits text and number fields, `1`-`6` choose,
-toggle or advance a choice field, `y`/`n` answer booleans, `Enter` moves on and
-submits the last field, and `Esc` declines. Multi-select fields toggle without
-advancing. Required fields that are unanswered block submission with an inline
-error. A form the client cannot render is declined rather than ignored, so the
-agent receives a result instead of waiting forever.
+Agent elicitations (`elicitation/create` in both `form` and `url` modes) render
+as a dock above the composer. A form walks its fields in order: typing edits text
+and number fields, `1`-`6` choose, toggle or advance a choice field, `y`/`n` answer
+booleans, `Enter` moves on and submits the last field, `d` declines (when not in a
+text input), and `Esc` cancels. Multi-select fields toggle without advancing.
+Required fields that are unanswered block submission with an inline error. A URL
+elicitation shows the agent's message and URL, opens the browser on `Enter`/`o`
+(responding `accept` and waiting for `elicitation/complete`), copies the URL on
+`c`, declines on `d`, and cancels on `Esc`; `elicitation/complete` automatically
+closes the matching dock. An elicitation mode the client cannot render is declined
+rather than ignored, so the agent receives a result instead of waiting forever.
+
+Both native and web clients inspect `initialize.authMethods` and support standard
+ACP authentication: if `session/new` or `session/load` returns `auth_required`
+(`-32000`), the client opens an authentication method picker, runs the chosen
+`AuthMethod` (`authenticate` for `agent` methods; suspending the TUI to invoke the
+agent command with `args`/`env` for `terminal` methods on native stdio/local
+connections where `clientCapabilities.auth.terminal` is advertised), and retries
+opening the session. `/login` opens the same picker on demand for any ACP agent.
 
 Both frontends keep one action queue for the process lifetime and can retry the
 transport after a disconnect. `Ctrl-R`, or the `/reconnect` command, starts
@@ -809,13 +821,22 @@ configured providers that currently advertise no models). The native client also
 advertises `clientCapabilities.session.configOptions.boolean: {}` during `initialize`
 so agents may expose boolean config options alongside selects.
 
-The built-in agent advertises `hrns/providers/manage`. The native
-client enables it for the local Harness server. The private
-`_hrns/providers/*` requests list and edit local TOML entries and manage one
-active sign-in per runtime. A completed attempt releases the runtime for the next
-sign-in or edit. Its result is available to the connection that started it.
-Saving provider settings and authenticating are separate operations.
+The built-in agent advertises `hrns/providers/manage` and exposes configured
+provider sign-ins via standard ACP `initialize.authMethods` (`<provider>:<method>`).
+The native client enables `_hrns/providers/list`, `_hrns/providers/save`, and
+`_hrns/providers/remove` for persistent local TOML provider CRUD, while all
+provider sign-in runs over standard ACP `authenticate`: API key entry uses
+request-scoped `elicitation.form`, Copilot device flow and Codex OAuth use
+request-scoped `elicitation.url` with `elicitation/complete`, and AWS SSO uses
+`AuthMethod::Terminal` (`--terminal-login <id>`) when the client advertises
+`clientCapabilities.auth.terminal` (falling back to server-side execution
+otherwise). Saving provider settings and authenticating are separate operations.
 Edits and successful sign-ins refresh ACP model options for open sessions.
+`ModelResolver`, `SettingOption`, `ModelChoice`, `ResolvedModel`,
+`ModelSetupError`, and provider registry types (`ProviderDisabled`,
+`ProviderRegistry`, `InMemoryProviderRegistry`) live under `hrns.server.models`
+and `hrns.server.providers` so server capabilities do not depend on
+`hrns.server.acp`.
 The built-in agent caches live Copilot and Codex catalogs in the local session
 database (scoped to the active configuration file, provider entry, provider type,
 and base URL) so startup serves cached models immediately without blocking on

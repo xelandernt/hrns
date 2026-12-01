@@ -205,7 +205,36 @@ fn apply_effect(app: &mut App, requests: &mpsc::UnboundedSender<Connection>, eff
             let _ = requests.unbounded_send(Connection::Switch(target));
         }
         LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
-        LocalEffect::Copy(_) | LocalEffect::Export { .. } | LocalEffect::Attach(_) => {}
+        LocalEffect::OpenUrl(url) => {
+            if !crate::elicitation::is_safe_http_url(&url) {
+                app.event(Event::Warning(
+                    "Refused to open URL with an unsupported scheme.".into(),
+                ));
+            } else if let Some(win) = window()
+                && win.open_with_url_and_target(&url, "_blank").is_err()
+            {
+                app.event(Event::Warning(
+                    "Browser blocked opening the URL; copy it with `c`.".into(),
+                ));
+            }
+        }
+        LocalEffect::TerminalAuth { request, respond } => {
+            let message = "Terminal authentication is unavailable in the web client.".to_owned();
+            if let Some(sender) = respond {
+                let _ = sender.send(acp::AuthChoice::TerminalFinished(Err(message.clone())));
+            }
+            app.event(Event::Authenticated {
+                method_id: request.method_id,
+                result: Err(message),
+            });
+        }
+        LocalEffect::Copy(text) => {
+            if let Some(win) = window() {
+                let clipboard = win.navigator().clipboard();
+                let _ = clipboard.write_text(&text);
+            }
+        }
+        LocalEffect::Export { .. } | LocalEffect::Attach(_) => {}
     }
 }
 

@@ -196,7 +196,10 @@ def _client_capabilities(capabilities: _V2.ClientCapabilities | None) -> v1.Clie
     if capabilities.elicitation is not None:
         payload["elicitation"] = _payload(capabilities.elicitation)
     if capabilities.auth is not None:
-        payload["auth"] = _payload(capabilities.auth)
+        auth_payload = _payload(capabilities.auth)
+        if "terminal" in auth_payload:
+            auth_payload["terminal"] = auth_payload["terminal"] is not None
+        payload["auth"] = auth_payload
     return v1.ClientCapabilities.model_validate(payload)
 
 
@@ -227,10 +230,14 @@ def _auth_methods(methods: Sequence[Any] | None) -> list[Any]:
     converted = []
     for method in methods:
         name = type(method).__name__
-        target = getattr(_V2, name, None)
+        target_name = "AgentAuthMethod" if name == "AuthMethodAgent" else name
+        target = getattr(_V2, target_name, None)
         if target is None:
             continue
-        converted.append(target.model_validate(_renamed(_payload(method), {"id": "methodId"})))
+        raw = _renamed(_payload(method), {"id": "methodId"})
+        if isinstance(raw.get("env"), dict):
+            raw["env"] = [{"name": k, "value": v} for k, v in raw["env"].items()]
+        converted.append(target.model_validate(raw))
     return converted
 
 
@@ -326,10 +333,12 @@ class AcpV2Bridge(AcpClient):
             message=message,
             mode="url" if url is not None else "form",
             session_id=getattr(mode, "session_id", None),
+            request_id=getattr(mode, "request_id", None),
             tool_call_id=getattr(mode, "tool_call_id", None),
             requested_schema=_V2.ElicitationSchema.model_validate(_payload(mode.requested_schema))
             if getattr(mode, "requested_schema", None) is not None
             else None,
+            elicitation_id=getattr(mode, "elicitation_id", None),
             url=url,
         )
         return _CREATE_ELICITATION_RESPONSE.validate_python(_payload(response))

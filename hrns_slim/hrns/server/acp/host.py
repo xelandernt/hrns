@@ -24,8 +24,8 @@ from pydantic_ai.usage import UsageLimits
 from hrns.shared.config import PermissionMode
 
 from .._types import PrincipalT
+from ..models import ModelResolver
 from .content import PromptContentBlock
-from .models import ModelResolver
 from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_permission_modes
 from .presentation import ToolCallPresenter
 from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt

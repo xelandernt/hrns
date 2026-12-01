@@ -16,9 +16,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from hrns.server.capabilities import SkillInfo, Skills, SubAgentInfo, SubAgents
 from hrns.shared.config import PermissionMode
 
-from . import updates
-from .content import PromptContentBlock
-from .models import (
+from ..models import (
     ModelChoice,
     ModelResolver,
     ModelSetupError,
@@ -26,7 +24,9 @@ from .models import (
     SettingOption,
     merge_settings,
 )
-from .providers import ProviderDisabled
+from ..providers import ProviderDisabled
+from . import updates
+from .content import PromptContentBlock
 from .runtime_types import (
     _MODEL_CONFIG_ID,
     _PERMISSIONS_CONFIG_ID,

@@ -20,7 +20,7 @@ use futures::channel::oneshot;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::client_io::ClientIo;
-use crate::elicitation;
+use crate::elicitation::{self, ElicitationReply};
 
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{exit_status, wait_for_terminal_exit, with_client_io, with_client_io_blocking};
@@ -224,18 +224,25 @@ impl SessionRunner<'_> {
         request: CreateElicitationRequest,
         responder: Responder<CreateElicitationResponse>,
     ) -> Result<(), Error> {
-        let Some(form) = elicitation::display(&request) else {
+        let Some(prompt) = elicitation::display(&request) else {
             return responder.respond(elicitation::decline());
         };
         let session_id = elicitation_session_id(&request);
         let (sender, receiver) = oneshot::channel();
         self.send_event(Event::Elicitation {
             session_id,
-            form,
+            prompt,
             respond: sender,
         });
-        self.elicitations
-            .push(async move { (responder, receiver.await.ok().flatten()) }.boxed_local());
+        self.elicitations.push(
+            async move {
+                (
+                    responder,
+                    receiver.await.unwrap_or(ElicitationReply::Cancel),
+                )
+            }
+            .boxed_local(),
+        );
         Ok(())
     }
 

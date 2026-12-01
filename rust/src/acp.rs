@@ -5,26 +5,27 @@ mod rpc;
 mod tools;
 mod types;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, BooleanConfigOptionCapabilities, ClientCapabilities,
-    ClientSessionCapabilities, CompactionCapabilities, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, ElicitationCapabilities, ElicitationContentValue,
-    ElicitationFormCapabilities, FileSystemCapabilities, ForkSessionRequest, ForkSessionResponse,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, McpServer,
-    NewSessionRequest, NoticeCapabilities, PlanCapabilities, PromptRequest,
-    RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption,
+    AgentCapabilities, AuthCapabilities, AuthMethod, AuthenticateRequest,
+    BooleanConfigOptionCapabilities, ClientCapabilities, ClientSessionCapabilities,
+    CompactionCapabilities, CompleteElicitationNotification, ContentBlock,
+    CreateElicitationRequest, CreateElicitationResponse, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
+    ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
+    LoadSessionRequest, McpServer, NewSessionRequest, NoticeCapabilities, PlanCapabilities,
+    PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption,
     SessionConfigOptionsCapabilities, SessionId, SubagentCapabilities,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
     Agent, Client, Dispatch, DynamicHandlerGuard, Error, ErrorCode, HandleDispatchFrom, Handled,
-    Responder, schema::ProtocolVersion, util::MatchDispatchFrom,
+    RequestCancellationHandle, Responder, schema::ProtocolVersion, util::MatchDispatchFrom,
 };
 use futures::channel::{mpsc, oneshot};
 use futures::future::LocalBoxFuture;
@@ -34,18 +35,18 @@ use serde_json::{Map, Value};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::client_io::ClientIo;
-use crate::elicitation;
+use crate::elicitation::{self, ElicitationReply};
 #[cfg(not(target_family = "wasm"))]
 use crate::mcp_types::{AcpMcpRequest, AcpMcpResponse};
 
 pub use rpc::request_error;
 pub use tools::{ToolDisplay, status_label};
 pub use types::{
-    Action, Actions, AgentCommand, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget,
-    Connection, Event, Events, ExecutionState, ExecutionStatus, LoginMethod, ModelChange,
+    Action, Actions, AgentCommand, AuthChoice, ClientIoMode, CompactionEvent, CompactionPhase,
+    ConnectTarget, Connection, Event, Events, ExecutionState, ExecutionStatus, ModelChange,
     NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent,
-    ProviderEdit, ProviderInfo, ProviderLoginState, Services, SessionActivity, SessionConnection,
-    SessionPage, SessionTarget, SubagentEvent, SubagentPhase, SubagentStreamEvent,
+    ProviderEdit, ProviderInfo, Services, SessionActivity, SessionConnection, SessionPage,
+    SessionTarget, SubagentEvent, SubagentPhase, SubagentStreamEvent, TerminalAuthRequest,
     session_activity,
 };
 
@@ -61,15 +62,11 @@ type PermissionFuture = LocalBoxFuture<
     ),
 >;
 
-type ElicitationFuture = LocalBoxFuture<
-    'static,
-    (
-        Responder<CreateElicitationResponse>,
-        Option<BTreeMap<String, ElicitationContentValue>>,
-    ),
->;
+type ElicitationFuture =
+    LocalBoxFuture<'static, (Responder<CreateElicitationResponse>, ElicitationReply)>;
 
 type McpJobFuture = LocalBoxFuture<'static, Event>;
+type AuthJobFuture = LocalBoxFuture<'static, Event>;
 
 struct SessionFeatures {
     list_supported: bool,
@@ -333,6 +330,8 @@ struct SessionRunner<'a> {
     permissions: FuturesUnordered<PermissionFuture>,
     elicitations: FuturesUnordered<ElicitationFuture>,
     mcp_jobs: FuturesUnordered<McpJobFuture>,
+    auth_jobs: FuturesUnordered<AuthJobFuture>,
+    auth_cancel: Option<RequestCancellationHandle>,
     btw: Option<btw::ActiveBtw>,
     btw_active_request: Option<u64>,
     btw_start_cancel: Option<oneshot::Sender<()>>,
@@ -353,6 +352,7 @@ pub async fn connect(
     services: Services,
 ) -> Result<(), Error> {
     let notifications = events.clone();
+    let complete_events = events.clone();
     let elicit_events = events.clone();
     #[cfg(not(target_family = "wasm"))]
     let provider = crate::mcp::Provider::default();
@@ -368,9 +368,18 @@ pub async fn connect(
             },
             agent_client_protocol::on_receive_notification!(),
         )
+        .on_receive_notification(
+            async move |notification: CompleteElicitationNotification, _| {
+                let _ = complete_events.unbounded_send(Event::ElicitationCompleted {
+                    elicitation_id: notification.elicitation_id.0.to_string(),
+                });
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_request(
-            async move |request: CreateElicitationRequest, responder, _cx| {
-                handle_connection_elicitation(request, responder, &elicit_events).await
+            async move |request: CreateElicitationRequest, responder, cx| {
+                handle_connection_elicitation(request, responder, cx, &elicit_events)
             },
             agent_client_protocol::on_receive_request!(),
         );
@@ -407,25 +416,27 @@ pub async fn connect(
         .await
 }
 
-async fn handle_connection_elicitation(
+fn handle_connection_elicitation(
     request: CreateElicitationRequest,
     responder: agent_client_protocol::v1::Responder<CreateElicitationResponse>,
+    cx: ConnectionTo<Agent>,
     events: &Events,
 ) -> Result<(), Error> {
-    let Some(form) = elicitation::display(&request) else {
+    let Some(prompt) = elicitation::display(&request) else {
         return responder.respond(elicitation::decline());
     };
     let session_id = elicitation_session_id(&request);
     let (sender, receiver) = oneshot::channel();
     let _ = events.unbounded_send(Event::Elicitation {
         session_id,
-        form,
+        prompt,
         respond: sender,
     });
-    match receiver.await.ok().flatten() {
-        Some(answers) => responder.respond(elicitation::accept(answers)),
-        None => responder.respond(elicitation::decline()),
-    }
+    cx.spawn(async move {
+        let reply = receiver.await.unwrap_or(ElicitationReply::Cancel);
+        let _ = responder.respond(reply.into_response());
+        Ok(())
+    })
 }
 
 pub(super) fn elicitation_session_id(request: &CreateElicitationRequest) -> Option<String> {
@@ -440,12 +451,9 @@ pub(super) fn elicitation_session_id(request: &CreateElicitationRequest) -> Opti
 
 fn respond_elicitation(
     responder: Responder<CreateElicitationResponse>,
-    answers: Option<BTreeMap<String, ElicitationContentValue>>,
+    reply: ElicitationReply,
 ) -> Result<(), Error> {
-    match answers {
-        Some(answers) => responder.respond(elicitation::accept(answers)),
-        None => responder.respond(elicitation::decline()),
-    }
+    responder.respond(reply.into_response())
 }
 
 async fn run_connection(
@@ -457,6 +465,7 @@ async fn run_connection(
     #[cfg(not(target_family = "wasm"))] provider: crate::mcp::Provider,
 ) -> Result<(), Error> {
     let initialized = initialize_connection(&connection, &services).await?;
+    let auth_methods = initialized.auth_methods;
     let provider_editor = services.local_provider_management
         && meta_flag(initialized.meta.as_ref(), "hrns/providers/manage");
     let managed_sessions =
@@ -494,8 +503,16 @@ async fn run_connection(
     })?;
 
     let loaded = target.session.is_some();
-    let (session, cwd, options, meta) =
-        open_session(&connection, target, &caps, mcp_servers.clone()).await?;
+    let (session, cwd, options, meta) = open_session_with_auth(
+        &connection,
+        target,
+        &caps,
+        mcp_servers.clone(),
+        &auth_methods,
+        actions,
+        &events,
+    )
+    .await?;
     non_child_sessions.insert(session.session_id().to_string());
 
     #[cfg(not(target_family = "wasm"))]
@@ -525,6 +542,7 @@ async fn run_connection(
         managed_sessions,
         loaded,
         options,
+        auth_methods,
         meta,
     );
 
@@ -542,6 +560,8 @@ async fn run_connection(
         permissions: FuturesUnordered::new(),
         elicitations: FuturesUnordered::new(),
         mcp_jobs: FuturesUnordered::new(),
+        auth_jobs: FuturesUnordered::new(),
+        auth_cancel: None,
         btw: None,
         btw_active_request: None,
         btw_start_cancel: None,
@@ -577,7 +597,16 @@ async fn initialize_connection(
         )
         .plan(PlanCapabilities::new())
         .subagents(SubagentCapabilities::new())
-        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+        .elicitation(
+            ElicitationCapabilities::new()
+                .form(ElicitationFormCapabilities::new())
+                .url(ElicitationUrlCapabilities::new()),
+        );
+    let capabilities = if services.terminal_auth {
+        capabilities.auth(AuthCapabilities::new().terminal(true))
+    } else {
+        capabilities
+    };
     connection
         .send_request(
             InitializeRequest::new(ProtocolVersion::V1)
@@ -592,6 +621,87 @@ fn meta_flag(meta: Option<&Map<String, Value>>, key: &str) -> bool {
     meta.and_then(|meta| meta.get(key))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+async fn open_session_with_auth<'a>(
+    connection: &'a ConnectionTo<Agent>,
+    target: SessionTarget,
+    caps: &AgentCapabilities,
+    mcp_servers: Vec<McpServer>,
+    auth_methods: &[AuthMethod],
+    actions: &mut Actions,
+    events: &Events,
+) -> Result<
+    (
+        ActiveSession<'a, Agent>,
+        PathBuf,
+        Option<Vec<SessionConfigOption>>,
+        Option<Map<String, Value>>,
+    ),
+    Error,
+> {
+    loop {
+        match open_session(connection, target.clone(), caps, mcp_servers.clone()).await {
+            Ok(opened) => return Ok(opened),
+            Err(error) if error.code == ErrorCode::AUTH_REQUIRED && !auth_methods.is_empty() => {
+                let (sender, receiver) = oneshot::channel();
+                let _ = events.unbounded_send(Event::AuthRequired {
+                    methods: auth_methods.to_vec(),
+                    respond: sender,
+                });
+                let chosen = receiver.await.unwrap_or(AuthChoice::Cancelled);
+                match chosen {
+                    AuthChoice::Cancelled => return Err(error),
+                    AuthChoice::TerminalFinished(outcome) => {
+                        // On error, loop back to re-prompt the user via the auth picker.
+                        // On Ok(()), retry opening the session immediately.
+                        if outcome.is_err() {
+                            continue;
+                        }
+                    }
+                    AuthChoice::Agent(agent_method) => {
+                        let method_id = agent_method.id.0.to_string();
+                        let sent =
+                            connection.send_request(AuthenticateRequest::new(agent_method.id));
+                        let cancel_handle = sent.cancellation_handle();
+                        let request_fut = sent.block_task().fuse();
+                        futures::pin_mut!(request_fut);
+                        let reply = loop {
+                            select_biased! {
+                                reply = request_fut => break reply,
+                                action = actions.next().fuse() => match action {
+                                    Some(Action::CancelAuthenticate) => {
+                                        let _ = cancel_handle.cancel();
+                                    }
+                                    Some(_) => {}
+                                    None => {
+                                        let _ = cancel_handle.cancel();
+                                        return Err(error);
+                                    }
+                                },
+                            }
+                        };
+                        match reply {
+                            Ok(_) => {
+                                let _ = events.unbounded_send(Event::Authenticated {
+                                    method_id,
+                                    result: Ok(()),
+                                });
+                            }
+                            Err(auth_error) => {
+                                let message = request_error(&auth_error);
+                                let _ = events.unbounded_send(Event::Authenticated {
+                                    method_id,
+                                    result: Err(message),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn open_session<'a>(
@@ -661,6 +771,7 @@ fn emit_ready(
     managed_sessions: bool,
     loaded: bool,
     options: Vec<SessionConfigOption>,
+    auth_methods: Vec<AuthMethod>,
     meta: Option<Map<String, Value>>,
 ) {
     let _ = events.unbounded_send(Event::Options(options));
@@ -693,6 +804,8 @@ fn emit_ready(
         managed_sessions,
         provider_editor: features.provider_editor,
         provider_routing: features.provider_routing,
+        terminal_auth: services.terminal_auth,
+        auth_methods,
         execution,
     });
 }
@@ -734,6 +847,14 @@ impl SessionRunner<'_> {
                 }
                 event = next_or_pending(&mut self.mcp_jobs).fuse() => {
                     if let Some(event) = event {
+                        self.send_event(event);
+                    }
+                }
+                event = next_or_pending(&mut self.auth_jobs).fuse() => {
+                    if let Some(event) = event {
+                        if self.auth_jobs.is_empty() {
+                            self.auth_cancel = None;
+                        }
                         self.send_event(event);
                     }
                 }

@@ -11,7 +11,7 @@ the local ``hrns`` runtime and ACP adapter need on top of it:
   run, so an ACP adapter can advertise them on ``session/new`` and ``session/load`` for
   ``#agent`` completion and ``/subagents`` browsing.
 * **Dynamic model & reasoning effort routing.** When a session binds its
-  :class:`~hrns.server.acp.models.ModelResolver` with :func:`bind_subagent_model_context`,
+  :class:`~hrns.server.models.ModelResolver` with :func:`bind_subagent_model_context`,
   ``delegate_task`` accepts optional ``model`` (any configured ``provider:model``) and
   ``effort`` arguments, role files honor ``model`` and ``effort`` /
   ``model_reasoning_effort``, and a read-only ``list_models`` tool exposes configured

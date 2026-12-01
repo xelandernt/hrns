@@ -302,13 +302,17 @@ impl App {
                 .border_style(Style::default().fg(palette.accent))
                 .style(Style::default().bg(palette.surface))
                 .padding(ratatui::widgets::Padding::horizontal(1));
-            if let Some(label) = self
-                .elicitations
-                .front()
-                .and_then(|pending| pending.session_label.as_deref())
-            {
+            if let Some(pending) = self.elicitations.front() {
+                let kind_title = match pending.state {
+                    crate::elicitation::ElicitationState::Url(_) => " Open URL ",
+                    crate::elicitation::ElicitationState::Form(_) => " Question ",
+                };
+                let title = match pending.session_label.as_deref() {
+                    Some(label) => format!("{}· [{label}] ", kind_title.trim_end()),
+                    None => kind_title.to_owned(),
+                };
                 block = block
-                    .title(format!(" Question · [{label}] "))
+                    .title(title)
                     .title_style(Style::default().fg(palette.accent).bold());
             }
             frame.render_widget(

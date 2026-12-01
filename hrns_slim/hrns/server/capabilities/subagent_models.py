@@ -15,8 +15,8 @@ from pydantic_ai.models import Model, ModelRequestContext, infer_model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
-from hrns.server.acp.models import ModelResolver, ModelSetupError, SettingOption, merge_settings
-from hrns.server.acp.providers import ProviderDisabled
+from hrns.server.models import ModelResolver, ModelSetupError, SettingOption, merge_settings
+from hrns.server.providers import ProviderDisabled
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

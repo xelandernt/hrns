@@ -20,9 +20,9 @@ from pydantic_ai.tools import AgentDepsT
 from hrns.shared.acp_mcp import McpOverAcpCaller, bind_caller
 
 from .._types import PrincipalT
+from ..models import ModelChoice
 from .content import PromptContentBlock
 from .host import RegisteredAgent, Session
-from .models import ModelChoice
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
 from .session import McpServers
 from .store import (
@@ -56,10 +56,18 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         principal: PrincipalT | None = None,
     ) -> None:
         self._provider_management_lock = asyncio.Lock()
+        self._auth_lock = asyncio.Lock()
         self._prompt_admission = asyncio.Lock()
         self._remember_model: Callable[[str], Awaitable[None]] | None = None
         self._provider_editor: (
             Callable[[str, dict[str, object]], Awaitable[dict[str, object]]] | None
+        ) = None
+        self._auth_methods_provider: (
+            Callable[[bool], Sequence[schema.AuthMethodAgent | schema.TerminalAuthMethod]] | None
+        ) = None
+        self._authenticate_handler: (
+            Callable[[str, Client, schema.ClientCapabilities | None, int | str], Awaitable[None]]
+            | None
         ) = None
         self._principal = principal
         self._registration = registration
@@ -320,6 +328,16 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             session_capabilities.list = schema.SessionListCapabilities()
             if self._deletable_store is not None:
                 session_capabilities.delete = schema.SessionDeleteCapabilities()
+        terminal_auth = bool(
+            client_capabilities is not None
+            and client_capabilities.auth is not None
+            and client_capabilities.auth.terminal
+        )
+        auth_methods = (
+            list(self._auth_methods_provider(terminal_auth))
+            if self._auth_methods_provider is not None
+            else []
+        )
         return schema.InitializeResponse(
             protocol_version=negotiated_version,
             agent_capabilities=schema.AgentCapabilities(
@@ -332,6 +350,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 session_capabilities=session_capabilities,
             ),
             agent_info=schema.Implementation(name=self._name, version=self._version),
+            auth_methods=auth_methods,
             field_meta={
                 "hrns/session/state": True,
                 "hrns/session/activity": self._listable_store is not None,
@@ -509,11 +528,44 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     async def auth_status(self, **kwargs: object) -> schema.AuthStatusResponse:
         raise acp.RequestError.method_not_found("auth/status")
 
+    def _current_request_id(self) -> int | str:
+        """Look up the active JSON-RPC request id for the running handler task, if available."""
+        task = asyncio.current_task()
+        conn = getattr(self._conn, "_conn", None)
+        if conn is None and self._conn is not None:
+            inner = getattr(self._conn, "_connection", None)
+            conn = getattr(inner, "_conn", None) if inner is not None else None
+        incoming = getattr(conn, "_incoming", None)
+        if task is not None and isinstance(incoming, dict):
+            for req_id, req_task in incoming.items():
+                if (
+                    req_task is task
+                    and isinstance(req_id, (int, str))
+                    and not isinstance(req_id, bool)
+                ):
+                    return req_id
+        return "authenticate"
+
     async def authenticate(
         self, method_id: str, **kwargs: object
     ) -> schema.AuthenticateResponse | None:
-        """No authentication is required, so this is a no-op."""
-        return None
+        """Authenticate a configured provider via ACP auth-methods and elicitation."""
+        handler = self._authenticate_handler
+        if handler is None:
+            return schema.AuthenticateResponse()
+        conn = self._conn
+        if conn is None:
+            raise acp.RequestError.internal_error({"reason": "ACP connection has not initialized"})
+        async with self._auth_lock:
+            before = self._options_snapshot()
+            await handler(
+                method_id,
+                conn,
+                self._client_capabilities,
+                self._current_request_id(),
+            )
+            await self._push_option_changes(before)
+        return schema.AuthenticateResponse()
 
     async def logout(self, **kwargs: object) -> schema.LogoutResponse:
         """No authentication is configured, so there is nothing to log out of."""
@@ -602,9 +654,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             "hrns/providers/list",
             "hrns/providers/save",
             "hrns/providers/remove",
-            "hrns/providers/login",
-            "hrns/providers/login-status",
-            "hrns/providers/login-cancel",
         }:
             raise acp.RequestError.method_not_found(method)
         async with self._provider_management_lock:
@@ -618,7 +667,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 raise acp.RequestError.internal_error(
                     {"reason": "The local provider operation failed"}
                 ) from exc
-            if editing or result.get("done") is True:
+            if editing:
                 await self._push_option_changes(before)
             return result
 

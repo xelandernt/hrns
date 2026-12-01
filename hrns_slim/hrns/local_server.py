@@ -256,8 +256,14 @@ def print_endpoint(
     config: Path | None = None,
     env_only: bool = False,
     setup: bool = False,
+    terminal_login: str | None = None,
 ) -> None:
     """Print the endpoint for the native TUI. The TUI supplies its cwd over ACP."""
+    if terminal_login is not None:
+        from .server.runtime import run as run_agent
+
+        run_agent(config=config, env_only=env_only, terminal_login=terminal_login)
+        return
     settings = load_settings(config, env_only=env_only)
     endpoint = _find_or_start(settings, env_only=env_only, setup=setup)
     print(json.dumps({**endpoint.model_dump(), "store_id": _store_id(settings.store)}))

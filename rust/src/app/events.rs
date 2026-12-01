@@ -2,7 +2,7 @@ use agent_client_protocol::v1::schema::ToolKind;
 
 use crate::acp::{Event, PermissionRequest, PlanUpdateEvent, SubagentStreamEvent};
 use crate::attachments::MAX_PROMPT_BYTES;
-use crate::elicitation::FormState;
+use crate::elicitation::ElicitationState;
 use crate::mcp_types::ConsentDecision;
 use crate::preferences::{ApprovalKey, ApprovalMode};
 use crate::transcript::Role;
@@ -39,6 +39,8 @@ impl App {
                 managed_sessions,
                 provider_editor,
                 provider_routing,
+                terminal_auth,
+                auth_methods,
                 execution,
             } => {
                 let key = ApprovalKey::new(&approval_scope, &session);
@@ -64,6 +66,8 @@ impl App {
                 self.managed_sessions = managed_sessions;
                 self.provider_editor = provider_editor;
                 self.provider_routing = provider_routing;
+                self.terminal_auth = terminal_auth;
+                self.auth_methods = auth_methods;
                 self.loaded = loaded;
                 if !loaded {
                     self.session_title = None;
@@ -198,11 +202,16 @@ impl App {
                 self.session_title = title;
             }
             Event::Mode(mode) => self.mode = Some(mode),
+            Event::AuthRequired { methods, respond } => {
+                self.auth_methods = methods.clone();
+                self.show_auth_required(methods, respond);
+            }
+            Event::Authenticated { method_id, result } => {
+                self.auth_completed(method_id, result);
+            }
             Event::Providers(result) => self.provider_list(result),
             Event::ProviderRoutes(result) => self.provider_routes(result),
             Event::ProviderChanged(result) => self.provider_changed(result),
-            Event::ProviderLogin(result) => self.provider_login(result),
-            Event::ProviderLoginCancelled => self.provider_login_cancelled(),
             Event::LoadingAttachment => self.attachment_reads += 1,
             Event::Attachment(attachment) => {
                 self.attachment_reads = self.attachment_reads.saturating_sub(1);
@@ -368,7 +377,7 @@ impl App {
                 self.trim_activity();
                 if self.turns == 0 {
                     self.clear_approvals();
-                    self.elicitations.clear();
+                    self.elicitations.retain(|pending| !pending.session_scoped);
                     self.status = "Connected";
                     self.update_execution();
                     self.flush_queue();
@@ -448,6 +457,8 @@ impl App {
                 self.session_inputs.clear();
                 self.provider_editor = false;
                 self.provider_routing = false;
+                self.terminal_auth = false;
+                self.auth_methods.clear();
                 self.providers = None;
                 self.btw = None;
                 self.selected_provider = None;
@@ -544,18 +555,29 @@ impl App {
             Event::Permission(request) => self.request_permission(request),
             Event::Elicitation {
                 session_id,
-                form,
+                prompt,
                 respond,
             } => {
+                let session_scoped = session_id.is_some();
                 let session_label = session_id
                     .as_deref()
                     .filter(|id| self.session.as_deref() != Some(*id))
                     .map(|id| self.child_sessions.title_for(id).unwrap_or(id).to_owned());
                 self.elicitations.push_back(PendingElicitation {
+                    session_scoped,
                     session_label,
-                    state: FormState::new(form),
-                    respond,
+                    state: ElicitationState::from_prompt(prompt),
+                    respond: Some(respond),
                 });
+            }
+            Event::ElicitationCompleted { elicitation_id } => {
+                if let Some(index) = self.elicitations.iter().position(|pending| {
+                    pending.state.url_elicitation_id() == Some(elicitation_id.as_str())
+                }) && let Some(pending) = self.elicitations.remove(index)
+                    && let Some(respond) = pending.respond
+                {
+                    let _ = respond.send(crate::elicitation::ElicitationReply::AcceptUrl);
+                }
             }
         }
     }

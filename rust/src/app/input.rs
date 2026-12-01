@@ -4,11 +4,12 @@ use agent_client_protocol::v1::schema::ElicitationContentValue;
 use ratatui::layout::Position;
 
 use crate::acp::Action;
+use crate::elicitation::{ElicitationReply, ElicitationState};
 use crate::mcp_types::ConsentDecision;
 use crate::transcript::{ManualApproval, Role};
 
 use super::picker;
-use super::{App, Key, MCP_CONSENT_CHOICES, ScrollBar};
+use super::{App, Key, LocalEffect, MCP_CONSENT_CHOICES, ScrollBar};
 
 impl App {
     pub fn paste(&mut self, text: &str) {
@@ -17,8 +18,10 @@ impl App {
             return;
         }
         if self.elicitations.front().is_some() {
-            if let Some(pending) = self.elicitations.front_mut() {
-                pending.state.insert(text);
+            if let Some(pending) = self.elicitations.front_mut()
+                && let ElicitationState::Form(form) = &mut pending.state
+            {
+                form.insert(text);
             }
             return;
         }
@@ -443,42 +446,92 @@ impl App {
     }
 
     fn elicitation_key(&mut self, key: Key) {
-        enum Done {
+        enum Outcome {
             None,
+            Cancel,
             Decline,
-            Accept(BTreeMap<String, ElicitationContentValue>),
+            AcceptForm(BTreeMap<String, ElicitationContentValue>),
+            OpenUrl(String),
+            CopyUrl(String),
         }
-        let mut done = Done::None;
+        let mut outcome = Outcome::None;
         if let Some(pending) = self.elicitations.front_mut() {
-            match key {
-                Key::Escape => done = Done::Decline,
-                Key::Enter => {
-                    if let Some(answers) = pending.state.enter() {
-                        done = Done::Accept(answers);
+            match &mut pending.state {
+                ElicitationState::Form(state) => match key {
+                    Key::Escape => outcome = Outcome::Cancel,
+                    Key::Enter => {
+                        if let Some(answers) = state.enter() {
+                            outcome = Outcome::AcceptForm(answers);
+                        }
+                    }
+                    Key::Backspace => state.backspace(),
+                    Key::Tab | Key::Right => state.move_field(true),
+                    Key::BackTab | Key::Left => state.move_field(false),
+                    Key::HistoryDown | Key::ScrollDown => state.move_choice(true),
+                    Key::HistoryUp | Key::ScrollUp => state.move_choice(false),
+                    Key::Text('d')
+                        if !state.editing_custom
+                            && state.current().is_none_or(|field| {
+                                !matches!(field.kind, crate::elicitation::FieldKind::Text(_))
+                            }) =>
+                    {
+                        outcome = Outcome::Decline;
+                    }
+                    Key::Text(character) if !state.choice_key(character) => {
+                        state.insert(character.encode_utf8(&mut [0; 4]));
+                    }
+                    _ => {}
+                },
+                ElicitationState::Url(state) => match key {
+                    Key::Escape => outcome = Outcome::Cancel,
+                    Key::Text('d') if !state.opened => outcome = Outcome::Decline,
+                    Key::Text('c') => outcome = Outcome::CopyUrl(state.url.clone()),
+                    Key::Enter | Key::Text('o') => {
+                        state.opened = true;
+                        outcome = Outcome::OpenUrl(state.url.clone());
+                    }
+                    _ => {}
+                },
+            }
+        }
+        match outcome {
+            Outcome::None => {}
+            Outcome::Cancel => {
+                if let Some(pending) = self.elicitations.pop_front() {
+                    if let Some(respond) = pending.respond {
+                        let _ = respond.send(ElicitationReply::Cancel);
+                    } else if !pending.session_scoped {
+                        // A URL elicitation that was already accepted is waiting on an in-flight
+                        // connection-scoped request (such as `authenticate`); cancel it so the
+                        // server releases resources immediately.
+                        let _ = self.actions.unbounded_send(Action::CancelAuthenticate);
                     }
                 }
-                Key::Backspace => pending.state.backspace(),
-                Key::Tab | Key::Right => pending.state.move_field(true),
-                Key::BackTab | Key::Left => pending.state.move_field(false),
-                Key::HistoryDown | Key::ScrollDown => pending.state.move_choice(true),
-                Key::HistoryUp | Key::ScrollUp => pending.state.move_choice(false),
-                Key::Text(character) if !pending.state.choice_key(character) => {
-                    pending.state.insert(character.encode_utf8(&mut [0; 4]));
-                }
-                _ => {}
             }
-        }
-        match done {
-            Done::None => {}
-            Done::Decline => {
-                if let Some(pending) = self.elicitations.pop_front() {
-                    let _ = pending.respond.send(None);
+            Outcome::Decline => {
+                if let Some(pending) = self.elicitations.pop_front()
+                    && let Some(respond) = pending.respond
+                {
+                    let _ = respond.send(ElicitationReply::Decline);
                 }
             }
-            Done::Accept(answers) => {
-                if let Some(pending) = self.elicitations.pop_front() {
-                    let _ = pending.respond.send(Some(answers));
+            Outcome::AcceptForm(answers) => {
+                if let Some(pending) = self.elicitations.pop_front()
+                    && let Some(respond) = pending.respond
+                {
+                    let _ = respond.send(ElicitationReply::Accept(answers));
                 }
+            }
+            Outcome::OpenUrl(url) => {
+                if let Some(pending) = self.elicitations.front_mut()
+                    && let Some(respond) = pending.respond.take()
+                {
+                    let _ = respond.send(ElicitationReply::AcceptUrl);
+                }
+                self.local_effect = Some(LocalEffect::OpenUrl(url));
+            }
+            Outcome::CopyUrl(url) => {
+                self.local_effect = Some(LocalEffect::Copy(url));
             }
         }
     }

@@ -2,11 +2,10 @@ use std::path::PathBuf;
 
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CloseSessionRequest, ForkSessionRequest, ListProvidersRequest,
-    ListSessionsRequest, SessionConfigId, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionId, SetSessionConfigOptionRequest, SetSessionTitleRequest,
+    AuthMethodId, AuthenticateRequest, CancelNotification, CloseSessionRequest, ForkSessionRequest,
+    ListProvidersRequest, ListSessionsRequest, SessionConfigId, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionId, SetSessionConfigOptionRequest, SetSessionTitleRequest,
 };
-#[cfg(not(target_family = "wasm"))]
 use futures::FutureExt;
 use futures::channel::oneshot;
 use serde_json::{Map, Value, json};
@@ -112,15 +111,38 @@ impl SessionRunner<'_> {
             {
                 self.handle_provider_route_action(action).await;
             }
-            Action::ListProviders
-            | Action::SaveProvider(_)
-            | Action::RemoveProvider(_)
-            | Action::ProviderLogin { .. }
-            | Action::ProviderLoginStatus
-            | Action::CancelProviderLogin
+            Action::ListProviders | Action::SaveProvider(_) | Action::RemoveProvider(_)
                 if self.features.provider_editor =>
             {
                 self.handle_provider_editor_action(action).await;
+            }
+            Action::Authenticate { method_id } => {
+                if let Some(previous) = self.auth_cancel.take() {
+                    let _ = previous.cancel();
+                }
+                let sent = self
+                    .session
+                    .connection()
+                    .send_request(AuthenticateRequest::new(AuthMethodId::new(
+                        method_id.clone(),
+                    )));
+                self.auth_cancel = Some(sent.cancellation_handle());
+                self.auth_jobs.push(
+                    async move {
+                        let result = sent
+                            .block_task()
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| request_error(&error));
+                        Event::Authenticated { method_id, result }
+                    }
+                    .boxed_local(),
+                );
+            }
+            Action::CancelAuthenticate => {
+                if let Some(handle) = self.auth_cancel.take() {
+                    let _ = handle.cancel();
+                }
             }
             _ => {}
         }
@@ -459,26 +481,6 @@ impl SessionRunner<'_> {
                 .await
                 .map(|_| ());
                 self.send_event(Event::ProviderChanged(result));
-            }
-            Action::ProviderLogin { id, method, key } => {
-                let result = provider_call(
-                    self.session.connection(),
-                    "login",
-                    json!({ "id": id, "method": method, "key": key }),
-                )
-                .await;
-                self.send_event(Event::ProviderLogin(result));
-            }
-            Action::ProviderLoginStatus => {
-                let result =
-                    provider_call(self.session.connection(), "login-status", json!({})).await;
-                self.send_event(Event::ProviderLogin(result));
-            }
-            Action::CancelProviderLogin => {
-                let _ =
-                    provider_call::<Value>(self.session.connection(), "login-cancel", json!({}))
-                        .await;
-                self.send_event(Event::ProviderLoginCancelled);
             }
             _ => {}
         }

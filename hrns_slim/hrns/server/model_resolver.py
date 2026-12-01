@@ -9,11 +9,14 @@ import os
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
-from functools import lru_cache, partial
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, SecretStr, TypeAdapter, ValidationError
+import acp
+from acp import schema
+from acp.interfaces import Client
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.models import infer_model, infer_model_profile, known_model_names
 from pydantic_ai.profiles import ModelProfile
@@ -32,18 +35,6 @@ from hrns.shared.config.settings import (
     write_config_document,
 )
 
-from .acp import (
-    ModelChoice,
-    ProviderConfig,
-    ProviderDescriptor,
-    ProviderDisabled,
-    ProviderModelResolver,
-    ProviderRoute,
-    ResolvedModel,
-    SettingChoice,
-    SettingOption,
-)
-from .acp.models import ModelSetupError
 from .acp.store import SessionStoreError
 from .catalog import (
     _CATALOG_CACHE_VERSION,
@@ -58,12 +49,27 @@ from .catalog import (
     _CopilotCatalog,
     _CopilotModel,
 )
+from .models import (
+    ModelChoice,
+    ModelSetupError,
+    ProviderModelResolver,
+    ResolvedModel,
+    SettingChoice,
+    SettingOption,
+)
 from .provider_login import (
-    LoginMethod,
-    ProviderLogin,
+    authenticate_provider,
+    build_auth_method,
     codex_source,
     login_account,
     login_methods,
+    parse_auth_method_id,
+)
+from .providers import (
+    ProviderConfig,
+    ProviderDescriptor,
+    ProviderDisabled,
+    ProviderRoute,
 )
 from .reasoning import native_efforts, openai_efforts
 
@@ -137,13 +143,6 @@ class _ProviderRemoval(BaseModel):
     id: str
 
 
-class _ProviderSignIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    id: str
-    method: LoginMethod
-    key: SecretStr | None = None
-
-
 class RuntimeModelResolver(ProviderModelResolver):
     """The built-in configuration, exposed as the models and providers ACP can use.
 
@@ -177,7 +176,6 @@ class RuntimeModelResolver(ProviderModelResolver):
         self._catalog_store: LocalSessionStore | None = None
         self._catalog_scope: Path | None = None
         self._catalog_tasks: dict[str, asyncio.Task[str | None]] = {}
-        self._active_login: ProviderLogin | None = None
 
     def load_cached_catalogs(self, store: LocalSessionStore, scope: Path) -> None:
         """Restore cached live catalogs from the local store and enable cache persistence."""
@@ -400,13 +398,58 @@ class RuntimeModelResolver(ProviderModelResolver):
             )
         )
 
-    def provider_editor(self) -> Callable[[str, dict[str, object]], Awaitable[dict[str, object]]]:
-        login = ProviderLogin(refresh_models=self.refresh_provider_models)
-        return partial(self.manage_provider, login=login)
+    def auth_methods(
+        self, *, terminal_supported: bool = False
+    ) -> list[schema.AuthMethodAgent | schema.TerminalAuthMethod]:
+        """Return ACP ``AuthMethod`` descriptors for all configured providers."""
+        methods: list[schema.AuthMethodAgent | schema.TerminalAuthMethod] = []
+        for name, entry in self.settings.providers.items():
+            for method in login_methods(entry.provider_id(name)):
+                methods.append(
+                    build_auth_method(
+                        name,
+                        entry,
+                        method,
+                        terminal_supported=terminal_supported,
+                    )
+                )
+        return methods
 
-    async def manage_provider(
-        self, method: str, params: dict[str, object], *, login: ProviderLogin
-    ) -> dict[str, object]:
+    async def authenticate_method(
+        self,
+        method_id: str,
+        *,
+        conn: Client,
+        capabilities: schema.ClientCapabilities | None,
+        request_id: int | str,
+    ) -> None:
+        """Run ACP ``authenticate`` for one ``<provider>:<method>`` id."""
+        parsed = parse_auth_method_id(method_id)
+        if parsed is None:
+            raise acp.RequestError.invalid_params(
+                {"methodId": method_id, "reason": f"Unknown authentication method {method_id!r}."}
+            )
+        provider_name, method = parsed
+        try:
+            entry = self.settings.require_entry(provider_name)
+        except ValueError as exc:
+            raise acp.RequestError.invalid_params(
+                {"methodId": method_id, "reason": str(exc)}
+            ) from exc
+        await authenticate_provider(
+            provider_name,
+            entry,
+            method,
+            conn=conn,
+            capabilities=capabilities,
+            request_id=request_id,
+            refresh_models=self.refresh_provider_models,
+        )
+
+    def provider_editor(self) -> Callable[[str, dict[str, object]], Awaitable[dict[str, object]]]:
+        return self.manage_provider
+
+    async def manage_provider(self, method: str, params: dict[str, object]) -> dict[str, object]:
         if method == "hrns/providers/list":
             return {
                 "providers": [
@@ -423,25 +466,6 @@ class RuntimeModelResolver(ProviderModelResolver):
                     for name, entry in self.settings.providers.items()
                 ],
             }
-        if method == "hrns/providers/login":
-            request = _ProviderSignIn.model_validate(params)
-            entry = self.settings.require_entry(request.id)
-            if self._active_login is not None and self._active_login.active:
-                raise ValueError("Finish or cancel the current sign-in first.")
-            self._active_login = login
-            return await login.start(
-                request.id,
-                entry,
-                request.method,
-                request.key.get_secret_value() if request.key is not None else None,
-            )
-        if method == "hrns/providers/login-status":
-            return await login.status()
-        if method == "hrns/providers/login-cancel":
-            await login.cancel()
-            return {}
-        if self._active_login is not None and self._active_login.active:
-            raise ValueError("Finish or cancel the current sign-in before changing providers.")
         removed, invalidated = self.edit_provider_document(method, params)
         if invalidated is not None:
             await self._delete_cached_catalog(invalidated)

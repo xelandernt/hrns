@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use agent_client_protocol::JsonRpcNotification;
 use agent_client_protocol::v1::schema::{
-    DisableProviderRequest, ElicitationContentValue, PermissionOptionKind, PlanEntry,
+    AuthMethod, AuthMethodAgent, DisableProviderRequest, PermissionOptionKind, PlanEntry,
     SessionConfigId, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionInfo, SetProviderRequest, ToolKind,
 };
@@ -11,7 +11,7 @@ use futures::channel::{mpsc, oneshot};
 use serde::{Deserialize, Serialize};
 
 use crate::attachments::{Attachment, Prompt};
-use crate::elicitation::Form;
+use crate::elicitation::{ElicitationReply, Prompt as ElicitationPrompt};
 use crate::highlight::diff::DetailBlock;
 #[cfg(not(target_family = "wasm"))]
 use crate::mcp_types::AuthAction;
@@ -121,6 +121,7 @@ pub struct Services {
     pub remote: bool,
     pub local_provider_management: bool,
     pub managed_sessions: bool,
+    pub terminal_auth: bool,
     #[cfg(not(target_family = "wasm"))]
     pub model_options_profile: Option<crate::model_options::ModelOptionsProfile>,
 }
@@ -167,13 +168,10 @@ pub enum Action {
     DisableProviderRoute(DisableProviderRequest),
     SaveProvider(ProviderEdit),
     RemoveProvider(String),
-    ProviderLogin {
-        id: String,
-        method: LoginMethod,
-        key: Option<String>,
+    Authenticate {
+        method_id: String,
     },
-    ProviderLoginStatus,
-    CancelProviderLogin,
+    CancelAuthenticate,
     #[cfg(not(target_family = "wasm"))]
     McpAuthenticate {
         name: String,
@@ -250,6 +248,22 @@ pub enum SubagentStreamEvent {
     Notice(NoticeEvent),
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct TerminalAuthRequest {
+    pub method_id: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+}
+
+/// Reply sent from the TUI back to `open_session_with_auth` after an `AUTH_REQUIRED` prompt.
+#[derive(Clone, Debug)]
+pub enum AuthChoice {
+    Agent(AuthMethodAgent),
+    TerminalFinished(Result<(), String>),
+    Cancelled,
+}
+
 #[derive(Deserialize)]
 pub struct ProviderInfo {
     pub id: String,
@@ -258,7 +272,7 @@ pub struct ProviderInfo {
     pub models: Vec<String>,
     pub aws_profile: Option<String>,
     pub aws_region: Option<String>,
-    pub login_methods: Vec<LoginMethod>,
+    pub login_methods: Vec<String>,
     pub setup_message: Option<String>,
 }
 
@@ -276,37 +290,6 @@ pub struct ProviderEdit {
     pub models: Option<Vec<String>>,
     pub aws_profile: Option<String>,
     pub aws_region: Option<String>,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LoginMethod {
-    ApiKey,
-    Copilot,
-    Codex,
-    Aws,
-    AwsSso,
-}
-
-impl LoginMethod {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ApiKey => "API key",
-            Self::Copilot => "GitHub device login",
-            Self::Codex => "Sign in with ChatGPT",
-            Self::Aws => "Use the AWS credential chain",
-            Self::AwsSso => "Sign in with AWS SSO",
-        }
-    }
-}
-
-#[derive(Deserialize)]
-pub struct ProviderLoginState {
-    #[serde(default)]
-    pub done: bool,
-    pub url: Option<String>,
-    pub code: Option<String>,
-    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -396,7 +379,17 @@ pub enum Event {
         managed_sessions: bool,
         provider_editor: bool,
         provider_routing: bool,
+        terminal_auth: bool,
+        auth_methods: Vec<AuthMethod>,
         execution: Option<ExecutionState>,
+    },
+    AuthRequired {
+        methods: Vec<AuthMethod>,
+        respond: oneshot::Sender<AuthChoice>,
+    },
+    Authenticated {
+        method_id: String,
+        result: Result<(), String>,
     },
     Execution(ExecutionState),
     Options(Vec<SessionConfigOption>),
@@ -417,8 +410,6 @@ pub enum Event {
     Providers(Result<Vec<ProviderInfo>, String>),
     ProviderRoutes(Result<Vec<agent_client_protocol::v1::schema::ProviderInfo>, String>),
     ProviderChanged(Result<(), String>),
-    ProviderLogin(Result<ProviderLoginState, String>),
-    ProviderLoginCancelled,
     LoadingAttachment,
     Attachment(Result<Box<Attachment>, String>),
     Plan(PlanUpdateEvent),
@@ -496,8 +487,11 @@ pub enum Event {
     Permission(PermissionRequest),
     Elicitation {
         session_id: Option<String>,
-        form: Form,
-        respond: oneshot::Sender<Option<BTreeMap<String, ElicitationContentValue>>>,
+        prompt: ElicitationPrompt,
+        respond: oneshot::Sender<ElicitationReply>,
+    },
+    ElicitationCompleted {
+        elicitation_id: String,
     },
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     McpConsent {

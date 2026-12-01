@@ -23,6 +23,7 @@ from .providers import InMemoryProviderRegistry, ProviderConfig, ProviderDescrip
 __all__ = [
     "ModelChoice",
     "ModelResolver",
+    "ModelSetupError",
     "ProviderModelResolver",
     "ResolvedModel",
     "SettingChoice",

@@ -223,8 +223,14 @@ def _agent_command(
     catalog: Annotated[bool, Parameter(help="Print the provider/model catalog.")] = False,
     cwd: Annotated[str, Parameter(help="Workspace root.")] = ".",
     local_endpoint: Annotated[bool, Parameter(show=False)] = False,
+    terminal_login: Annotated[str | None, Parameter(show=False)] = None,
 ) -> int:
     _require_server_extra()
+    if terminal_login is not None:
+        from ..server.runtime import run as run_agent
+
+        run_agent(config=config, env_only=env_only, cwd=cwd, terminal_login=terminal_login)
+        return EXIT_OK
     if local_endpoint:
         from ..local_server import print_endpoint
 

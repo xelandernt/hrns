@@ -6,13 +6,14 @@ import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
 from acp import schema
+from acp.interfaces import Client
 from pydantic_ai.agent import AbstractAgent
 
 from hrns.shared.config import PermissionMode
 
 from .._types import PrincipalT
+from ..models import ModelResolver
 from .host import AcpServer, RegisteredAgent
-from .models import ModelResolver
 from .negotiation import AcpProtocolRouter
 from .permission import PermissionPolicy
 from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
@@ -35,6 +36,12 @@ def run_acp_stdio(
     permission_modes: Sequence[PermissionMode] | None = None,
     mcp_capabilities: schema.McpCapabilities | None = None,
     _provider_editor: Callable[[str, dict[str, object]], Awaitable[dict[str, object]]]
+    | None = None,
+    _auth_methods: Callable[[bool], Sequence[schema.AuthMethodAgent | schema.TerminalAuthMethod]]
+    | None = None,
+    _authenticate: Callable[
+        [str, Client, schema.ClientCapabilities | None, int | str], Awaitable[None]
+    ]
     | None = None,
     _remember_model: Callable[[str], Awaitable[None]] | None = None,
     _on_start: Callable[
@@ -59,6 +66,8 @@ def run_acp_stdio(
         async with server:
             adapter = registration.connection(principal=principal)
             adapter._provider_editor = _provider_editor
+            adapter._auth_methods_provider = _auth_methods
+            adapter._authenticate_handler = _authenticate
             adapter._remember_model = _remember_model
             startup_task = asyncio.create_task(_on_start(registration)) if _on_start else None
             router = AcpProtocolRouter(adapter, bridge_factory(adapter))

@@ -6,7 +6,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, BorderType, List, ListState, Paragraph};
 
 use super::super::{MCP_CONSENT_CHOICES, PendingApproval, PendingElicitation, PendingMcpConsent};
-use crate::elicitation::FieldKind;
+use crate::elicitation::{ElicitationState, FieldKind, FormState, UrlState};
 use crate::highlight;
 use crate::theme::Palette;
 use crate::transcript::wrap;
@@ -182,20 +182,38 @@ fn kind_label(kind: ToolKind) -> &'static str {
     }
 }
 
-pub(super) fn question_hint(state: &crate::elicitation::FormState) -> &'static str {
+pub(super) fn question_hint(state: &ElicitationState) -> &'static str {
+    match state {
+        ElicitationState::Form(state) => form_hint(state),
+        ElicitationState::Url(state) => {
+            if state.opened {
+                "Waiting for completion… · Enter/o reopen · c copy URL · Esc dismiss"
+            } else {
+                "Enter/o open in browser · c copy URL · d decline · Esc cancel"
+            }
+        }
+    }
+}
+
+fn form_hint(state: &FormState) -> &'static str {
     if state.current().is_none() {
-        "Enter submit · Shift+Tab previous · Esc decline"
+        "Enter submit · Shift+Tab previous · d decline · Esc cancel"
     } else if state.editing_custom {
-        "Type your answer · Enter save · Esc decline"
+        "Type your answer · Enter save · Esc cancel"
+    } else if state
+        .current()
+        .is_some_and(|field| matches!(field.kind, FieldKind::Text(_)))
+    {
+        "Type your answer · Enter send · Esc cancel"
     } else if state
         .current()
         .is_some_and(|field| matches!(field.kind, FieldKind::Choice { multiple: true, .. }))
     {
-        "↑/↓ choose · Space toggle · Enter continue · Esc decline"
+        "↑/↓ choose · Space toggle · Enter continue · d decline · Esc cancel"
     } else if state.form.fields.len() > 1 {
-        "↑/↓ choose · Tab/Shift+Tab switch · Enter next · Esc decline"
+        "↑/↓ choose · Tab/Shift+Tab switch · Enter next · d decline · Esc cancel"
     } else {
-        "↑/↓ choose · Enter send · Esc decline"
+        "↑/↓ choose · Enter send · d decline · Esc cancel"
     }
 }
 
@@ -205,7 +223,38 @@ pub(super) fn elicitation_lines(
     width: u16,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
-    let state = &pending.state;
+    match &pending.state {
+        ElicitationState::Form(state) => form_lines(state, limit, width, palette),
+        ElicitationState::Url(state) => url_lines(state, palette),
+    }
+}
+
+fn url_lines(state: &UrlState, palette: &Palette) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for part in state.message.lines() {
+        if !part.is_empty() {
+            lines.push(Line::from(part.to_owned()).bold());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::from("Open the URL below to continue:").bold());
+    }
+    lines.push(Line::from(state.url.clone()).fg(palette.accent));
+    if state.opened {
+        lines.push(
+            Line::from("Browser opened — waiting for the agent to confirm completion…")
+                .fg(palette.muted),
+        );
+    }
+    lines
+}
+
+fn form_lines(
+    state: &FormState,
+    limit: usize,
+    width: u16,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let tabs = state.form.fields.len() > 1;
     let current = state.current();
@@ -333,7 +382,12 @@ pub(super) fn elicitation_lines(
                 }));
             }
             FieldKind::Text(_) => {
-                lines.push(Line::from(format!("› {}", state.draft)).fg(palette.accent))
+                let display = if field.secret {
+                    "•".repeat(state.draft.chars().count().min(72))
+                } else {
+                    state.draft.clone()
+                };
+                lines.push(Line::from(format!("› {display}")).fg(palette.accent));
             }
         }
     } else if tabs {
@@ -348,7 +402,13 @@ pub(super) fn elicitation_lines(
                 .map(|(index, field)| {
                     let answer = state
                         .answer(field)
-                        .map(answer_text)
+                        .map(|value| {
+                            if field.secret {
+                                "••••••".into()
+                            } else {
+                                answer_text(value)
+                            }
+                        })
                         .unwrap_or_else(|| "(unanswered)".into());
                     Line::from(format!("{}. {} · {answer}", index + 1, field.title))
                 }),

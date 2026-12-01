@@ -1,4 +1,8 @@
-use agent_client_protocol::v1::schema::{ProviderInfo as Route, SessionConfigOptionCategory};
+use agent_client_protocol::v1::schema::{
+    AuthMethod, AuthMethodAgent, AuthMethodTerminal, ProviderInfo as Route,
+    SessionConfigOptionCategory,
+};
+use futures::channel::oneshot;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
@@ -7,7 +11,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::{App, Key, LocalEffect};
 use crate::acp::{
-    Action, LoginMethod, ModelChange, ProviderEdit, ProviderInfo, ProviderLoginState,
+    Action, AuthChoice, ModelChange, ProviderEdit, ProviderInfo, TerminalAuthRequest,
 };
 use crate::composer::Composer;
 use crate::options;
@@ -58,7 +62,6 @@ impl ProviderField {
 
 pub(super) struct Selected {
     pub(super) id: String,
-    methods: Vec<LoginMethod>,
     setup_message: Option<String>,
     refresh_model_after_login: bool,
 }
@@ -67,7 +70,6 @@ impl From<&ProviderInfo> for Selected {
     fn from(provider: &ProviderInfo) -> Self {
         Self {
             id: provider.id.clone(),
-            methods: provider.login_methods.clone(),
             setup_message: provider.setup_message.clone(),
             refresh_model_after_login: false,
         }
@@ -82,7 +84,6 @@ pub(super) struct Dialog {
 
 enum Screen {
     Loading,
-    LoadingLogin(String),
     List {
         items: Vec<ProviderInfo>,
         index: usize,
@@ -93,15 +94,14 @@ enum Screen {
     },
     Edit(Box<ProviderForm>),
     Remove(String),
-    Methods {
+    AuthMethods {
+        methods: Vec<AuthMethod>,
         index: usize,
+        required: Option<oneshot::Sender<AuthChoice>>,
     },
-    ApiKey(Composer),
-    SigningIn {
-        url: Option<String>,
-        code: Option<String>,
+    Authenticating {
+        method_name: String,
     },
-    Cancelling,
 }
 
 struct ProviderForm {
@@ -247,16 +247,11 @@ impl Dialog {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if !self.saving {
-            match &mut self.screen {
-                Screen::Edit(form) => {
-                    if let Some(input) = form.focused_input() {
-                        insert(input, text);
-                    }
-                }
-                Screen::ApiKey(input) => insert(input, text),
-                _ => {}
-            }
+        if !self.saving
+            && let Screen::Edit(form) = &mut self.screen
+            && let Some(input) = form.focused_input()
+        {
+            insert(input, text);
         }
     }
 }
@@ -386,28 +381,19 @@ impl App {
 
     pub(super) fn provider_list(&mut self, result: Result<Vec<ProviderInfo>, String>) {
         let active = self.active_model_provider().map(str::to_owned);
-        let Some(dialog) = &mut self.providers else {
+        if !self
+            .providers
+            .as_ref()
+            .is_some_and(|dialog| matches!(dialog.screen, Screen::Loading))
+        {
             return;
-        };
-        let login_provider = match &dialog.screen {
-            Screen::Loading => None,
-            Screen::LoadingLogin(id) => Some(id),
-            _ => return,
-        };
+        }
         match result {
             Ok(items) => {
-                if let Some(id) = login_provider
-                    && let Some(item) = items.iter().find(|item| &item.id == id)
-                {
-                    self.selected_provider = Some(Selected::from(item));
-                    *dialog = Dialog::new(Screen::Methods { index: 0 });
-                    return;
-                }
+                self.sync_local_auth_methods(&items);
                 if let Some(selected) = &mut self.selected_provider {
                     let item = items.iter().find(|item| item.id == selected.id);
                     selected.setup_message = item.and_then(|item| item.setup_message.clone());
-                    selected.methods =
-                        item.map_or_else(Vec::new, |item| item.login_methods.clone());
                 }
                 let provider = self
                     .selected_provider
@@ -417,13 +403,50 @@ impl App {
                 let index = items
                     .iter()
                     .position(|item| Some(item.id.as_str()) == provider);
-                dialog.screen = Screen::List {
-                    items,
-                    index: index.unwrap_or_default(),
-                };
+                if let Some(dialog) = &mut self.providers {
+                    dialog.screen = Screen::List {
+                        items,
+                        index: index.unwrap_or_default(),
+                    };
+                }
             }
-            Err(error) => dialog.error = Some(error),
+            Err(error) => {
+                if let Some(dialog) = &mut self.providers {
+                    dialog.error = Some(error);
+                }
+            }
         }
+    }
+
+    fn sync_local_auth_methods(&mut self, items: &[ProviderInfo]) {
+        if !self.provider_editor {
+            return;
+        }
+        let mut synced = Vec::new();
+        for item in items {
+            for method_kind in &item.login_methods {
+                let id = format!("{}:{method_kind}", item.id);
+                if let Some(existing) = self
+                    .auth_methods
+                    .iter()
+                    .find(|existing| existing.id().0.as_ref() == id)
+                {
+                    synced.push(existing.clone());
+                } else {
+                    let name = format!("{} · {}", item.id, method_kind_label(method_kind));
+                    let method = if method_kind == "aws-sso" && self.terminal_auth {
+                        AuthMethod::Terminal(
+                            AuthMethodTerminal::new(id.clone(), name)
+                                .args(vec!["--terminal-login".into(), id]),
+                        )
+                    } else {
+                        AuthMethod::Agent(AuthMethodAgent::new(id, name))
+                    };
+                    synced.push(method);
+                }
+            }
+        }
+        self.auth_methods = synced;
     }
 
     pub(super) fn provider_routes(&mut self, result: Result<Vec<Route>, String>) {
@@ -452,82 +475,123 @@ impl App {
         }
     }
 
+    pub(super) fn show_auth_required(
+        &mut self,
+        methods: Vec<AuthMethod>,
+        respond: oneshot::Sender<AuthChoice>,
+    ) {
+        self.providers = Some(Dialog::new(Screen::AuthMethods {
+            methods,
+            index: 0,
+            required: Some(respond),
+        }));
+    }
+
     pub(super) fn show_provider_login(&mut self) {
-        if !self.local_providers_available() {
+        if !self.ready {
+            self.transcript
+                .push(Role::Warning, "Wait until the agent connects.".into());
             return;
         }
-        if self.selected_provider.is_some() {
-            self.providers = Some(Dialog::new(Screen::Methods { index: 0 }));
-        } else if let Some(provider) = self.active_model_provider().map(str::to_owned) {
-            if self.actions.unbounded_send(Action::ListProviders).is_ok() {
-                self.providers = Some(Dialog::new(Screen::LoadingLogin(provider)));
+        let methods = self.auth_methods.clone();
+        if methods.is_empty() {
+            self.transcript.push(
+                Role::Warning,
+                "The connected agent does not advertise any authentication methods.".into(),
+            );
+            return;
+        }
+        let default_index = self
+            .selected_provider
+            .as_ref()
+            .map(|selected| selected.id.as_str())
+            .or_else(|| self.active_model_provider())
+            .and_then(|provider| {
+                let prefix = format!("{provider}:");
+                methods
+                    .iter()
+                    .position(|method| method.id().0.starts_with(&prefix))
+            })
+            .unwrap_or(0);
+        self.providers = Some(Dialog::new(Screen::AuthMethods {
+            methods,
+            index: default_index,
+            required: None,
+        }));
+    }
+
+    fn start_auth_method(
+        &mut self,
+        method: AuthMethod,
+        required: Option<oneshot::Sender<AuthChoice>>,
+    ) {
+        let method_name = auth_method_name(&method).to_owned();
+        match method {
+            AuthMethod::Terminal(terminal) => {
+                let request = TerminalAuthRequest {
+                    method_id: terminal.id.0.to_string(),
+                    args: terminal.args.clone(),
+                    env: terminal.env.clone(),
+                };
+                self.providers = None;
+                self.local_effect = Some(LocalEffect::TerminalAuth {
+                    request,
+                    respond: required,
+                });
             }
-        } else {
-            self.show_providers();
-        }
-    }
-
-    fn start_provider_login(&mut self, method: LoginMethod, key: Option<String>) {
-        let Some(selected) = &self.selected_provider else {
-            return;
-        };
-        let action = Action::ProviderLogin {
-            id: selected.id.clone(),
-            method,
-            key,
-        };
-        if self.actions.unbounded_send(action).is_ok() {
-            self.providers = Some(Dialog::new(Screen::SigningIn {
-                url: None,
-                code: None,
-            }));
-        }
-    }
-
-    pub(super) fn provider_login(&mut self, result: Result<ProviderLoginState, String>) {
-        let Some(Dialog {
-            screen: Screen::SigningIn { url, code },
-            ..
-        }) = &mut self.providers
-        else {
-            return;
-        };
-        match result {
-            Ok(result) if result.done => {
-                if let Some(selected) = &mut self.selected_provider {
-                    selected.setup_message = None;
-                    selected.refresh_model_after_login = true;
-                    self.command_status = Some(format!("Signed in to {}.", selected.id));
+            AuthMethod::Agent(agent) => {
+                let method_id = agent.id.0.to_string();
+                if let Some(respond) = required {
+                    let _ = respond.send(AuthChoice::Agent(agent));
+                    self.providers = Some(Dialog::new(Screen::Authenticating { method_name }));
+                } else if self
+                    .actions
+                    .unbounded_send(Action::Authenticate { method_id })
+                    .is_ok()
+                {
+                    self.providers = Some(Dialog::new(Screen::Authenticating { method_name }));
                 }
-                if let Some(warning) = result.warning {
-                    self.transcript.push(Role::Warning, warning);
+            }
+            _ => {
+                if let Some(respond) = required {
+                    let _ = respond.send(AuthChoice::Cancelled);
                 }
+                self.transcript.push(
+                    Role::Error,
+                    "Unsupported authentication method type.".into(),
+                );
                 self.providers = None;
             }
-            Ok(result) => {
-                if result.url.is_some() {
-                    *url = result.url;
-                }
-                if result.code.is_some() {
-                    *code = result.code;
-                }
-                let _ = self.actions.unbounded_send(Action::ProviderLoginStatus);
-            }
-            Err(error) => {
-                let mut dialog = Dialog::new(Screen::Methods { index: 0 });
-                dialog.error = Some(error);
-                self.providers = Some(dialog);
-            }
         }
     }
 
-    pub(super) fn provider_login_cancelled(&mut self) {
-        if self
+    pub(super) fn auth_completed(&mut self, method_id: String, result: Result<(), String>) {
+        let dialog_active = self
             .providers
             .as_ref()
-            .is_some_and(|dialog| matches!(dialog.screen, Screen::Cancelling))
-        {
-            self.providers = None;
+            .is_some_and(|dialog| matches!(dialog.screen, Screen::Authenticating { .. }));
+        match result {
+            Ok(()) => {
+                let provider_prefix = method_id.split_once(':').map(|(provider, _)| provider);
+                if let Some(selected) = &mut self.selected_provider
+                    && (provider_prefix.is_none() || provider_prefix == Some(selected.id.as_str()))
+                {
+                    selected.setup_message = None;
+                    selected.refresh_model_after_login = true;
+                }
+                let label = provider_prefix.unwrap_or(&method_id);
+                self.command_status = Some(format!("Signed in ({label})."));
+                if dialog_active {
+                    self.providers = None;
+                }
+            }
+            Err(error) => {
+                if dialog_active {
+                    self.providers = None;
+                }
+                self.transcript
+                    .push(Role::Error, format!("Authentication failed: {error}"));
+            }
         }
     }
 
@@ -539,27 +603,26 @@ impl App {
             return;
         }
         if matches!(key, Key::Escape) {
-            match dialog.screen {
-                Screen::Edit(_) | Screen::Remove(_) => self.show_providers(),
-                Screen::ApiKey(_) => self.show_provider_login(),
-                Screen::SigningIn { .. } => {
-                    if self
-                        .actions
-                        .unbounded_send(Action::CancelProviderLogin)
-                        .is_ok()
-                    {
-                        dialog.screen = Screen::Cancelling;
-                    } else {
-                        self.providers = None;
+            let taken = self.providers.take();
+            if let Some(dialog) = taken {
+                match dialog.screen {
+                    Screen::Edit(_) | Screen::Remove(_) => self.show_providers(),
+                    Screen::AuthMethods {
+                        required: Some(respond),
+                        ..
+                    } => {
+                        let _ = respond.send(AuthChoice::Cancelled);
                     }
+                    Screen::Authenticating { .. } => {
+                        let _ = self.actions.unbounded_send(Action::CancelAuthenticate);
+                    }
+                    _ => {}
                 }
-                Screen::Cancelling => {}
-                _ => self.providers = None,
             }
             return;
         }
         match &mut dialog.screen {
-            Screen::Loading | Screen::LoadingLogin(_) | Screen::Cancelling => {}
+            Screen::Loading | Screen::Authenticating { .. } => {}
             Screen::List { items, index } => match key {
                 Key::Text('a') => self.show_provider_form(),
                 Key::HistoryUp | Key::HistoryDown | Key::Home | Key::End => {
@@ -636,40 +699,55 @@ impl App {
                 self.edit_local_provider(Action::RemoveProvider(id));
             }
             Screen::Remove(_) => {}
-            Screen::Methods { index } => {
-                let Some(selected) = &self.selected_provider else {
-                    return;
-                };
+            Screen::AuthMethods { methods, index, .. } => {
                 if matches!(key, Key::Enter) {
-                    match selected.methods.get(*index).copied() {
-                        Some(LoginMethod::ApiKey) => {
-                            self.providers = Some(Dialog::new(Screen::ApiKey(Composer::default())))
-                        }
-                        Some(method) => self.start_provider_login(method, None),
-                        None => {}
+                    let chosen_index = *index;
+                    if let Some(Dialog {
+                        screen:
+                            Screen::AuthMethods {
+                                mut methods,
+                                required,
+                                ..
+                            },
+                        ..
+                    }) = self.providers.take()
+                        && chosen_index < methods.len()
+                    {
+                        let method = methods.remove(chosen_index);
+                        self.start_auth_method(method, required);
                     }
                 } else {
-                    move_index(key, index, selected.methods.len());
-                }
-            }
-            Screen::ApiKey(input)
-                if matches!(key, Key::Enter) && !input.text().trim().is_empty() =>
-            {
-                let key = input.text().to_owned();
-                self.start_provider_login(LoginMethod::ApiKey, Some(key));
-            }
-            Screen::ApiKey(input) => input_key(input, key),
-            Screen::SigningIn { url, code } => {
-                let text = match key {
-                    Key::Enter => url.as_ref(),
-                    Key::Text('c') => code.as_ref(),
-                    _ => None,
-                };
-                if let Some(text) = text {
-                    self.local_effect = Some(LocalEffect::Copy(text.clone()));
+                    move_index(key, index, methods.len());
                 }
             }
         }
+    }
+}
+
+fn auth_method_name(method: &AuthMethod) -> &str {
+    match method {
+        AuthMethod::Agent(agent) => &agent.name,
+        AuthMethod::Terminal(terminal) => &terminal.name,
+        _ => method.id().0.as_ref(),
+    }
+}
+
+fn auth_method_description(method: &AuthMethod) -> Option<&str> {
+    match method {
+        AuthMethod::Agent(agent) => agent.description.as_deref(),
+        AuthMethod::Terminal(terminal) => terminal.description.as_deref(),
+        _ => None,
+    }
+}
+
+fn method_kind_label(kind: &str) -> &str {
+    match kind {
+        "api-key" => "API key",
+        "copilot" => "GitHub Copilot",
+        "codex" => "ChatGPT (Codex)",
+        "aws" => "AWS credentials",
+        "aws-sso" => "AWS SSO",
+        other => other,
     }
 }
 
@@ -696,23 +774,19 @@ impl Dialog {
             Screen::Edit(form) if form.create => " Add provider ",
             Screen::Edit(_) => " Edit provider ",
             Screen::Remove(_) => " Delete provider ",
-            Screen::LoadingLogin(_)
-            | Screen::Methods { .. }
-            | Screen::ApiKey(_)
-            | Screen::SigningIn { .. }
-            | Screen::Cancelling => " Provider login ",
+            Screen::AuthMethods {
+                required: Some(_), ..
+            } => " Authentication required ",
+            Screen::AuthMethods { .. } | Screen::Authenticating { .. } => " Authenticate ",
             _ => " Providers ",
         };
         let width = area.width.saturating_sub(2).min(84);
         let height = match &self.screen {
             Screen::List { items, .. } => (items.len().clamp(1, 10) as u16) + 6,
             Screen::Routes { items, .. } => (items.len().clamp(1, 10) as u16) + 6,
-            Screen::Methods { .. } => {
-                selected.map_or(6, |provider| provider.methods.len() as u16 + 6)
-            }
+            Screen::AuthMethods { methods, .. } => (methods.len().clamp(1, 10) as u16) + 7,
             Screen::Edit(form) => form.visible().len() as u16 + 9,
-            Screen::SigningIn { .. } => 19,
-            _ => 10,
+            _ => 8,
         }
         .min(area.height);
         let popup = Rect::new(
@@ -744,7 +818,7 @@ impl Dialog {
         let paragraph = Paragraph::new(lines);
         let paragraph = if matches!(
             &self.screen,
-            Screen::List { .. } | Screen::Routes { .. } | Screen::Methods { .. }
+            Screen::List { .. } | Screen::Routes { .. } | Screen::AuthMethods { .. }
         ) {
             paragraph
         } else {
@@ -766,7 +840,7 @@ impl Dialog {
         palette: &Palette,
     ) -> (Vec<Line<'a>>, &'static str) {
         match &self.screen {
-            Screen::Loading | Screen::LoadingLogin(_) => {
+            Screen::Loading => {
                 let lines = self
                     .error
                     .is_none()
@@ -862,66 +936,37 @@ impl Dialog {
                 vec![Line::from(format!("Delete provider {id}?"))],
                 "Enter delete · Esc back",
             ),
-            Screen::Methods { index } => {
-                let mut lines = Vec::new();
-                if let Some(selected) = selected {
-                    let show_provider = area.height > 1;
-                    if show_provider {
-                        lines.push(Line::from(selected.id.as_str()));
-                    }
-                    let rows = usize::from(area.height)
-                        .saturating_sub(
-                            usize::from(show_provider) + usize::from(self.error.is_some()),
+            Screen::AuthMethods { methods, index, .. } => {
+                let rows = usize::from(area.height.saturating_sub(2)).clamp(1, 10);
+                let mut lines: Vec<_> = methods
+                    .iter()
+                    .enumerate()
+                    .skip(index.saturating_sub(rows - 1))
+                    .take(rows)
+                    .map(|(row, method)| {
+                        let suffix = match method {
+                            AuthMethod::Terminal(_) => "  [terminal]",
+                            _ => "",
+                        };
+                        option_line(
+                            format!("{}{suffix}", auth_method_name(method)),
+                            row == *index,
+                            palette,
                         )
-                        .max(1);
-                    lines.extend(
-                        selected
-                            .methods
-                            .iter()
-                            .enumerate()
-                            .skip(index.saturating_sub(rows - 1))
-                            .take(rows)
-                            .map(|(row, method)| {
-                                option_line(method.label().to_owned(), row == *index, palette)
-                            }),
-                    );
+                    })
+                    .collect();
+                if let Some(description) = methods.get(*index).and_then(auth_method_description) {
+                    lines.push(Line::from(description).fg(palette.muted));
                 }
                 (
                     lines,
-                    "↑/↓ choose a sign-in method · Enter continue · Esc close",
+                    "↑/↓ choose an authentication method · Enter continue · Esc cancel",
                 )
             }
-            Screen::ApiKey(input) => (
-                vec![
-                    Line::from("API key"),
-                    Line::from(format!(
-                        "{}▏",
-                        "•".repeat(input.text().chars().count().min(72))
-                    ))
-                    .fg(palette.accent),
-                ],
-                "Enter save to keyring · Esc back",
+            Screen::Authenticating { method_name } => (
+                vec![Line::from(format!("Authenticating ({method_name})…"))],
+                "Esc cancel",
             ),
-            Screen::Cancelling => (vec![Line::from("Cancelling sign-in…")], ""),
-            Screen::SigningIn { url, code } => {
-                let mut lines = vec![Line::from("Waiting for sign-in…")];
-                if let Some(code) = code {
-                    lines.push(
-                        Line::from(format!("Device code  {code}"))
-                            .fg(palette.accent)
-                            .bold(),
-                    );
-                }
-                if let Some(url) = url {
-                    lines.push(Line::from(url.as_str()));
-                }
-                let hint = match (url, code) {
-                    (Some(_), Some(_)) => "Enter copy sign-in URL · c copy code · Esc cancel",
-                    (Some(_), None) => "Enter copy sign-in URL · Esc cancel",
-                    _ => "Esc cancel",
-                };
-                (lines, hint)
-            }
         }
     }
 }

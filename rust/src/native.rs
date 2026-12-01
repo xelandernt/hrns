@@ -209,6 +209,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (shutdown, stop_rx) = mpsc::unbounded();
     let mut terminal = ratatui::try_init()?;
+    let mut active_transport = startup_transport.clone();
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -267,6 +268,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &local_events,
                     &requests_tx,
                     &startup_transport,
+                    &mut active_transport,
+                    &mut terminal,
                 );
                 dirty = true;
             }
@@ -305,6 +308,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 &local_events,
                                 &requests_tx,
                                 &startup_transport,
+                                &mut active_transport,
+                                &mut terminal,
                             );
                         }
                         dirty = true;
@@ -364,6 +369,8 @@ fn local_effect(
     events: &Events,
     requests: &mpsc::UnboundedSender<Connection>,
     startup: &Target,
+    active_transport: &mut Target,
+    terminal: &mut ratatui::DefaultTerminal,
 ) {
     match effect {
         LocalEffect::Reconnect => {
@@ -379,6 +386,7 @@ fn local_effect(
                     )));
                     return;
                 }
+                *active_transport = transport;
                 let _ = requests.unbounded_send(Connection::Connect(target));
             }
             Err(error) => app.event(Event::Error(error)),
@@ -393,6 +401,27 @@ fn local_effect(
                     "Could not copy to the clipboard: {error}"
                 )));
             }
+        }
+        LocalEffect::OpenUrl(url) => {
+            if !crate::elicitation::is_safe_http_url(&url) {
+                app.event(Event::Warning(
+                    "Refused to open URL with an unsupported scheme.".into(),
+                ));
+            } else if let Err(error) = open::that_detached(&url) {
+                app.event(Event::Warning(format!(
+                    "Could not open browser automatically ({error}). Copy the URL with `c`."
+                )));
+            }
+        }
+        LocalEffect::TerminalAuth { request, respond } => {
+            let outcome = run_terminal_auth(active_transport, &request, terminal);
+            if let Some(sender) = respond {
+                let _ = sender.send(acp::AuthChoice::TerminalFinished(outcome.clone()));
+            }
+            app.event(Event::Authenticated {
+                method_id: request.method_id,
+                result: outcome,
+            });
         }
         LocalEffect::Export {
             path,
@@ -427,6 +456,52 @@ fn local_effect(
                 let _ = events.unbounded_send(Event::Attachment(attachment));
             });
         }
+    }
+}
+
+fn run_terminal_auth(
+    transport: &Target,
+    request: &acp::TerminalAuthRequest,
+    terminal: &mut ratatui::DefaultTerminal,
+) -> Result<(), String> {
+    let (command, base_args) = match transport {
+        Target::Local { command, args } | Target::Stdio { command, args } => (command, args),
+        Target::Remote(_) => {
+            return Err("Terminal authentication is unavailable on remote connections.".into());
+        }
+    };
+    let _ = crossterm::execute!(
+        stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange
+    );
+    let _ = ratatui::try_restore();
+
+    let status = std::process::Command::new(command)
+        .args(base_args)
+        .args(&request.args)
+        .envs(&request.env)
+        .status()
+        .map_err(|error| format!("Could not launch terminal authentication: {error}"));
+
+    if let Ok(reinit) = ratatui::try_init() {
+        *terminal = reinit;
+    }
+    let _ = crossterm::execute!(
+        stdout(),
+        EnableBracketedPaste,
+        EnableFocusChange,
+        EnableMouseCapture,
+        Print(MOUSE_ENCODING)
+    );
+    let _ = terminal.clear();
+
+    let status = status?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Terminal authentication exited with {status}"))
     }
 }
 
@@ -697,6 +772,7 @@ async fn connect(
     match transport {
         Target::Local { command, args } => {
             services.managed_sessions = true;
+            services.terminal_auth = true;
             let output = tokio::process::Command::new(command)
                 .args(args)
                 .kill_on_drop(true)
@@ -731,6 +807,7 @@ async fn connect(
             let identity =
                 serde_json::to_string(&(command, args)).map_err(|error| error.to_string())?;
             services.approval_scope = format!("stdio:{identity}");
+            services.terminal_auth = true;
             services.local_provider_management = matches!(
                 args.as_slice(),
                 [module_flag, module, ..] if module_flag == "-m" && module == "hrns.server.runtime"

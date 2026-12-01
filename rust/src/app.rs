@@ -18,21 +18,21 @@ mod subagent_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use render::draw_choice_list;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol::v1::schema::{ElicitationContentValue, SessionConfigOption};
+use agent_client_protocol::v1::schema::{AuthMethod, SessionConfigOption};
 use futures::channel::{mpsc, oneshot};
 use ratatui::layout::Rect;
 
 use self::plan::PlanState;
 use crate::acp::{
-    Action, AgentCommand, ClientIoMode, ConnectTarget, ExecutionState, PermissionRequest,
-    PlanUpdateEvent, SessionTarget,
+    Action, AgentCommand, AuthChoice, ClientIoMode, ConnectTarget, ExecutionState,
+    PermissionRequest, PlanUpdateEvent, SessionTarget, TerminalAuthRequest,
 };
 use crate::attachments::{Attachment, Prompt};
 use crate::composer::Composer;
-use crate::elicitation::FormState;
+use crate::elicitation::{ElicitationReply, ElicitationState};
 #[cfg(not(target_family = "wasm"))]
 use crate::mcp_types::AuthAction;
 use crate::mcp_types::{ConsentDecision, Health};
@@ -46,6 +46,11 @@ use completion::{is_local_command, slash_command};
 
 pub enum LocalEffect {
     Copy(String),
+    OpenUrl(String),
+    TerminalAuth {
+        request: TerminalAuthRequest,
+        respond: Option<oneshot::Sender<AuthChoice>>,
+    },
     Export {
         path: Option<String>,
         default_name: String,
@@ -167,9 +172,10 @@ struct ScrollBar {
 }
 
 pub struct PendingElicitation {
+    pub session_scoped: bool,
     pub session_label: Option<String>,
-    pub state: FormState,
-    pub respond: oneshot::Sender<Option<BTreeMap<String, ElicitationContentValue>>>,
+    pub state: ElicitationState,
+    pub respond: Option<oneshot::Sender<ElicitationReply>>,
 }
 
 struct PendingApproval {
@@ -247,7 +253,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/model", "Select a model"),
     ("/effort", "Select reasoning effort"),
     ("/providers", "Browse providers"),
-    ("/login", "Sign in to the selected local provider"),
+    ("/login", "Authenticate with the agent or a provider"),
     ("/provider", "Add, edit or remove a provider"),
     ("/permissions", "Show or set the approval mode"),
     ("/yolo", "Auto-approve tools and collapse agent actions"),
@@ -309,6 +315,8 @@ pub struct App {
     session_inputs: HashMap<String, SessionInput>,
     provider_editor: bool,
     provider_routing: bool,
+    terminal_auth: bool,
+    auth_methods: Vec<AuthMethod>,
     loaded: bool,
     /// The current session produced a user turn, so quitting keeps it.
     prompted: bool,
@@ -405,6 +413,8 @@ impl App {
             session_inputs: HashMap::new(),
             provider_editor: false,
             provider_routing: false,
+            terminal_auth: false,
+            auth_methods: Vec::new(),
             loaded: false,
             prompted: false,
             preparing_switch: false,

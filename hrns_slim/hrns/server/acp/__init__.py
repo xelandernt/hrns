@@ -7,14 +7,6 @@ from .adapter import PydanticAIACPAgent
 from .content import PromptContentBlock, prompt_blocks_to_user_content
 from .host import AcpServer, RegisteredAgent, Session, TurnHandle, TurnResult
 from .mcp import acp_mcp_toolsets
-from .models import (
-    ModelChoice,
-    ModelResolver,
-    ProviderModelResolver,
-    ResolvedModel,
-    SettingChoice,
-    SettingOption,
-)
 from .permission import (
     DEFAULT_PERMISSION_MODES,
     PermissionPolicy,
@@ -28,14 +20,6 @@ from .presentation import (
     absolutize,
     chain_presenters,
     default_coding_presenter,
-)
-from .providers import (
-    InMemoryProviderRegistry,
-    ProviderConfig,
-    ProviderDescriptor,
-    ProviderDisabled,
-    ProviderRegistry,
-    ProviderRoute,
 )
 from .serialize import bounded_jsonable, chunk_text, jsonable
 from .server import run_acp_stdio
@@ -74,32 +58,20 @@ __all__ = [
     "AcpTerminalToolset",
     "DEFAULT_PERMISSION_MODES",
     "DeletableSessionStore",
-    "InMemoryProviderRegistry",
     "InMemorySessionStore",
     "ListableSessionStore",
     "McpServer",
     "McpServers",
-    "ModelChoice",
-    "ModelResolver",
     "PERMISSION_MODES",
     "PermissionMode",
     "PermissionPolicy",
     "PromptContentBlock",
-    "ProviderConfig",
-    "ProviderDescriptor",
-    "ProviderDisabled",
-    "ProviderModelResolver",
-    "ProviderRegistry",
-    "ProviderRoute",
     "PydanticAIACPAgent",
-    "ResolvedModel",
     "SessionConfigFunc",
     "SessionAccess",
     "SessionStore",
     "SessionSummary",
     "SessionUpdate",
-    "SettingChoice",
-    "SettingOption",
     "StoredSession",
     "ToolCallContent",
     "ToolCallPermission",
