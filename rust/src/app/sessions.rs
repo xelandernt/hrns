@@ -22,7 +22,7 @@ impl App {
             self.command_status = Some("The connection is already open".into());
             return;
         }
-        if self.loaded || (self.load_supported && self.session.is_some()) {
+        if self.loaded || (self.features.load && self.session.is_some()) {
             self.transcript.begin_replay();
         }
         self.status = "Reconnecting";
@@ -45,7 +45,7 @@ impl App {
             return;
         };
         if let Some(path) = path {
-            if !self.managed_sessions {
+            if !self.features.managed_sessions {
                 self.transcript.push(
                     Role::Warning,
                     "Selecting a workspace requires a Harness server".into(),
@@ -82,7 +82,7 @@ impl App {
             );
             return;
         }
-        if !self.fork_supported {
+        if !self.features.fork {
             self.transcript.push(
                 Role::Warning,
                 "The agent does not advertise session/fork".into(),
@@ -113,7 +113,7 @@ impl App {
         if !self.prepare_session_switch() {
             return;
         }
-        if !self.load_supported {
+        if !self.features.load {
             self.transcript.push(
                 Role::Warning,
                 "The agent does not advertise session/load".into(),
@@ -127,7 +127,7 @@ impl App {
     }
 
     pub(super) fn switch_session(&mut self, target: SessionTarget) {
-        if self.managed_sessions && self.ready {
+        if self.features.managed_sessions && self.ready {
             self.preparing_switch = self
                 .actions
                 .unbounded_send(Action::PrepareSwitch(target))
@@ -145,7 +145,7 @@ impl App {
     }
 
     pub(super) fn can_switch(&self) -> bool {
-        self.managed_sessions || (self.turns == 0 && !self.remote_busy())
+        self.features.managed_sessions || (self.turns == 0 && !self.remote_busy())
     }
 
     pub(super) fn prepare_session_switch(&mut self) -> bool {
@@ -197,7 +197,7 @@ impl App {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn check_quit(&self) -> bool {
-        self.managed_sessions
+        self.features.managed_sessions
             && self.ready
             && self.actions.unbounded_send(Action::CheckQuit).is_ok()
     }
@@ -210,7 +210,7 @@ impl App {
     /// Ask the worker to discard untitled sessions and the current one when it has no prompt.
     #[cfg(not(target_family = "wasm"))]
     pub fn prune_on_quit(&self) -> bool {
-        if !self.ready || !self.delete_supported {
+        if !self.ready || !self.features.delete {
             return false;
         }
         let discard = if self.prompted {
@@ -225,7 +225,7 @@ impl App {
 
     pub fn rename_session(&mut self, title: &str) {
         let title = title.trim();
-        if !self.title_supported && self.agent_command("/rename").is_some() {
+        if !self.features.title && self.agent_command("/rename").is_some() {
             let prompt = if title.is_empty() {
                 "/rename".to_owned()
             } else {
@@ -260,7 +260,7 @@ impl App {
     pub(super) fn session_rename_blocker(&self) -> Option<&'static str> {
         if !self.ready {
             Some("Connect before renaming a session")
-        } else if !self.title_supported {
+        } else if !self.features.title {
             Some("The agent does not advertise session/set_title")
         } else {
             None
@@ -301,7 +301,7 @@ impl App {
                 .push(Role::Warning, "Connect before closing a session".into());
             return;
         }
-        if !self.close_supported {
+        if !self.features.close {
             self.transcript.push(
                 Role::Warning,
                 "The agent does not advertise session/close".into(),
@@ -339,7 +339,7 @@ impl App {
     pub(super) fn session_delete_blocker(&self, id: &str) -> Option<&'static str> {
         if !self.ready {
             Some("Connect before deleting a session")
-        } else if !self.delete_supported {
+        } else if !self.features.delete {
             Some("The agent does not advertise session/delete")
         } else if self.session.as_deref() == Some(id) && !self.can_switch() {
             Some("Stop the running turn before deleting its session")
@@ -375,16 +375,16 @@ impl App {
 
     pub(super) fn close_plan(&mut self) {
         self.plan_panel.close();
-        if matches!(self.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
-            self.scroll_drag = None;
+        if matches!(self.viewport.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
+            self.viewport.scroll_drag = None;
         }
     }
 
     pub(super) fn reset_plans(&mut self) {
         self.plans.clear();
         self.plan_panel.reset();
-        if matches!(self.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
-            self.scroll_drag = None;
+        if matches!(self.viewport.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
+            self.viewport.scroll_drag = None;
         }
     }
 
@@ -577,9 +577,9 @@ impl App {
         let model_config_changed = options::model_config_snapshot(&options)
             != options::model_config_snapshot(&self.options);
         if model_changed || model_config_changed {
-            self.usage = None;
+            self.usage.context = None;
             if model_changed {
-                self.last_usage_tokens = None;
+                self.usage.last_tokens = None;
             }
         }
         if let Some(mode) = options::permissions_value(&options).and_then(ApprovalMode::parse) {
@@ -620,8 +620,7 @@ impl App {
         self.update_options(options);
         // The context gauge and the cost estimate describe the model that produced them,
         // and a model without a known context window reports no gauge to replace them.
-        self.usage = None;
-        self.usage_cost = None;
+        self.usage.clear();
         if let ModelChange::Explicit { choose_effort } = change {
             if self.provider_model_missing() {
                 self.selected_provider = None;
@@ -654,7 +653,7 @@ impl App {
         if self.model_change_pending {
             return Some("Switching models…");
         }
-        if !self.provider_editor {
+        if !self.features.provider_editor {
             return None;
         }
         if self.provider_model_missing() {

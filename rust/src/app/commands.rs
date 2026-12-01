@@ -178,7 +178,7 @@ impl App {
                 self.show_providers();
             }
             text if text.starts_with("/provider add ") || text.starts_with("/provider edit ") => {
-                self.draft.set_text("");
+                self.draft.submit();
                 let mut words = text.split_whitespace().skip(1);
                 let (Some(operation), Some(id), Some(api_type)) =
                     (words.next(), words.next(), words.next())
@@ -206,12 +206,12 @@ impl App {
                 }));
             }
             text if text.starts_with("/provider remove ") => {
-                self.draft.set_text("");
+                self.draft.submit();
                 let id = text["/provider remove ".len()..].trim();
                 self.confirm_provider_removal(id.to_owned());
             }
-            text if self.provider_routing && text.starts_with("/provider set ") => {
-                self.draft.set_text("");
+            text if self.features.provider_routing && text.starts_with("/provider set ") => {
+                self.draft.submit();
                 let mut args = text["/provider set ".len()..].split_whitespace();
                 if let (Some(id), Some(kind), Some(url), None) =
                     (args.next(), args.next(), args.next(), args.next())
@@ -228,8 +228,8 @@ impl App {
                     );
                 }
             }
-            text if self.provider_routing && text.starts_with("/provider disable ") => {
-                self.draft.set_text("");
+            text if self.features.provider_routing && text.starts_with("/provider disable ") => {
+                self.draft.submit();
                 let id = text["/provider disable ".len()..].trim();
                 let request = DisableProviderRequest::new(id.to_owned());
                 let _ = self
@@ -395,7 +395,7 @@ impl App {
                 );
             }
             text if text.starts_with("/connect ") => {
-                self.draft.set_text("");
+                self.draft.submit();
                 if self.turns > 0 || self.remote_busy() || self.preparing_switch || self.forking {
                     let message = if self.forking {
                         "Wait for the session fork to finish before changing the connection"
@@ -461,7 +461,7 @@ impl App {
             }
             command if command == "/attach" || command.starts_with("/attach ") => {
                 self.draft.submit();
-                if self.attachments_supported {
+                if self.features.attachments {
                     self.local_effect = Some(LocalEffect::Attach(
                         command["/attach".len()..].trim().to_owned(),
                     ));
@@ -497,7 +497,7 @@ impl App {
                 }
             }
             _ if command == "/btw"
-                && self.fork_supported
+                && self.features.fork
                 && self.agent_command("/btw").is_some() =>
             {
                 self.draft.submit();

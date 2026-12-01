@@ -56,17 +56,19 @@ impl App {
                 };
                 self.approval_preference = Some(key);
                 self.transcript.commit_replay();
-                self.attachments_supported = attachments_supported;
-                self.load_supported = load_supported;
-                self.fork_supported = fork_supported;
-                self.close_supported = close_supported;
-                self.delete_supported = delete_supported;
-                self.title_supported = title_supported;
+                self.features = super::AgentFeatures {
+                    attachments: attachments_supported,
+                    load: load_supported,
+                    fork: fork_supported,
+                    close: close_supported,
+                    delete: delete_supported,
+                    title: title_supported,
+                    managed_sessions,
+                    provider_editor,
+                    provider_routing,
+                    terminal_auth,
+                };
                 self.forking = false;
-                self.managed_sessions = managed_sessions;
-                self.provider_editor = provider_editor;
-                self.provider_routing = provider_routing;
-                self.terminal_auth = terminal_auth;
                 self.auth_methods = auth_methods;
                 self.loaded = loaded;
                 if !loaded {
@@ -83,7 +85,7 @@ impl App {
                     self.close_btw();
                     self.child_sessions.clear();
                     self.selected_provider = None;
-                    if self.managed_sessions {
+                    if self.features.managed_sessions {
                         self.restore_session_input(&session);
                     } else if self.session.is_some() {
                         self.clear_queue_for_switch();
@@ -126,7 +128,7 @@ impl App {
                 });
                 if matches && newer {
                     if let Some(usage) = &state.last_usage {
-                        self.last_usage_tokens = usage.total_tokens;
+                        self.usage.last_tokens = usage.total_tokens;
                     }
                     self.execution = Some(state);
                     self.update_execution();
@@ -247,8 +249,8 @@ impl App {
                 }
             }
             Event::Usage { context, cost } => {
-                self.usage = context;
-                self.usage_cost = cost;
+                self.usage.context = context;
+                self.usage.cost = cost;
             }
             Event::SessionClosed(id) => {
                 self.command_status =
@@ -285,7 +287,7 @@ impl App {
                 if !subagents.is_empty() {
                     self.subagents = subagents;
                 }
-                if self.managed_sessions {
+                if self.features.managed_sessions {
                     self.restore_session_input(&session);
                 } else {
                     self.clear_queue_for_switch();
@@ -434,9 +436,7 @@ impl App {
                 self.transcript.begin_replay();
                 self.replay_plans.clear();
                 self.reset_plans();
-                self.usage = None;
-                self.usage_cost = None;
-                self.last_usage_tokens = None;
+                self.usage.clear();
                 self.options.clear();
                 self.commands.clear();
                 self.skills.clear();
@@ -447,23 +447,14 @@ impl App {
                 {
                     self.mcp_authentication = None;
                 }
-                self.load_supported = false;
-                self.fork_supported = false;
-                self.close_supported = false;
-                self.delete_supported = false;
-                self.title_supported = false;
+                self.features = super::AgentFeatures::default();
                 self.forking = false;
                 self.approval_scope = None;
-                self.managed_sessions = false;
                 self.session_inputs.clear();
-                self.provider_editor = false;
-                self.provider_routing = false;
-                self.terminal_auth = false;
                 self.auth_methods.clear();
                 self.providers = None;
                 self.btw = None;
                 self.selected_provider = None;
-                self.attachments_supported = false;
                 self.clear_queue_for_switch();
                 self.refresh_completion();
             }
@@ -492,9 +483,7 @@ impl App {
                     self.transcript.begin_replay();
                     self.child_sessions.clear();
                     self.session_title = None;
-                    self.usage = None;
-                    self.usage_cost = None;
-                    self.last_usage_tokens = None;
+                    self.usage.clear();
                 }
                 self.status = "Reconnecting";
                 self.refresh_completion();

@@ -8,7 +8,6 @@ objects.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 from .constants import CLIENT_NAME
 
@@ -40,7 +39,7 @@ class AgentTextChunk:
     text: str
     message_id: str | None = None
     thought: bool = False
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,11 +53,11 @@ class ToolEvent:
     status: str
     is_new: bool
     name: str | None = None
-    content: tuple[dict[str, Any], ...] = ()
+    content: tuple[dict[str, object], ...] = ()
     locations: tuple[dict[str, str], ...] = ()
-    raw_input: Any = None
-    raw_output: Any = None
-    meta: dict[str, Any] = field(default_factory=dict)
+    raw_input: object = None
+    raw_output: object = None
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +69,7 @@ class CompactionEvent:
     status: str
     summary: str | None = None
     error: str | None = None
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +98,7 @@ class CommandsUpdated:
     """Agent-advertised commands (``available_commands_update``)."""
 
     session_id: str
-    commands: tuple[dict[str, Any], ...] = ()
+    commands: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +115,7 @@ class ConfigOptionsUpdated:
     """The standard ACP configuration option list was replaced by the agent."""
 
     session_id: str
-    options: tuple[dict[str, Any], ...] = ()
+    options: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +123,7 @@ class UsageUpdated:
     """Usage numbers for the running or completed turn."""
 
     session_id: str
-    summary: dict[str, Any]
+    summary: dict[str, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +140,7 @@ class TurnCompleted:
 
     session_id: str
     stop_reason: str
-    usage: dict[str, Any] | None = None
+    usage: dict[str, object] | None = None
     detail: str = ""
 
 
@@ -156,7 +155,7 @@ class SessionExecutionState:
 class SessionsListed:
     """``session/list`` result used by the sessions panel."""
 
-    sessions: tuple[dict[str, Any], ...] = ()
+    sessions: tuple[dict[str, object], ...] = ()
     next_cursor: str | None = None
 
 
@@ -178,9 +177,9 @@ class SubagentUpdated:
     state: str | None = None
     stop_reason: str | None = None
     error: str | None = None
-    usage: dict[str, Any] | None = None
+    usage: dict[str, object] | None = None
     cwd: str | None = None
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +191,7 @@ class SessionMessageReceived:
     sender_session_id: str | None = None
     recipient_session_id: str | None = None
     text: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +201,7 @@ class SessionMessageChunkReceived:
     session_id: str
     message_id: str
     text: str
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,4 +212,4 @@ class NoticeReceived:
     severity: str
     title: str
     description: str | None = None
-    meta: dict[str, Any] = field(default_factory=dict)
+    meta: dict[str, object] = field(default_factory=dict)

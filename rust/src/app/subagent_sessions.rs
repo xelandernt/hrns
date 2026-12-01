@@ -625,9 +625,9 @@ impl App {
         if body.width >= 4 {
             body.width -= 1;
         }
-        self.transcript_area = body;
-        self.scroll_bar = None;
-        self.follow_area = None;
+        self.viewport.area = body;
+        self.viewport.scroll_bar = None;
+        self.viewport.follow_area = None;
         let mut child_following = true;
         if let Some(child) = self.child_sessions.get_mut(&active_id) {
             let visible = child.transcript.visible(
@@ -660,9 +660,9 @@ impl App {
             let viewport = child.transcript.viewport_height();
             if total > viewport && body.width > 0 && body.height > 0 {
                 let bar = Rect::new(body.right(), body.y, 1, body.height);
-                let highlighted =
-                    self.bar_hover || matches!(self.scroll_drag, Some(ScrollDrag::Transcript(_)));
-                self.scroll_bar = draw_scrollbar(
+                let highlighted = self.viewport.bar_hover
+                    || matches!(self.viewport.scroll_drag, Some(ScrollDrag::Transcript(_)));
+                self.viewport.scroll_bar = draw_scrollbar(
                     frame,
                     bar,
                     gutter.horizontal + 1,

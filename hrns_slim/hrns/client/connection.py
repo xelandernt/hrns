@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from acp import RequestError
-from acp.schema import Implementation
+from acp.schema import Implementation, InitializeResponse
 
 from ..shared.errors import ConnectionLost, HrnsClientError, ProtocolError, TransportError
 from .constants import CLIENT_NAME, CLIENT_TITLE, CLIENT_VERSION, PROTOCOL_VERSION
@@ -50,10 +50,10 @@ class ConnectionLifecycle:
     def connected(self) -> bool:
         return self._bundle is not None and not self._closing and self.state == "ready"
 
-    async def connect(self) -> Any:
+    async def connect(self) -> InitializeResponse:
         client = self.client
         if self._bundle is not None:
-            if self.state != "lost":
+            if self.state != "lost" and client.initialized is not None:
                 return client.initialized
             # The transport reported loss but the old bundle/transport still own
             # cleanup. Drop them before opening a fresh connection.

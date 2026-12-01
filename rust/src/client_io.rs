@@ -18,6 +18,29 @@ pub struct Exit {
     pub signal: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub enum ClientIoError {
+    NotAdvertised(&'static str),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ClientIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAdvertised(method) => write!(f, "{method} is not advertised"),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ClientIoError {}
+
+impl From<String> for ClientIoError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
 struct Terminal {
     child: Child,
     pid: u32,
@@ -102,20 +125,20 @@ impl ClientIo {
         path: &Path,
         line: Option<u32>,
         limit: Option<u32>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ClientIoError> {
         if !self.mode.reads() {
-            return Err("fs/read_text_file is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("fs/read_text_file"));
         }
         let target = self.resolve(session, path)?;
         let metadata = target.metadata().map_err(|error| reason(path, error))?;
         if !metadata.is_file() {
-            return Err(format!("{}: expected a regular file", path.display()));
+            return Err(format!("{}: expected a regular file", path.display()).into());
         }
         let too_large = || {
-            format!(
+            ClientIoError::Invalid(format!(
                 "{}: file is larger than {MAX_FILE_BYTES} bytes",
                 path.display()
-            )
+            ))
         };
         if metadata.len() > MAX_FILE_BYTES {
             return Err(too_large());
@@ -135,22 +158,21 @@ impl ClientIo {
         })
     }
 
-    pub fn write(&self, session: &str, path: &Path, content: &str) -> Result<(), String> {
+    pub fn write(&self, session: &str, path: &Path, content: &str) -> Result<(), ClientIoError> {
         if !self.mode.writes() {
-            return Err("fs/write_text_file is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("fs/write_text_file"));
         }
         let target = self.resolve_for_write(session, path)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| reason(path, error))?;
             let resolved_parent = parent.canonicalize().map_err(|error| reason(path, error))?;
             if !resolved_parent.starts_with(self.root(session)?) {
-                return Err(format!(
-                    "{}: outside the session working directory",
-                    path.display()
-                ));
+                return Err(
+                    format!("{}: outside the session working directory", path.display()).into(),
+                );
             }
         }
-        std::fs::write(&target, content).map_err(|error| reason(path, error))
+        std::fs::write(&target, content).map_err(|error| reason(path, error).into())
     }
 
     pub fn create_terminal(
@@ -161,14 +183,12 @@ impl ClientIo {
         env: &[(String, String)],
         cwd: Option<&Path>,
         output_limit: Option<u64>,
-    ) -> Result<String, String> {
+    ) -> Result<String, ClientIoError> {
         if !self.mode.terminal() {
-            return Err("terminal/create is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("terminal/create"));
         }
         if self.terminals.len() >= MAX_TERMINALS {
-            return Err(format!(
-                "too many terminals are open (limit {MAX_TERMINALS})"
-            ));
+            return Err(format!("too many terminals are open (limit {MAX_TERMINALS})").into());
         }
         let root = self.root(session)?;
         let working = match cwd {
@@ -224,9 +244,9 @@ impl ClientIo {
         &mut self,
         session: &str,
         id: &str,
-    ) -> Result<(String, bool, Option<Exit>), String> {
+    ) -> Result<(String, bool, Option<Exit>), ClientIoError> {
         if !self.mode.terminal() {
-            return Err("terminal/output is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("terminal/output"));
         }
         let terminal = self.terminal(session, id)?;
         let status = refresh_status(terminal);
@@ -238,30 +258,34 @@ impl ClientIo {
         Ok((output, truncated, status))
     }
 
-    pub fn wait_for_exit(&mut self, session: &str, id: &str) -> Result<Option<Exit>, String> {
+    pub fn wait_for_exit(
+        &mut self,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<Exit>, ClientIoError> {
         if !self.mode.terminal() {
-            return Err("terminal/wait_for_exit is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("terminal/wait_for_exit"));
         }
         let terminal = self.terminal(session, id)?;
         Ok(refresh_status(terminal))
     }
 
-    pub fn kill_terminal(&mut self, session: &str, id: &str) -> Result<(), String> {
+    pub fn kill_terminal(&mut self, session: &str, id: &str) -> Result<(), ClientIoError> {
         if !self.mode.terminal() {
-            return Err("terminal/kill is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("terminal/kill"));
         }
         let terminal = self.terminal(session, id)?;
         terminate(terminal);
         Ok(())
     }
 
-    pub fn release_terminal(&mut self, session: &str, id: &str) -> Result<(), String> {
+    pub fn release_terminal(&mut self, session: &str, id: &str) -> Result<(), ClientIoError> {
         if !self.mode.terminal() {
-            return Err("terminal/release is not advertised".into());
+            return Err(ClientIoError::NotAdvertised("terminal/release"));
         }
         if self.session != session {
             return if self.terminals.contains_key(id) {
-                Err("no such terminal".into())
+                Err(ClientIoError::Invalid("no such terminal".into()))
             } else {
                 Ok(())
             };

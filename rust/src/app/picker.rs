@@ -1,15 +1,14 @@
-use std::collections::HashMap;
+mod sessions;
+mod settings;
 
 use agent_client_protocol::v1::schema::{
-    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigSelectOption, SessionInfo,
+    SessionConfigId, SessionConfigOptionCategory, SessionInfo,
 };
 
 use super::{App, DETAILS_CHOICES, Key, agents_actions::SessionDialog, mcp_view::McpDetails};
 use crate::{
-    acp::{Action, ExecutionStatus, ModelChange, SessionActivity, SessionPage, session_activity},
+    acp::{ModelChange, SessionActivity, session_activity},
     options,
-    transcript::Role,
 };
 
 pub(super) enum Source {
@@ -56,23 +55,6 @@ pub(super) struct SessionDetails {
     pub workspace: String,
     pub activity: Option<SessionActivity>,
     pub updated: Option<String>,
-}
-
-impl SessionDetails {
-    pub fn status(&self) -> &'static str {
-        match self.activity.as_ref().map(|activity| activity.status) {
-            Some(ExecutionStatus::Running) => "Running",
-            Some(ExecutionStatus::Waiting) => "Needs input",
-            Some(ExecutionStatus::Idle) => "Idle",
-            None => "Saved",
-        }
-    }
-
-    pub fn attached_elsewhere(&self) -> bool {
-        self.activity
-            .as_ref()
-            .is_some_and(|activity| activity.attached_elsewhere)
-    }
 }
 
 impl Picker {
@@ -142,63 +124,6 @@ impl Picker {
     }
 }
 
-fn config_option_rows(
-    option: &SessionConfigOption,
-    group_choices: Option<(Option<&str>, &[SessionConfigSelectOption])>,
-) -> Vec<Row> {
-    match &option.kind {
-        SessionConfigKind::Select(select) => {
-            let (group_id, choices): (Option<&str>, Vec<&SessionConfigSelectOption>) =
-                match group_choices {
-                    Some((group_id, list)) => (group_id, list.iter().collect()),
-                    None => (None, options::choices(option)),
-                };
-            choices
-                .into_iter()
-                .map(|choice| {
-                    let value = choice.value.to_string();
-                    let active = choice.value == select.current_value;
-                    let detail = choice
-                        .description
-                        .clone()
-                        .or_else(|| {
-                            group_id
-                                .filter(|provider| {
-                                    !choice.name.starts_with(&format!("{provider}:"))
-                                })
-                                .map(|provider| format!("{provider} · {value}"))
-                        })
-                        .unwrap_or_else(|| {
-                            if choice.name == value {
-                                String::new()
-                            } else {
-                                value.clone()
-                            }
-                        });
-                    Row {
-                        value,
-                        label: choice.name.clone(),
-                        detail,
-                        active,
-                        session: None,
-                    }
-                })
-                .collect()
-        }
-        SessionConfigKind::Boolean(toggle) => [("on", "On", true), ("off", "Off", false)]
-            .into_iter()
-            .map(|(value, label, state)| Row {
-                value: value.into(),
-                label: label.into(),
-                detail: option.description.clone().unwrap_or_default(),
-                active: toggle.current_value == state,
-                session: None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 impl App {
     pub(super) fn show_details_picker(&mut self) {
         self.picker = Some(Picker {
@@ -234,241 +159,6 @@ impl App {
             selected: 0,
             provider_tab: 0,
         });
-    }
-
-    pub(super) fn show_sessions(&mut self) {
-        self.picker = Some(Picker {
-            source: Source::Sessions {
-                items: Vec::new(),
-                cursor: None,
-                all_workspaces: self.managed_sessions,
-                loading: false,
-                error: None,
-                refresh: None,
-                dialog: None,
-                notice: None,
-            },
-            query: String::new(),
-            selected: 0,
-            provider_tab: 0,
-        });
-        self.request_sessions(false);
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn refresh_agents(&mut self) {
-        if self.managed_sessions
-            && self.ready
-            && let Some(Picker {
-                source:
-                    Source::Sessions {
-                        loading: false,
-                        error: None,
-                        refresh,
-                        ..
-                    },
-                ..
-            }) = &mut self.picker
-        {
-            *refresh = Some(Vec::new());
-            self.request_sessions(false);
-        }
-    }
-
-    pub(super) fn load_waiting_sessions(&mut self) {
-        if matches!(
-            self.picker.as_ref().map(|picker| &picker.source),
-            Some(Source::Sessions { loading: true, .. })
-        ) {
-            self.request_sessions(false);
-        }
-    }
-
-    fn request_sessions(&mut self, next: bool) {
-        let Some(Picker {
-            source:
-                Source::Sessions {
-                    loading,
-                    error,
-                    cursor,
-                    all_workspaces,
-                    ..
-                },
-            ..
-        }) = &mut self.picker
-        else {
-            return;
-        };
-        self.session_request = self.session_request.wrapping_add(1);
-        if !self.ready && matches!(self.status, "Connecting" | "Reconnecting") {
-            *loading = true;
-            *error = None;
-            return;
-        }
-        *loading = self.ready
-            && self
-                .actions
-                .unbounded_send(Action::ListSessions {
-                    request_id: self.session_request,
-                    cursor: if next { cursor.clone() } else { None },
-                    cwd: if *all_workspaces {
-                        None
-                    } else {
-                        self.workspace.as_ref().map(Into::into)
-                    },
-                })
-                .is_ok();
-        *error = (!*loading).then(|| "Connect to an agent to list sessions".into());
-    }
-
-    pub(super) fn sessions_received(
-        &mut self,
-        request_id: u64,
-        result: Result<SessionPage, String>,
-    ) {
-        if request_id != self.session_request {
-            return;
-        }
-        let selection = self.picker.as_ref().and_then(|picker| {
-            self.picker_rows(picker)
-                .get(picker.selected)
-                .map(|row| row.value.clone())
-        });
-        let Some(Picker {
-            source:
-                Source::Sessions {
-                    items,
-                    cursor,
-                    loading,
-                    error,
-                    refresh,
-                    ..
-                },
-            ..
-        }) = &mut self.picker
-        else {
-            return;
-        };
-        *loading = false;
-        match result {
-            Ok(page) => {
-                *cursor = page.cursor.filter(|next| cursor.as_ref() != Some(next));
-                if let Some(snapshot) = refresh {
-                    snapshot.extend(page.items);
-                    if snapshot.len() < items.len() && cursor.is_some() {
-                        self.request_sessions(true);
-                        return;
-                    }
-                    *items = std::mem::take(snapshot);
-                    *refresh = None;
-                    self.restore_agents_selection(selection.as_deref());
-                    self.maybe_page_sessions();
-                    return;
-                }
-                for session in page.items {
-                    if !items
-                        .iter()
-                        .any(|item| item.session_id == session.session_id)
-                    {
-                        items.push(session);
-                    }
-                }
-                self.restore_agents_selection(selection.as_deref());
-            }
-            Err(message) => {
-                *refresh = None;
-                *error = Some(message);
-            }
-        }
-        self.maybe_page_sessions();
-    }
-
-    fn restore_agents_selection(&mut self, selection: Option<&str>) {
-        let Some(picker) = &self.picker else {
-            return;
-        };
-        let rows = self.picker_rows(picker);
-        let selected = rows
-            .iter()
-            .position(|row| Some(row.value.as_str()) == selection)
-            .unwrap_or_else(|| picker.selected.min(rows.len().saturating_sub(1)));
-        if let Some(picker) = &mut self.picker {
-            picker.selected = selected;
-        }
-    }
-
-    pub(super) fn remove_agent_session(&mut self, id: &str) {
-        let Some(Picker {
-            source: Source::Sessions { items, refresh, .. },
-            ..
-        }) = &mut self.picker
-        else {
-            return;
-        };
-        items.retain(|item| item.session_id.0.as_ref() != id);
-        *refresh = Some(Vec::new());
-        self.restore_agents_selection(None);
-        self.request_sessions(false);
-    }
-
-    pub(super) fn update_agent_session_title(&mut self, id: &str, title: String) {
-        let selection = self.picker.as_ref().and_then(|picker| {
-            self.picker_rows(picker)
-                .get(picker.selected)
-                .map(|row| row.value.clone())
-        });
-        let Some(Picker {
-            source: Source::Sessions { items, refresh, .. },
-            ..
-        }) = &mut self.picker
-        else {
-            return;
-        };
-        for item in items.iter_mut() {
-            if item.session_id.0.as_ref() == id {
-                item.title = Some(title.clone());
-            }
-        }
-        if let Some(snapshot) = refresh.as_mut() {
-            for item in snapshot.iter_mut() {
-                if item.session_id.0.as_ref() == id {
-                    item.title = Some(title.clone());
-                }
-            }
-        }
-        self.restore_agents_selection(selection.as_deref());
-    }
-
-    pub(super) fn maybe_page_sessions(&mut self) {
-        let Some(picker) = self.picker.as_ref() else {
-            return;
-        };
-        if let Source::Sessions {
-            cursor: Some(_),
-            loading: false,
-            error: None,
-            ..
-        } = &picker.source
-            && (self.picker_rows(picker).len() <= picker.selected + 3)
-        {
-            self.request_sessions(true);
-        }
-    }
-
-    pub(super) fn model_provider_tabs(&self, picker: &Picker) -> Vec<(&str, &str)> {
-        if !matches!(
-            picker.source,
-            Source::Setting(SessionConfigOptionCategory::Model)
-        ) {
-            return Vec::new();
-        }
-        let Some(option) = options::model_option(&self.options) else {
-            return Vec::new();
-        };
-        options::groups(option)
-            .iter()
-            .map(|group| (group.group.0.as_ref(), group.name.as_str()))
-            .collect()
     }
 
     pub(super) fn picker_rows(&self, picker: &Picker) -> Vec<Row> {
@@ -550,53 +240,7 @@ impl App {
                     }
                 })
                 .collect(),
-            Source::Sessions { items, .. } => workspace_sessions(items)
-                .into_iter()
-                .map(|item| {
-                    let value = item.session_id.to_string();
-                    let active = self.session.as_deref() == Some(&value);
-                    let session = SessionDetails {
-                        workspace: item.cwd.display().to_string(),
-                        activity: self
-                            .managed_sessions
-                            .then(|| session_activity(item))
-                            .flatten(),
-                        updated: item
-                            .updated_at
-                            .as_ref()
-                            .map(|timestamp| timestamp.replace('T', " ")),
-                    };
-                    let owner = if session.attached_elsewhere() {
-                        "Open in another TUI"
-                    } else {
-                        ""
-                    };
-                    let detail = format!(
-                        "{} {} {} {owner}",
-                        session.workspace,
-                        session.status(),
-                        session.updated.as_deref().unwrap_or("")
-                    );
-                    Row {
-                        active,
-                        value,
-                        label: item
-                            .title
-                            .clone()
-                            .filter(|title| !title.is_empty())
-                            .unwrap_or_else(|| {
-                                item.cwd.file_name().map_or_else(
-                                    || "Untitled session".into(),
-                                    |directory| {
-                                        format!("Untitled · {}", directory.to_string_lossy())
-                                    },
-                                )
-                            }),
-                        detail,
-                        session: Some(session),
-                    }
-                })
-                .collect(),
+            Source::Sessions { items, .. } => self.session_picker_rows(items),
             Source::Setting(category) => self
                 .options
                 .iter()
@@ -608,96 +252,20 @@ impl App {
                             .find(|group| group.group.0.as_ref() == tab)
                             .map(|group| (Some(group.group.0.as_ref()), group.options.as_slice()))
                     });
-                    config_option_rows(option, grouped)
+                    settings::config_option_rows(option, grouped)
                 })
                 .unwrap_or_default(),
             Source::ModelConfig { id, .. } => self
                 .options
                 .iter()
                 .find(|option| option.id == *id)
-                .map(|option| config_option_rows(option, None))
+                .map(|option| settings::config_option_rows(option, None))
                 .unwrap_or_default(),
         };
         if picker.query.is_empty() {
             return rows;
         }
         rows.into_iter().filter(|row| picker.matches(row)).collect()
-    }
-
-    pub(super) fn show_setting(&mut self, category: SessionConfigOptionCategory) {
-        if !self.open_setting(category) {
-            self.transcript.push(
-                Role::Note,
-                "The agent advertised no choices for this setting".into(),
-            );
-        }
-    }
-
-    pub(super) fn choose_model_followups(&mut self) {
-        let model_configs: Vec<SessionConfigId> = options::model_config_options(&self.options)
-            .into_iter()
-            .map(|option| option.id.clone())
-            .collect();
-        self.advance_model_followups(model_configs, true);
-    }
-
-    fn advance_model_followups(
-        &mut self,
-        mut remaining: Vec<SessionConfigId>,
-        choose_effort: bool,
-    ) {
-        while !remaining.is_empty() {
-            let id = remaining.remove(0);
-            let Some(option) = self.options.iter().find(|option| option.id == id) else {
-                continue;
-            };
-            let title = format!("Select {}", option.name.to_lowercase());
-            let mut picker = Picker {
-                source: Source::ModelConfig {
-                    id,
-                    title,
-                    remaining: remaining.clone(),
-                    choose_effort,
-                },
-                query: String::new(),
-                selected: 0,
-                provider_tab: 0,
-            };
-            let rows = self.picker_rows(&picker);
-            if rows.is_empty() {
-                continue;
-            }
-            picker.selected = rows.iter().position(|row| row.active).unwrap_or(0);
-            self.picker = Some(picker);
-            return;
-        }
-        if choose_effort {
-            self.open_setting(SessionConfigOptionCategory::ThoughtLevel);
-        }
-    }
-
-    fn open_setting(&mut self, category: SessionConfigOptionCategory) -> bool {
-        let mut picker = Picker {
-            source: Source::Setting(category),
-            query: String::new(),
-            selected: 0,
-            provider_tab: 0,
-        };
-        let tabs = self.model_provider_tabs(&picker);
-        let preferred = self
-            .selected_provider
-            .as_ref()
-            .and_then(|selected| tabs.iter().position(|(id, _)| *id == selected.id.as_str()));
-        let active = options::selected_model_provider(&self.options)
-            .and_then(|provider| tabs.iter().position(|(id, _)| *id == provider));
-        picker.provider_tab = preferred.or(active).unwrap_or_default();
-        let rows = self.picker_rows(&picker);
-        if rows.is_empty() && tabs.is_empty() {
-            return false;
-        }
-        picker.selected = rows.iter().position(|row| row.active).unwrap_or(0);
-        self.picker = Some(picker);
-        true
     }
 
     pub(super) fn picker_key(&mut self, key: Key) {
@@ -732,7 +300,7 @@ impl App {
                     .iter()
                     .find(|info| info.session_id.0.as_ref() == row.value)
                 {
-                    if self.managed_sessions
+                    if self.features.managed_sessions
                         && session_activity(info).is_some_and(|state| state.attached_elsewhere)
                     {
                         return;
@@ -745,10 +313,12 @@ impl App {
                 }
                 return;
             }
-            let source = self.picker.take().expect("picker is open").source;
-            match source {
+            let Some(picker) = self.picker.take() else {
+                return;
+            };
+            match picker.source {
                 Source::Setting(SessionConfigOptionCategory::Model)
-                    if row.active && !self.provider_editor =>
+                    if row.active && !self.features.provider_editor =>
                 {
                     self.choose_model_followups();
                 }
@@ -850,16 +420,4 @@ impl App {
         }
         self.maybe_page_sessions();
     }
-}
-
-fn workspace_sessions(items: &[SessionInfo]) -> Vec<&SessionInfo> {
-    // Session pages arrive newest first. A workspace takes the position of its newest session.
-    let mut workspace_positions = HashMap::new();
-    let mut sessions: Vec<_> = items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (*workspace_positions.entry(&item.cwd).or_insert(index), item))
-        .collect();
-    sessions.sort_by_key(|&(position, _)| position);
-    sessions.into_iter().map(|(_, item)| item).collect()
 }

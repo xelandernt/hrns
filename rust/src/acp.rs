@@ -775,19 +775,13 @@ fn emit_ready(
     meta: Option<Map<String, Value>>,
 ) {
     let _ = events.unbounded_send(Event::Options(options));
-    let skills = meta
-        .as_ref()
-        .map(crate::skills::catalog)
-        .unwrap_or_default();
+    let rpc::SessionMeta {
+        skills,
+        subagents,
+        execution,
+    } = rpc::extract_session_meta(meta);
     let _ = events.unbounded_send(Event::Skills(skills));
-    let subagents = meta
-        .as_ref()
-        .map(crate::subagents::catalog)
-        .unwrap_or_default();
     let _ = events.unbounded_send(Event::SubAgents(subagents));
-    let execution = meta
-        .and_then(|mut meta| meta.remove("hrns/session/state"))
-        .and_then(|state| serde_json::from_value(state).ok());
     let _ = events.unbounded_send(Event::Ready {
         session: session_id.to_string(),
         approval_scope: services.approval_scope.clone(),

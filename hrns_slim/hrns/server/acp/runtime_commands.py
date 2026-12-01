@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Generic
@@ -12,12 +12,10 @@ from uuid import uuid4
 import acp
 import anyio
 from acp import schema
-from acp.interfaces import Client
 from pydantic_ai import CapabilityEvent, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.capabilities import CapabilityOrdering, Hooks
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -46,7 +44,7 @@ from hrns.server.capabilities import (
 )
 from hrns.server.capabilities.commands import run_command_handler
 
-from ..models import ResolvedModel, merge_settings
+from ..models import merge_settings
 from . import updates
 from .content import PromptContentBlock
 from .runtime_types import (
@@ -56,11 +54,12 @@ from .runtime_types import (
     _TurnState,
 )
 from .serialize import chunk_text
-from .session import SessionState, SessionUpdate
+from .session import SessionState
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AbstractAgent
     from pydantic_ai.capabilities.hooks import WrapToolExecuteHandler
+
+    from .runtime import SessionRuntime
 
 _BTW_PROMPT_PREFIX = (
     "The user is asking a quick, one-shot side question grounded in the conversation so far. "
@@ -70,61 +69,11 @@ _BTW_PROMPT_PREFIX = (
 )
 
 
-class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
-    _agent: AbstractAgent[AgentDepsT, OutputDataT]
-    _conn: Client | None
-    _state: SessionState[AgentDepsT] | None
-    prompt_origin: Client | None
+class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
+    """Matches and executes built-in (``/btw``) and capability slash commands."""
 
-    @property
-    def state(self) -> SessionState[AgentDepsT]: ...
-
-    def check_prompt_setup(self) -> None: ...
-
-    async def _ensure_model_ready(self, model_id: str | None) -> None: ...
-
-    def _resolve_run_model(self, state: SessionState[AgentDepsT]) -> ResolvedModel | None: ...
-
-    def _resolver_settings(self, state: SessionState[AgentDepsT]) -> ModelSettings: ...
-
-    def _run_settings(
-        self, state: SessionState[AgentDepsT], resolved: ResolvedModel | None
-    ) -> Callable[[RunContext[AgentDepsT]], ModelSettings]: ...
-
-    async def _save(self, state: SessionState[AgentDepsT]) -> None: ...
-
-    def _supports_notices(self) -> bool: ...
-
-    async def _record_user_blocks(
-        self, turn: _TurnState, prompt: Sequence[PromptContentBlock]
-    ) -> None: ...
-
-    async def _deliver_update(self, update: SessionUpdate) -> None: ...
-
-    async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None: ...
-
-    async def _emit_event(self, turn: _TurnState, event: CapabilityEvent) -> None: ...
-
-    async def _emit_text(self, turn: _TurnState, text: str, *, thought: bool) -> None: ...
-
-    async def _emit_usage(
-        self,
-        state: SessionState[AgentDepsT],
-        *,
-        response: ModelResponse | None,
-        spent: Decimal | None = None,
-    ) -> None: ...
-
-    async def _finish_outstanding_compactions(
-        self,
-        turn: _TurnState,
-        *,
-        status: updates.CompactionStatus,
-        error: str | None = None,
-        record: bool = False,
-    ) -> None: ...
-
-    async def _commit_turn(self, state: SessionState[AgentDepsT], turn: _TurnState) -> None: ...
+    def __init__(self, runtime: SessionRuntime[AgentDepsT, OutputDataT]) -> None:
+        self._runtime = runtime
 
     def _builtin_slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
         return (
@@ -135,13 +84,10 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             ),
         )
 
-    def _slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
-        extra = (
-            self._state.config.capabilities
-            if self._state is not None and self._state.config.capabilities
-            else ()
-        )
-        commands = find_slash_commands(self._agent, extra)
+    def slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
+        state = self._runtime.maybe_state
+        extra = state.config.capabilities if state is not None and state.config.capabilities else ()
+        commands = find_slash_commands(self._runtime.agent, extra)
         seen = {command.name.lower() for command in commands}
         builtins = tuple(
             command
@@ -160,7 +106,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             return None
         name, arguments = parsed
         key = name.lower()
-        for command in self._slash_commands():
+        for command in self.slash_commands():
             if command.name.lower() == key:
                 return command, arguments
         return None
@@ -209,7 +155,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
     async def _deliver_text(self, text: str) -> None:
         """Deliver a live-only agent message without recording it in the transcript."""
         for chunk in chunk_text(text):
-            await self._deliver_update(updates.update_agent_message_text(chunk))
+            await self._runtime.deliver_update(updates.update_agent_message_text(chunk))
 
     async def _deliver_notice(
         self,
@@ -220,22 +166,25 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         meta: dict[str, object] | None = None,
     ) -> None:
         """Deliver a live-only notice, falling back to an agent message when unsupported."""
-        if self._supports_notices():
-            await self._deliver_update(
+        if self._runtime.delivery.supports_notices():
+            await self._runtime.deliver_update(
                 updates.update_notice(title, severity=severity, description=description, meta=meta)
             )
             return
         await self._deliver_text(updates.notice_fallback_text(title, description))
 
-    async def _handle_btw_command(
+    async def handle_btw_command(
         self,
         state: SessionState[AgentDepsT],
         prompt: Sequence[PromptContentBlock],
         arguments: str,
     ) -> schema.PromptResponse:
-        if not (self._conn is self.prompt_origin and self.prompt_origin is not None):
+        if not (
+            self._runtime.attached_client is self._runtime.prompt_origin
+            and self._runtime.prompt_origin is not None
+        ):
             for block in prompt:
-                await self._deliver_update(updates.update_user_message(block))
+                await self._runtime.deliver_update(updates.update_user_message(block))
         question = arguments.strip()
         if not question:
             await self._deliver_notice(
@@ -244,8 +193,8 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             )
             return schema.PromptResponse(stop_reason="end_turn")
 
-        await self._ensure_model_ready(state.model)
-        resolved_model = self._resolve_run_model(state)
+        await self._runtime.config.ensure_model_ready(state.model)
+        resolved_model = self._runtime.config.resolve_run_model(state)
         config = state.config
         # Snapshot committed history without mutating session state or transcript.
         history = list(state.history)
@@ -296,9 +245,9 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
                 bind_invoked_skills(set(state.invoked_skills)),
                 capture_run_messages() as captured,
             ):
-                # Intentionally bypass self.observer: /btw is an ephemeral side question that
+                # Intentionally bypass observer: /btw is an ephemeral side question that
                 # must not append to the session's canonical AG-UI message stream.
-                async with self._agent.run_stream_events(
+                async with self._runtime.agent.run_stream_events(
                     run_input,
                     message_history=history,
                     conversation_id=state.session_id,
@@ -308,7 +257,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
                     capabilities=[*(config.capabilities or ()), tool_free],
                     workspace=config.workspace,
                     model=resolved_model.model if resolved_model is not None else None,
-                    model_settings=self._run_settings(state, resolved_model),
+                    model_settings=self._runtime.config.run_settings(state, resolved_model),
                     usage_limits=UsageLimits(request_limit=1),
                 ) as stream:
                     async for event in stream:
@@ -332,7 +281,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             last_response = _accumulate_captured_usage(usage, captured, history)
             if usage.cost is not None:
                 state.cost = (state.cost or Decimal(0)) + usage.cost
-            await self._emit_usage(state, response=last_response)
+            await self._runtime.events.emit_usage(state, response=last_response)
             if not streamed_any:
                 await self._deliver_notice(
                     "Could not answer without calling tools",
@@ -347,7 +296,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         assert result is not None, "run_stream_events always yields a final result event"
         if result.usage.cost is not None:
             state.cost = (state.cost or Decimal(0)) + result.usage.cost
-        await self._emit_usage(state, response=result.response)
+        await self._runtime.events.emit_usage(state, response=result.response)
         stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(result.usage))
 
@@ -360,14 +309,14 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         agent's base model and empty settings so model-free commands can run before setup.
         """
         if not required and state.model is None:
-            return self._agent.model, ModelSettings()
-        await self._ensure_model_ready(state.model)
+            return self._runtime.agent.model, ModelSettings()
+        await self._runtime.config.ensure_model_ready(state.model)
         try:
-            resolved_model = self._resolve_run_model(state)
+            resolved_model = self._runtime.config.resolve_run_model(state)
             effective_model = (
-                resolved_model.model if resolved_model is not None else self._agent.model
+                resolved_model.model if resolved_model is not None else self._runtime.agent.model
             )
-            effective_settings = self._resolver_settings(state)
+            effective_settings = self._runtime.config.resolver_settings(state)
             if resolved_model is not None and resolved_model.settings is not None:
                 effective_settings = (
                     merge_settings(resolved_model.settings, effective_settings)
@@ -377,9 +326,9 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         except (acp.RequestError, ValueError):
             if required:
                 raise
-            return self._agent.model, ModelSettings()
+            return self._runtime.agent.model, ModelSettings()
 
-    async def _dispatch_slash_command(
+    async def dispatch_slash_command(
         self,
         state: SessionState[AgentDepsT],
         turn: _TurnState,
@@ -405,7 +354,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             nonlocal recorded_user
             if not recorded_user:
                 recorded_user = True
-                await self._record_user_blocks(turn, prompt)
+                await self._runtime.record_user_blocks(turn, prompt)
 
         def replace_history(messages: list[ModelMessage]) -> None:
             nonlocal new_history
@@ -413,14 +362,14 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
 
         async def emit(event: CapabilityEvent) -> None:
             await ensure_user_recorded()
-            await self._emit_event(turn, event)
+            await self._runtime.events.emit_event(turn, event)
 
         async def emit_text(text: str) -> None:
             await ensure_user_recorded()
-            await self._emit_text(turn, text, thought=False)
+            await self._runtime.events.emit_text(turn, text, thought=False)
 
         async def emit_notice(notice: CommandNotice) -> None:
-            if self._supports_notices():
+            if self._runtime.delivery.supports_notices():
                 await self._deliver_notice(
                     notice.title,
                     severity=notice.severity,
@@ -430,7 +379,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             # Per ACP session-notices RFD, falling back to an agent message uses normal
             # message-history semantics so older v1 clients still see it.
             await ensure_user_recorded()
-            await self._emit_text(
+            await self._runtime.events.emit_text(
                 turn,
                 updates.notice_fallback_text(notice.title, notice.description),
                 thought=False,
@@ -454,23 +403,25 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             result = await run_command_handler(command, command_ctx)
         except asyncio.CancelledError:
             with anyio.CancelScope(shield=True):
-                await self._finish_outstanding_compactions(turn, status="cancelled", record=True)
+                await self._runtime.events.finish_outstanding_compactions(
+                    turn, status="cancelled", record=True
+                )
                 if turn.updates or new_history is not None:
-                    await self._commit_turn(state, turn)
+                    await self._runtime.commit_turn(state, turn)
             return schema.PromptResponse(stop_reason="cancelled"), None
         if isinstance(result, CommandHandled):
             if result.notice is not None:
                 await emit_notice(result.notice)
             if result.message:
                 await ensure_user_recorded()
-                await self._emit_text(turn, result.message, thought=False)
+                await self._runtime.events.emit_text(turn, result.message, thought=False)
             if new_history is not None:
                 state.history = new_history
             if result.cost is not None:
                 state.cost = (state.cost or Decimal(0)) + result.cost
             if turn.updates or new_history is not None or result.cost is not None:
                 try:
-                    await self._commit_turn(state, turn)
+                    await self._runtime.commit_turn(state, turn)
                 except asyncio.CancelledError:
                     return schema.PromptResponse(stop_reason="cancelled"), None
             return (

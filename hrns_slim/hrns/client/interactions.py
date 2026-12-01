@@ -10,11 +10,13 @@ explicit allow/deny behavior.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from hrns.shared.config import PERMISSION_MODES
 
 from ..shared.errors import InteractionRejected, InteractionRequired
+
+ElicitationFieldValue = str | int | float | bool | list[str]
 
 __all__ = [
     "ElicitationAnswer",
@@ -45,7 +47,7 @@ class PermissionRequest:
     status: str
     name: str | None = None
     options: tuple[dict[str, str], ...] = ()
-    raw_input: Any = None
+    raw_input: object = None
     detail: str = ""
 
     def option(self, option_id: str) -> dict[str, str] | None:
@@ -98,7 +100,7 @@ class ElicitationRequest:
 
     kind: str  # "form" | "url"
     message: str
-    schema: dict[str, Any] = field(default_factory=dict)
+    schema: dict[str, object] = field(default_factory=dict)
     url: str = ""
     session_id: str | None = None
     tool_call_id: str | None = None
@@ -107,19 +109,21 @@ class ElicitationRequest:
 
     @property
     def required_fields(self) -> list[str]:
-        required = self.schema.get("required") or []
+        required = self.schema.get("required")
+        if not isinstance(required, list):
+            return []
         return [item for item in required if isinstance(item, str)]
 
     @property
-    def properties(self) -> dict[str, Any]:
-        props = self.schema.get("properties") or {}
+    def properties(self) -> dict[str, object]:
+        props = self.schema.get("properties")
         return props if isinstance(props, dict) else {}
 
 
 @dataclass(frozen=True, slots=True)
 class ElicitationAnswer:
     action: str = "decline"  # "accept" | "decline" | "cancel"
-    content: dict[str, Any] = field(default_factory=dict)
+    content: dict[str, ElicitationFieldValue] = field(default_factory=dict)
 
 
 @runtime_checkable
@@ -154,7 +158,7 @@ class HeadlessInteractions(InteractionPolicy):
         self,
         policy: str = "required",
         *,
-        answers: dict[str, Any] | None = None,
+        answers: dict[str, object] | None = None,
         accept_url: bool = True,
     ) -> None:
         if policy not in {"required", "allow", "deny"}:
@@ -195,12 +199,28 @@ class HeadlessInteractions(InteractionPolicy):
                 if self.accept_url
                 else ElicitationAnswer(action="decline")
             )
-        content: dict[str, Any] = {}
+        content: dict[str, ElicitationFieldValue] = {}
         for name, prop in request.properties.items():
+            raw_value: object | None = None
+            has_value = False
             if name in self.answers:
-                content[name] = self.answers[name]
+                raw_value = self.answers[name]
+                has_value = True
             elif isinstance(prop, dict) and "default" in prop:
-                content[name] = prop["default"]
+                raw_value = prop["default"]
+                has_value = True
+            if has_value:
+                if isinstance(raw_value, (str, int, float, bool)):
+                    content[name] = raw_value
+                elif isinstance(raw_value, list) and all(
+                    isinstance(item, str) for item in raw_value
+                ):
+                    content[name] = [item for item in raw_value if isinstance(item, str)]
+                else:
+                    raise InteractionRejected(
+                        f"Unsupported elicitation answer for {name!r}: expected a string, "
+                        "number, boolean, or list of strings."
+                    )
         missing = [name for name in request.required_fields if name not in content]
         if missing:
             raise InteractionRejected(

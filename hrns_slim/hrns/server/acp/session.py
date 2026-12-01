@@ -37,7 +37,6 @@ SessionUpdate: TypeAlias = (
     | schema.AgentPlanContentUpdate
     | schema.AgentPlanRemovedUpdate
     | schema.AvailableCommandsUpdate
-    | schema.CurrentModeUpdate
     | schema.ConfigOptionUpdate
     | schema.SessionInfoUpdate
     | schema.UsageUpdate

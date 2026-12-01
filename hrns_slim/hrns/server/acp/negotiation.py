@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Any
 
 from acp import schema as v1
 from acp.agent.connection import AgentSideConnection as V1AgentConnection
-from acp.connection import Connection, JsonValue, MethodHandler
+from acp.connection import Connection, JsonValue, MethodHandler, StreamObserver
 from acp.exceptions import RequestError
 from acp.experimental import v2
 from acp.experimental.v2 import AgentSideConnection as V2AgentConnection
@@ -44,7 +43,7 @@ def _protocol_version(params: object) -> int:
     return version
 
 
-def _normalized_initialize(params: object, version: int) -> dict[str, Any]:
+def _normalized_initialize(params: object, version: int) -> dict[str, object]:
     """Initialize params that adopt ``version`` as the negotiated protocol.
 
     A client that asks for v2 with v1-shaped params gets a plain "invalid params"
@@ -135,7 +134,8 @@ class AcpProtocolRouter:
         output_stream: asyncio.StreamReader,
         *,
         listening: bool = True,
-        **connection_kwargs: Any,
+        observers: list[StreamObserver] | None = None,
+        receive_timeout: float | None = None,
     ) -> Connection:
         """Attach the router to one transport.
 
@@ -148,7 +148,8 @@ class AcpProtocolRouter:
             input_stream,
             output_stream,
             listening=listening,
-            **connection_kwargs,
+            observers=observers,
+            receive_timeout=receive_timeout,
         )
         selection.bind(connection)
         return connection
@@ -159,7 +160,8 @@ class AcpProtocolRouter:
         output_stream: asyncio.StreamReader | None = None,
         *,
         limit: int = STDIO_BUFFER_LIMIT,
-        **connection_kwargs: Any,
+        observers: list[StreamObserver] | None = None,
+        receive_timeout: float | None = None,
     ) -> None:
         if input_stream is None or output_stream is None:
             output_stream, input_stream = await stdio_streams(limit=limit)
@@ -167,7 +169,8 @@ class AcpProtocolRouter:
             input_stream,
             output_stream,
             listening=False,
-            **connection_kwargs,
+            observers=observers,
+            receive_timeout=receive_timeout,
         )
         try:
             await connection.main_loop()

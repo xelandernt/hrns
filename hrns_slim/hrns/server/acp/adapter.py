@@ -6,7 +6,6 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
 from typing import Generic, Literal
 
 import acp
@@ -20,7 +19,6 @@ from pydantic_ai.tools import AgentDepsT
 from hrns.shared.acp_mcp import McpOverAcpCaller, bind_caller
 
 from .._types import PrincipalT
-from ..models import ModelChoice
 from .content import PromptContentBlock
 from .host import RegisteredAgent, Session
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
@@ -100,8 +98,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
 
     def detach(self) -> None:
         for session in self._sessions.values():
-            if session._runtime._conn is self._conn:
-                session._runtime.detach()
+            session.detach_client(self._conn)
         self._sessions.clear()
 
     async def _load(self, session_id: str, operation: SessionAccess) -> StoredSession:
@@ -118,7 +115,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
         await self._load(session_id, operation)
         session = self._sessions.get(session_id)
-        if session is None or session._closed or session._runtime._conn is not self._conn:
+        if session is None or not session.is_attached_to(self._conn):
             raise acp.RequestError.invalid_params(
                 {"session_id": session_id, "reason": "session is not attached"}
             )
@@ -133,7 +130,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> None:
         if self._conn is None:
             raise RuntimeError("ACP connection has not initialized")
-        await session._runtime.attach(
+        await session.attach(
             self._conn,
             self._client_capabilities,
             mcp_servers,
@@ -160,10 +157,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 session = await self._registration.new_session(cwd=cwd, principal=self._principal)
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
-        runtime = session._runtime
         try:
-            response_options = runtime._config_options(runtime.state)
-            meta = await runtime._session_meta()
+            response_options = session.config_options()
+            meta = await session.session_meta()
             await self._attach(session, mcp_servers)
             return schema.NewSessionResponse(
                 session_id=session.session_id,
@@ -202,9 +198,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         if workspace != session.cwd:
             raise acp.RequestError.invalid_params({"reason": "session cwd does not match"})
-        runtime = session._runtime
-        response_options = runtime._config_options(runtime.state)
-        meta = await runtime._session_meta()
+        response_options = session.config_options()
+        meta = await session.session_meta()
         await self._attach(session, mcp_servers)
         return schema.LoadSessionResponse(
             config_options=response_options,
@@ -216,11 +211,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.PromptResponse:
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
-            is_command = session._runtime.is_slash_command(prompt)
-            if session._runtime.requires_model_for_prompt(prompt):
-                await session._runtime._ensure_model_ready(session._runtime.state.model)
-                session._runtime.check_prompt_setup()
-            handle = await session._accept(prompt, self._conn, steer=not is_command)
+            is_command = await session.prepare_prompt(prompt)
+            handle = await session.accept_prompt(prompt, self._conn, steer=not is_command)
         try:
             with _store_errors():
                 result = await handle.result()
@@ -243,13 +235,13 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         # forked session never shadow or collide with a live child session.
         historical_parent: Session[PrincipalT, AgentDepsT, OutputDataT] | None = None
         for parent in self._sessions.values():
-            if parent._closed or parent._runtime._conn is not self._conn:
+            if not parent.is_attached_to(self._conn):
                 continue
-            if parent._runtime.has_active_subagent(session_id):
+            if parent.has_active_subagent(session_id):
                 await self._load(parent.session_id, "session/cancel")
-                parent._runtime.cancel_subagent(session_id)
+                parent.cancel_subagent(session_id)
                 return
-            if historical_parent is None and parent._runtime.owns_subagent(session_id):
+            if historical_parent is None and parent.owns_subagent(session_id):
                 historical_parent = parent
         if historical_parent is not None:
             await self._load(historical_parent.session_id, "session/cancel")
@@ -266,30 +258,23 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     async def delete_session(
         self, session_id: str, **kwargs: object
     ) -> schema.DeleteSessionResponse:
-        store = self._deletable_store
-        if store is None or self._listable_store is None:
+        if self._deletable_store is None or self._listable_store is None:
             raise acp.RequestError.method_not_found("session/delete")
-        async with self._registration._lock:
-            await self._load(session_id, "session/delete")
-            session = self._registration._sessions.get(session_id)
-            if session is not None:
-                if session._runtime._conn is not None and session._runtime._conn is not self._conn:
-                    raise acp.RequestError.invalid_params(
-                        {"reason": "session has another ACP client"}
-                    )
-                await session._close()
-                self._registration._sessions.pop(session_id, None)
-                self._registration._views.pop(session_id, None)
-                self._sessions.pop(session_id, None)
+        try:
             with _store_errors():
-                await store.delete(session_id, principal=self._principal)
+                await self._registration.delete_session(
+                    session_id, owner=self._conn, principal=self._principal
+                )
+        except KeyError as exc:
+            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+        self._sessions.pop(session_id, None)
         return schema.DeleteSessionResponse()
 
     def _options_snapshot(self) -> dict[str, ConfigOptions | None]:
-        return self._registration._options_snapshot()
+        return self._registration.options_snapshot()
 
     async def _push_option_changes(self, before: dict[str, ConfigOptions | None]) -> None:
-        await self._registration._push_option_changes(before)
+        await self._registration.push_option_changes(before)
 
     @property
     def _listable_store(self) -> ListableSessionStore[PrincipalT] | None:
@@ -300,11 +285,6 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     def _deletable_store(self) -> DeletableSessionStore[PrincipalT] | None:
         store = self._session_store
         return store if isinstance(store, DeletableSessionStore) else None
-
-    def _model_choices(self) -> Sequence[ModelChoice]:
-        """The models advertised in the ``model`` config option, in priority order."""
-        resolver = self._model_resolver
-        return resolver.list_models() if resolver is not None else ()
 
     async def initialize(
         self,
@@ -382,13 +362,12 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         )
 
     def _session_info(self, summary: SessionSummary) -> schema.SessionInfo:
-        session = self._registration._sessions.get(summary.session_id)
-        runtime = session._runtime if session is not None else None
-        owner = runtime._conn if runtime is not None else None
+        session = self._registration.active_session(summary.session_id)
+        owner = session.attached_client if session is not None else None
         return schema.SessionInfo(
             session_id=summary.session_id,
             cwd=summary.cwd,
-            title=(runtime._title if runtime is not None else None) or summary.title,
+            title=(session.title if session is not None else None) or summary.title,
             updated_at=summary.updated_at.isoformat() if summary.updated_at is not None else None,
             field_meta={
                 "hrns/session/activity": {
@@ -405,19 +384,13 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         normalized = normalize_title(title)
         if normalized is None:
             raise acp.RequestError(-32602, "Title must not be empty.")
-        async with self._registration._lock:
+        try:
             with _store_errors():
-                stored = await self._session_store.load(
-                    session_id, principal=self._principal, operation="session/set_title"
+                await self._registration.set_session_title(
+                    session_id, normalized, principal=self._principal
                 )
-            if stored is None:
-                raise acp.RequestError.resource_not_found(session_id)
-            session = self._registration._sessions.get(session_id)
-            with _store_errors():
-                if session is not None and not session._closed:
-                    await session._runtime.set_title(normalized)
-                else:
-                    await self._session_store.save(session_id, replace(stored, title=normalized))
+        except KeyError as exc:
+            raise acp.RequestError.resource_not_found(session_id) from exc
         return schema.SetSessionTitleResponse(title=normalized)
 
     async def set_session_mode(
@@ -435,9 +408,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         remember_model = self._remember_model if is_model and not automatic else None
         async with self._provider_management_lock if is_model else nullcontext():
             with _store_errors():
-                return await session._runtime.set_config_option(
+                return await session.set_config_option(
                     config_id=config_id,
-                    session_id=session_id,
                     value=value,
                     remember_model=remember_model,
                 )
@@ -467,10 +439,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
-        runtime = session._runtime
         try:
-            response_options = runtime._config_options(runtime.state)
-            meta = await runtime._session_meta()
+            response_options = session.config_options()
+            meta = await session.session_meta()
             await self._attach(session, mcp_servers, replay=False)
             return schema.ForkSessionResponse(
                 session_id=session.session_id,

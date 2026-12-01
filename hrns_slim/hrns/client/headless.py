@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, TextIO
+from typing import TextIO
 
 from ..shared.errors import HrnsClientError, InteractionRequired
 from ..shared.exit_codes import (
@@ -52,21 +52,21 @@ class RunOutcome:
     text: str = ""
     thoughts: str = ""
     stop_reason: str = ""
-    tools: list[dict[str, Any]] = field(default_factory=list)
-    usage: dict[str, Any] | None = None
+    tools: list[dict[str, object]] = field(default_factory=list)
+    usage: dict[str, object] | None = None
     error: dict[str, str] | None = None
     exit_code: int = EXIT_OK
     cwd: str = ""
     agent: dict[str, str] = field(default_factory=dict)
     duration_ms: int = 0
-    interactions: list[dict[str, Any]] = field(default_factory=list)
-    attachments: list[dict[str, Any]] = field(default_factory=list)
-    compactions: list[dict[str, Any]] = field(default_factory=list)
-    subagents: list[dict[str, Any]] = field(default_factory=list)
-    notices: list[dict[str, Any]] = field(default_factory=list)
+    interactions: list[dict[str, object]] = field(default_factory=list)
+    attachments: list[dict[str, object]] = field(default_factory=list)
+    compactions: list[dict[str, object]] = field(default_factory=list)
+    subagents: list[dict[str, object]] = field(default_factory=list)
+    notices: list[dict[str, object]] = field(default_factory=list)
 
-    def to_json(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_json(self) -> dict[str, object]:
+        payload: dict[str, object] = {
             "ok": self.ok,
             "sessionId": self.session_id,
             "cwd": self.cwd,
@@ -115,15 +115,15 @@ class HeadlessRun:
         self.outcome = RunOutcome(ok=False, session_id=None)
         self._text_parts: list[str] = []
         self._thought_parts: list[str] = []
-        self._tools: dict[str, dict[str, Any]] = {}
-        self._compactions: dict[str, dict[str, Any]] = {}
-        self._subagents: dict[str, dict[str, Any]] = {}
-        self._subagent_tools: dict[str, dict[str, dict[str, Any]]] = {}
-        self._notices: list[dict[str, Any]] = []
+        self._tools: dict[str, dict[str, object]] = {}
+        self._compactions: dict[str, dict[str, object]] = {}
+        self._subagents: dict[str, dict[str, object]] = {}
+        self._subagent_tools: dict[str, dict[str, dict[str, object]]] = {}
+        self._notices: list[dict[str, object]] = []
         self._started = time.monotonic()
         self._subscribers: list[Callable[[], None]] = []
         self._interaction_detected = False
-        self._interaction_details: dict[str, Any] = {}
+        self._interaction_details: dict[str, object] = {}
 
     def attach(self) -> None:
         self._subscribers.append(self.client.bus.subscribe(self._on_event))
@@ -145,7 +145,7 @@ class HeadlessRun:
     def _is_child_session(self, session_id: str) -> bool:
         return self.outcome.session_id is not None and session_id != self.outcome.session_id
 
-    def _subagent_entry(self, child_session_id: str) -> dict[str, Any]:
+    def _subagent_entry(self, child_session_id: str) -> dict[str, object]:
         return self._subagents.setdefault(
             child_session_id,
             {
@@ -157,7 +157,7 @@ class HeadlessRun:
             },
         )
 
-    def _on_event(self, event: Any) -> None:
+    def _on_event(self, event: object) -> None:
         if isinstance(event, SubagentUpdated):
             is_new = event.child_session_id not in self._subagents
             entry = self._subagent_entry(event.child_session_id)
@@ -322,7 +322,7 @@ class HeadlessRun:
             entry["summary"] = str(entry.get("summary") or "") + event.text
             return
         if isinstance(event, NoticeReceived):
-            record: dict[str, Any] = {
+            record: dict[str, object] = {
                 "severity": event.severity,
                 "title": event.title,
             }
@@ -367,7 +367,7 @@ class HeadlessRun:
         self.outcome.tools = list(self._tools.values())
         self.outcome.compactions = list(self._compactions.values())
         self.outcome.notices = list(self._notices)
-        subagents: list[dict[str, Any]] = []
+        subagents: list[dict[str, object]] = []
         for child_id, entry in self._subagents.items():
             record = dict(entry)
             record["tools"] = list(self._subagent_tools.get(child_id, {}).values())
@@ -420,8 +420,8 @@ def _tool_detail(event: ToolEvent) -> str:
     for block in event.content:
         kind = block.get("type")
         if kind == "content":
-            content = block.get("content") or {}
-            if content.get("type") == "text":
+            content = block.get("content")
+            if isinstance(content, dict) and content.get("type") == "text":
                 parts.append(str(content.get("text", "")))
         elif kind == "diff":
             parts.append(f"diff {block.get('path', '')}")

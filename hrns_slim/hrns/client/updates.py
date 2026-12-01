@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanContentUpdate,
@@ -50,11 +48,11 @@ from .payloads import _raw_arguments, text_of
 
 def tool_event(
     session_id: str,
-    update: Any,
+    update: ToolCallStart | ToolCallProgress,
     *,
     is_new: bool,
 ) -> ToolEvent:
-    content: list[dict[str, Any]] = []
+    content: list[dict[str, object]] = []
     for block in getattr(update, "content", None) or []:
         try:
             content.append(block.model_dump(mode="json", by_alias=True, exclude_none=True))
@@ -88,7 +86,7 @@ def tool_event(
     )
 
 
-def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
+def dispatch_update(bus: EventBus, session_id: str, update: object) -> None:
     raw_meta = dict(getattr(update, "field_meta", None) or {})
     if isinstance(update, UserMessageChunk):
         # User updates carry replayed prompts and steering delivered into live history.
@@ -221,9 +219,9 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
                 title=update.title,
                 description=update.description,
                 can_cancel=can_cancel,
-                state=str(state_name) if isinstance(state_name, str) else None,
-                stop_reason=str(stop_reason) if isinstance(stop_reason, str) else None,
-                error=str(error_msg) if isinstance(error_msg, str) else None,
+                state=state_name if isinstance(state_name, str) else None,
+                stop_reason=stop_reason if isinstance(stop_reason, str) else None,
+                error=error_msg if isinstance(error_msg, str) else None,
                 usage=usage_dict,
                 cwd=update.cwd,
                 meta=raw_meta,
@@ -259,7 +257,7 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
         bus.publish(
             NoticeReceived(
                 session_id=session_id,
-                severity=str(update.severity),
+                severity=update.severity,
                 title=update.title,
                 description=update.description,
                 meta=raw_meta,
@@ -270,7 +268,7 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
         bus.publish(SessionInfoChanged(session_id=session_id, title=update.title))
         return
     if isinstance(update, UsageUpdate):
-        summary: dict[str, Any] = {
+        summary: dict[str, object] = {
             "scope": "context",
             "used": update.used,
             "size": update.size,

@@ -310,7 +310,7 @@ class ClientIo:
         resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
         if not resolved.is_relative_to(root):
             raise RequestError.invalid_params(
-                {"path": str(path), "reason": "outside the session working directory"}
+                {"path": path, "reason": "outside the session working directory"}
             )
         return resolved
 

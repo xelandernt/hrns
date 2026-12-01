@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, TypeVar
+from typing import TypeAlias, TypeVar
 
 from acp import schema as v1
 from acp.exceptions import RequestError
@@ -27,7 +27,7 @@ from acp.experimental.v2 import AgentSideConnection
 from acp.interfaces import Agent as AcpAgent
 from acp.interfaces import Client as AcpClient
 from acp.meta import PROTOCOL_VERSION as V1_PROTOCOL_VERSION
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from .content import PromptContentBlock
 
@@ -36,6 +36,44 @@ _logger = logging.getLogger(__name__)
 __all__ = ["AcpV2Bridge", "bridge_factory"]
 
 _V2 = v2.schema
+
+_V2ConfigOption: TypeAlias = (
+    _V2.SelectSessionConfigOption | _V2.BooleanSessionConfigOption | _V2.OtherSessionConfigOption
+)
+_V2AuthMethod: TypeAlias = _V2.TerminalAuthMethod | _V2.AgentAuthMethod | _V2.OtherAuthMethod
+_V2StateUpdate: TypeAlias = (
+    _V2.RunningSessionStateUpdate
+    | _V2.RequiresActionSessionStateUpdate
+    | _V2.IdleSessionStateUpdate
+)
+_V2SessionUpdate: TypeAlias = (
+    _V2.UserMessageChunk
+    | _V2.UserMessageUpdate
+    | _V2.AgentMessageChunk
+    | _V2.AgentMessageUpdate
+    | _V2.AgentThoughtChunk
+    | _V2.AgentThoughtUpdate
+    | _V2.ToolCallContentChunkUpdate
+    | _V2.SessionToolCallUpdate
+    | _V2.SessionTerminalUpdate
+    | _V2.SessionTerminalOutputChunk
+    | _V2.SessionPlanUpdate
+    | _V2.SessionPlanRemovedUpdate
+    | _V2.AvailableCommandsUpdate
+    | _V2.ConfigOptionUpdate
+    | _V2.SessionInfoUpdate
+    | _V2.UsageUpdate
+    | _V2.SessionNotice
+    | _V2.SessionCompactionUpdate
+    | _V2.SessionCompactionSummaryChunk
+    | _V2.SessionSubagentUpdate
+    | _V2.SessionMessageUpdate
+    | _V2.SessionMessageChunkUpdate
+    | _V2.OtherSessionUpdate
+    | _V2StateUpdate
+)
+_V1McpServer: TypeAlias = v1.HttpMcpServer | v1.SseMcpServer | v1.AcpMcpServer | v1.McpServerStdio
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 #: ``hrns/session/state`` is served as a standard v2 ``state_update`` instead.
 _STATE_NOTIFICATION = "hrns/session/state"
@@ -88,16 +126,6 @@ _CHUNK_ROLES: Mapping[str, str] = {
 #: Updates that end the current assistant message, so the next chunk starts a new one.
 _MESSAGE_BREAKS: frozenset[str] = frozenset({"ToolCallProgress", "ToolCallStart"})
 
-#: v1 fields renamed by the v2 schema, per converted model.
-_FIELD_RENAMES: Mapping[str, Mapping[str, str]] = {
-    "AuthMethodAgent": {"id": "methodId"},
-    "TerminalAuthMethod": {"id": "methodId"},
-    "SelectSessionConfigOption": {"id": "configId"},
-    "BooleanSessionConfigOption": {"id": "configId"},
-    "OtherSessionConfigOption": {"id": "configId"},
-    "SessionConfigSelectGroup": {"group": "groupId"},
-}
-
 
 _T = TypeVar("_T")
 
@@ -116,65 +144,72 @@ def _required(value: _T | None, what: str) -> _T:
 
 #: An elicitation response is a union, so it needs an adapter rather than a class call.
 _CREATE_ELICITATION_RESPONSE = TypeAdapter(v1.CreateElicitationResponse)
+_V1_MCP_SERVER = TypeAdapter(_V1McpServer)
+_V1_PROMPT_BLOCK = TypeAdapter(PromptContentBlock)
+_V2_SESSION_UPDATE_ADAPTERS: dict[str, TypeAdapter[_V2SessionUpdate]] = {
+    name: TypeAdapter(getattr(_V2, name))
+    for name in (*_SAME_NAME_UPDATES, *_RENAMED_UPDATES.values())
+}
 
 
-def _payload(model: Any) -> dict[str, Any]:
+def _payload(model: BaseModel) -> dict[str, object]:
     return model.model_dump(
         mode="json", by_alias=True, exclude_none=True, exclude={"session_update"}
     )
 
 
-def _renamed(payload: dict[str, Any], renames: Mapping[str, str] | None) -> dict[str, Any]:
+def _renamed(payload: dict[str, object], renames: Mapping[str, str] | None) -> dict[str, object]:
     if not renames:
         return payload
     return {renames.get(key, key): value for key, value in payload.items()}
 
 
-def _convert(name: str, model: Any, *, renames: Mapping[str, str] | None = None) -> Any:
-    """Validate a v1 model's JSON as the named v2 model.
+def _convert(
+    target: type[_ModelT], model: BaseModel, *, renames: Mapping[str, str] | None = None
+) -> _ModelT:
+    """Validate a model's JSON as the given target model.
 
     The two schemas agree on most shapes; where they disagree they disagree loudly,
     which is why this raises instead of guessing.
     """
-    target = getattr(_V2, name)
     return target.model_validate(_renamed(_payload(model), renames))
 
 
-def _convert_many(name: str, models: Sequence[Any] | None) -> list[Any] | None:
+def _convert_many(
+    target: type[_ModelT], models: Sequence[BaseModel] | None
+) -> list[_ModelT] | None:
     if models is None:
         return None
-    target = getattr(_V2, name)
     return [target.model_validate(_payload(model)) for model in models]
 
 
 def _config_options(
     options: Sequence[v1.SessionConfigOptionSelect | v1.SessionConfigOptionBoolean] | None,
-) -> list[Any] | None:
+) -> list[_V2ConfigOption] | None:
     if options is None:
         return None
-    converted = []
+    renames = {"id": "configId"}
+    converted: list[_V2ConfigOption] = []
     for option in options:
-        name = {
-            "select": "SelectSessionConfigOption",
-            "boolean": "BooleanSessionConfigOption",
-        }.get(option.type, "OtherSessionConfigOption")
-        converted.append(
-            _convert(name, option, renames=_FIELD_RENAMES.get(name)),
-        )
+        if option.type == "select":
+            converted.append(_convert(_V2.SelectSessionConfigOption, option, renames=renames))
+        elif option.type == "boolean":
+            converted.append(_convert(_V2.BooleanSessionConfigOption, option, renames=renames))
+        else:
+            converted.append(_convert(_V2.OtherSessionConfigOption, option, renames=renames))
     return converted
 
 
-def _mcp_servers(servers: list[Any] | None) -> Any:
+def _mcp_servers(servers: Sequence[BaseModel] | None) -> list[_V1McpServer] | None:
     """Convert v2 MCP servers into the v1 union the adapter expects."""
     if not servers:
         return None
-    converted = []
+    converted: list[_V1McpServer] = []
     for server in servers:
         name = type(server).__name__
-        target = getattr(v1, name, None)
-        if target is None:
+        if getattr(v1, name, None) is None:
             raise RequestError.invalid_params({"reason": f"unsupported MCP server {name}"})
-        converted.append(target.model_validate(_payload(server)))
+        converted.append(_V1_MCP_SERVER.validate_python(_payload(server)))
     return converted
 
 
@@ -186,7 +221,7 @@ def _client_capabilities(capabilities: _V2.ClientCapabilities | None) -> v1.Clie
     sessions are baseline in v2 and elicitation is advertised by the client, so all keep
     flowing to the v1 runtime.
     """
-    payload: dict[str, Any] = {
+    payload: dict[str, object] = {
         "plan": {},
         "session": {"compaction": {}, "notices": {}},
         "subagents": {},
@@ -206,7 +241,7 @@ def _client_capabilities(capabilities: _V2.ClientCapabilities | None) -> v1.Clie
 def _agent_capabilities(capabilities: v1.AgentCapabilities | None) -> _V2.AgentCapabilities:
     if capabilities is None:
         return _V2.AgentCapabilities()
-    payload: dict[str, Any] = {}
+    payload: dict[str, object] = {}
     if capabilities.auth is not None:
         payload["auth"] = _payload(capabilities.auth)
     if capabilities.providers is not None:
@@ -223,33 +258,32 @@ def _agent_capabilities(capabilities: v1.AgentCapabilities | None) -> _V2.AgentC
     return _V2.AgentCapabilities.model_validate(payload)
 
 
-def _auth_methods(methods: Sequence[Any] | None) -> list[Any]:
+def _auth_methods(methods: Sequence[BaseModel] | None) -> list[_V2AuthMethod]:
     """Convert v1 auth methods, whose ``id`` is ``methodId`` in v2."""
     if not methods:
         return []
-    converted = []
+    converted: list[_V2AuthMethod] = []
     for method in methods:
         name = type(method).__name__
-        target_name = "AgentAuthMethod" if name == "AuthMethodAgent" else name
-        target = getattr(_V2, target_name, None)
-        if target is None:
-            continue
         raw = _renamed(_payload(method), {"id": "methodId"})
-        if isinstance(raw.get("env"), dict):
-            raw["env"] = [{"name": k, "value": v} for k, v in raw["env"].items()]
-        converted.append(target.model_validate(raw))
+        env = raw.get("env")
+        if isinstance(env, dict):
+            raw["env"] = [{"name": k, "value": v} for k, v in env.items()]
+        if name == "AuthMethodAgent":
+            converted.append(_V2.AgentAuthMethod.model_validate(raw))
+        elif name == "TerminalAuthMethod":
+            converted.append(_V2.TerminalAuthMethod.model_validate(raw))
     return converted
 
 
-def _content_blocks(blocks: Sequence[Any]) -> list[PromptContentBlock]:
+def _content_blocks(blocks: Sequence[BaseModel]) -> list[PromptContentBlock]:
     """Convert v2 prompt blocks into the v1 blocks the adapter accepts."""
     converted: list[PromptContentBlock] = []
     for block in blocks:
         name = type(block).__name__
-        target = getattr(v1, name, None)
-        if target is None:
+        if getattr(v1, name, None) is None:
             raise RequestError.invalid_params({"reason": f"unsupported prompt block {name}"})
-        converted.append(target.model_validate(_payload(block)))
+        converted.append(_V1_PROMPT_BLOCK.validate_python(_payload(block)))
     return converted
 
 
@@ -294,18 +328,18 @@ class AcpV2Bridge(AcpClient):
     def on_connect(self, conn: AcpAgent) -> None:
         """The adapter is supplied at construction; ACP never calls this here."""
 
-    async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+    async def session_update(self, session_id: str, update: BaseModel, **kwargs: object) -> None:
         translated = self._translate(session_id, update)
         if translated is not None:
             await self._connection.session_update(session_id=session_id, update=translated)
 
-    async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
+    async def ext_notification(self, method: str, params: dict[str, object]) -> None:
         if method == _STATE_NOTIFICATION:
             await self._publish_state(params)
             return
         await self._connection.send_extension_notification(method, params)
 
-    async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
         return await self._connection.send_extension_request(method, params)
 
     async def request_permission(
@@ -313,44 +347,45 @@ class AcpV2Bridge(AcpClient):
         session_id: str,
         tool_call: v1.ToolCallUpdate,
         options: list[v1.PermissionOption],
-        **kwargs: Any,
+        **kwargs: object,
     ) -> v1.RequestPermissionResponse:
         response = await self._connection.request_permission(
             session_id=session_id,
             title=tool_call.title or tool_call.name or "Approval required",
-            options=_convert_many("PermissionOption", options) or [],
+            options=_convert_many(_V2.PermissionOption, options) or [],
             subject=_V2.ToolCallPermissionSubjectVariant(
-                type="tool_call", tool_call=_convert("ToolCallUpdate", tool_call)
+                type="tool_call", tool_call=_convert(_V2.ToolCallUpdate, tool_call)
             ),
         )
         return v1.RequestPermissionResponse.model_validate(_payload(response))
 
     async def create_elicitation(
-        self, message: str, mode: v1.ElicitationMode, **kwargs: Any
+        self, message: str, mode: v1.ElicitationMode, **kwargs: object
     ) -> v1.CreateElicitationResponse:
         url = getattr(mode, "url", None)
+        requested_schema = getattr(mode, "requested_schema", None)
         response = await self._connection.create_elicitation(
             message=message,
             mode="url" if url is not None else "form",
             session_id=getattr(mode, "session_id", None),
             request_id=getattr(mode, "request_id", None),
             tool_call_id=getattr(mode, "tool_call_id", None),
-            requested_schema=_V2.ElicitationSchema.model_validate(_payload(mode.requested_schema))
-            if getattr(mode, "requested_schema", None) is not None
+            requested_schema=_V2.ElicitationSchema.model_validate(_payload(requested_schema))
+            if isinstance(requested_schema, BaseModel)
             else None,
             elicitation_id=getattr(mode, "elicitation_id", None),
             url=url,
         )
         return _CREATE_ELICITATION_RESPONSE.validate_python(_payload(response))
 
-    async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
+    async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
         await self._connection.complete_elicitation(elicitation_id)
 
     async def auth_status_update(
         self,
         state: str,
         accounts: list[v1.AuthAccount] | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
         """A v2 client has no auth-status channel; the v1 runtime sends none."""
 
@@ -362,10 +397,10 @@ class AcpV2Bridge(AcpClient):
         server_id: str,
         request_id: str,
         method: str,
-        params: dict[str, Any] | None = None,
+        params: dict[str, object] | None = None,
         session_id: str | None = None,
         tool_call_id: str | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> v1.MessageMcpResponse:
         raise self._unsupported("mcp/message")
 
@@ -375,12 +410,12 @@ class AcpV2Bridge(AcpClient):
         path: str,
         line: int | None = None,
         limit: int | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> v1.ReadTextFileResponse:
         raise self._unsupported("fs/read_text_file")
 
     async def write_text_file(
-        self, session_id: str, path: str, content: str, **kwargs: Any
+        self, session_id: str, path: str, content: str, **kwargs: object
     ) -> v1.WriteTextFileResponse | None:
         raise self._unsupported("fs/write_text_file")
 
@@ -392,27 +427,27 @@ class AcpV2Bridge(AcpClient):
         env: list[v1.EnvVariable] | None = None,
         cwd: str | None = None,
         output_byte_limit: int | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> v1.CreateTerminalResponse:
         raise self._unsupported("terminal/create")
 
     async def terminal_output(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> v1.TerminalOutputResponse:
         raise self._unsupported("terminal/output")
 
     async def release_terminal(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> v1.ReleaseTerminalResponse | None:
         raise self._unsupported("terminal/release")
 
     async def wait_for_terminal_exit(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> v1.WaitForTerminalExitResponse:
         raise self._unsupported("terminal/wait_for_exit")
 
     async def kill_terminal(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> v1.KillTerminalResponse | None:
         raise self._unsupported("terminal/kill")
 
@@ -426,13 +461,14 @@ class AcpV2Bridge(AcpClient):
             self._messages[key] = message
         return message
 
-    def _translate(self, session_id: str, update: Any) -> Any | None:
+    def _translate(self, session_id: str, update: BaseModel) -> _V2SessionUpdate | None:
         """Return the v2 form of a v1 session update, or ``None`` when v2 dropped it."""
         name = type(update).__name__
         if name in _DROPPED_UPDATES:
             return None
         target = name if name in _SAME_NAME_UPDATES else _RENAMED_UPDATES.get(name)
-        if target is None:
+        adapter = _V2_SESSION_UPDATE_ADAPTERS.get(target) if target is not None else None
+        if adapter is None:
             _logger.warning(
                 "ACP v2 leg dropped an unmapped session update %s for session %s",
                 name,
@@ -453,9 +489,9 @@ class AcpV2Bridge(AcpClient):
         role = _CHUNK_ROLES.get(name)
         if role is not None and "messageId" not in payload:
             payload["messageId"] = self._message_id(session_id, role)
-        return getattr(_V2, target).model_validate(payload)
+        return adapter.validate_python(payload)
 
-    def _state_update(self, state: Mapping[str, Any]) -> Any | None:
+    def _state_update(self, state: Mapping[str, object]) -> _V2StateUpdate | None:
         status = state.get("status")
         if status == "running":
             return _V2.RunningSessionStateUpdate()
@@ -469,7 +505,7 @@ class AcpV2Bridge(AcpClient):
             usage=_V2.Usage.model_validate(usage) if isinstance(usage, dict) else None,
         )
 
-    async def _publish_state(self, state: Mapping[str, Any]) -> None:
+    async def _publish_state(self, state: Mapping[str, object]) -> None:
         session_id = state.get("sessionId")
         if not isinstance(session_id, str):
             return
@@ -484,17 +520,22 @@ class AcpV2Bridge(AcpClient):
             await self._connection.session_update(session_id=session_id, update=update)
 
     @staticmethod
-    def _meta(response: Any) -> dict[str, Any] | None:
-        meta = dict(getattr(response, "field_meta", None) or {})
+    def _meta(response: BaseModel) -> dict[str, object] | None:
+        raw_meta = getattr(response, "field_meta", None)
+        meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         meta.pop(_STATE_NOTIFICATION, None)
         return meta or None
 
     # -- v2 agent handlers ---------------------------------------------------
 
-    async def handle_extension_request(self, method: str, params: Any) -> Any:
+    async def handle_extension_request(
+        self, method: str, params: dict[str, object] | None
+    ) -> dict[str, object]:
         return await self._adapter.ext_method(method, params or {})
 
-    async def handle_extension_notification(self, method: str, params: Any) -> None:
+    async def handle_extension_notification(
+        self, method: str, params: dict[str, object] | None
+    ) -> None:
         await self._adapter.ext_notification(method, params or {})
 
     async def initialize(
@@ -502,16 +543,16 @@ class AcpV2Bridge(AcpClient):
         protocol_version: int,
         info: _V2.Implementation,
         capabilities: _V2.ClientCapabilities | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> _V2.InitializeResponse:
         response = await self._adapter.initialize(
             protocol_version=V1_PROTOCOL_VERSION,
             client_capabilities=_client_capabilities(capabilities),
-            client_info=_convert("Implementation", info),
+            client_info=_convert(v1.Implementation, info),
         )
         return _V2.InitializeResponse(
             protocol_version=v2.PROTOCOL_VERSION,
-            info=_convert("Implementation", response.agent_info)
+            info=_convert(_V2.Implementation, response.agent_info)
             if response.agent_info is not None
             else _V2.Implementation(name="hrns", version="0.1.0"),
             capabilities=_agent_capabilities(response.agent_capabilities),
@@ -522,8 +563,8 @@ class AcpV2Bridge(AcpClient):
         self,
         cwd: str,
         additional_directories: list[str] | None = None,
-        mcp_servers: list[Any] | None = None,
-        **kwargs: Any,
+        mcp_servers: list[BaseModel] | None = None,
+        **kwargs: object,
     ) -> _V2.NewSessionResponse:
         response = _required(
             await self._adapter.new_session(
@@ -545,8 +586,8 @@ class AcpV2Bridge(AcpClient):
         session_id: str,
         cwd: str,
         additional_directories: list[str] | None = None,
-        mcp_servers: list[Any] | None = None,
-        **kwargs: Any,
+        mcp_servers: list[BaseModel] | None = None,
+        **kwargs: object,
     ) -> _V2.ResumeSessionResponse:
         # v2 replaced session/load with session/resume; the v1 leg's attach-with-replay
         # is exactly that operation, so the bridge uses it rather than the v1
@@ -573,15 +614,17 @@ class AcpV2Bridge(AcpClient):
         session_id: str,
         cwd: str,
         additional_directories: list[str] | None = None,
-        mcp_servers: list[Any] | None = None,
-        **kwargs: Any,
+        mcp_servers: list[BaseModel] | None = None,
+        **kwargs: object,
     ) -> _V2.ForkSessionResponse:
         # v2's ForkSessionRequest does not currently define cursorId; forward it if a
         # future SDK adds it to kwargs so adapter.fork_session rejects it consistently.
+        raw_cursor = kwargs.get("cursor_id")
+        cursor_id = raw_cursor if isinstance(raw_cursor, str) else None
         response = await self._adapter.fork_session(
             session_id=session_id,
             cwd=cwd,
-            cursor_id=kwargs.get("cursor_id"),
+            cursor_id=cursor_id,
             additional_directories=additional_directories,
             mcp_servers=_mcp_servers(mcp_servers),
         )
@@ -592,11 +635,11 @@ class AcpV2Bridge(AcpClient):
         )
 
     async def list_sessions(
-        self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
+        self, cwd: str | None = None, cursor: str | None = None, **kwargs: object
     ) -> _V2.ListSessionsResponse:
         response = await self._adapter.list_sessions(cwd=cwd, cursor=cursor)
         return _V2.ListSessionsResponse(
-            sessions=_convert_many("SessionInfo", response.sessions) or [],
+            sessions=_convert_many(_V2.SessionInfo, response.sessions) or [],
             next_cursor=response.next_cursor,
         )
 
@@ -604,13 +647,13 @@ class AcpV2Bridge(AcpClient):
         for key in [key for key in self._messages if key[0] == session_id]:
             del self._messages[key]
 
-    async def close_session(self, session_id: str, **kwargs: Any) -> _V2.CloseSessionResponse:
+    async def close_session(self, session_id: str, **kwargs: object) -> _V2.CloseSessionResponse:
         await self._adapter.close_session(session_id=session_id)
         self._turns.pop(session_id, None)
         self._drop_session_messages(session_id)
         return _V2.CloseSessionResponse()
 
-    async def delete_session(self, session_id: str, **kwargs: Any) -> _V2.DeleteSessionResponse:
+    async def delete_session(self, session_id: str, **kwargs: object) -> _V2.DeleteSessionResponse:
         await self._adapter.delete_session(session_id=session_id)
         self._turns.pop(session_id, None)
         self._drop_session_messages(session_id)
@@ -620,9 +663,9 @@ class AcpV2Bridge(AcpClient):
         self,
         config_id: str,
         session_id: str,
-        value: Any,
+        value: str | bool,
         type: str | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> _V2.SetSessionConfigOptionResponse:
         response = _required(
             await self._adapter.set_config_option(
@@ -639,8 +682,8 @@ class AcpV2Bridge(AcpClient):
     async def prompt(
         self,
         session_id: str,
-        prompt: list[Any],
-        **kwargs: Any,
+        prompt: list[BaseModel],
+        **kwargs: object,
     ) -> _V2.PromptResponse:
         # The client needs the id of the message this prompt inserted, so it is
         # allocated per prompt rather than reused from the turn's chunk ids: a steered
@@ -650,7 +693,7 @@ class AcpV2Bridge(AcpClient):
         await self._adapter.prompt(session_id=session_id, prompt=_content_blocks(prompt))
         return _V2.PromptResponse(message_id=message_id)
 
-    async def cancel_session(self, session_id: str, **kwargs: Any) -> None:
+    async def cancel_session(self, session_id: str, **kwargs: object) -> None:
         await self._adapter.cancel(session_id=session_id)
 
     async def notify_mcp(
@@ -658,14 +701,14 @@ class AcpV2Bridge(AcpClient):
         server_id: str,
         request_id: str,
         method: str,
-        params: dict[str, Any] | None = None,
-        **kwargs: Any,
+        params: dict[str, object] | None = None,
+        **kwargs: object,
     ) -> None:
         await self._adapter.notify_mcp(
             server_id=server_id, request_id=request_id, method=method, params=params
         )
 
-    async def list_providers(self, **kwargs: Any) -> _V2.ListProvidersResponse:
+    async def list_providers(self, **kwargs: object) -> _V2.ListProvidersResponse:
         response = await self._adapter.list_providers()
         return _V2.ListProvidersResponse.model_validate(_payload(response))
 
@@ -675,7 +718,7 @@ class AcpV2Bridge(AcpClient):
         api_type: str,
         base_url: str,
         headers: dict[str, str] | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> _V2.SetProviderResponse:
         response = await self._adapter.set_provider(
             provider_id=provider_id,
@@ -686,16 +729,16 @@ class AcpV2Bridge(AcpClient):
         return _V2.SetProviderResponse.model_validate(_payload(response))
 
     async def disable_provider(
-        self, provider_id: str, **kwargs: Any
+        self, provider_id: str, **kwargs: object
     ) -> _V2.DisableProviderResponse:
         response = await self._adapter.disable_provider(provider_id=provider_id)
         return _V2.DisableProviderResponse.model_validate(_payload(response))
 
-    async def login(self, method_id: str, **kwargs: Any) -> _V2.LoginAuthResponse:
+    async def login(self, method_id: str, **kwargs: object) -> _V2.LoginAuthResponse:
         await self._adapter.authenticate(method_id=method_id)
         return _V2.LoginAuthResponse()
 
-    async def logout(self, **kwargs: Any) -> _V2.LogoutAuthResponse:
+    async def logout(self, **kwargs: object) -> _V2.LogoutAuthResponse:
         await self._adapter.logout()
         return _V2.LogoutAuthResponse()
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from types import SimpleNamespace
-from typing import Any
 
 from ..client.launch import ConnectionTarget, local_cwd, profile_target, transport_for
 from ..client.runtime import agent_target
@@ -144,14 +143,14 @@ def _remembered_target(config: HrnsConfig, args: SimpleNamespace) -> ConnectionT
     return profile_target(profile, cwd)
 
 
-def _answers(args: SimpleNamespace) -> dict[str, Any]:
-    answers: dict[str, Any] = {}
+def _answers(args: SimpleNamespace) -> dict[str, object]:
+    answers: dict[str, object] = {}
     for item in getattr(args, "answer", []) or []:
         if "=" not in item:
             raise HrnsClientError(f"--answer expects FIELD=VALUE, got '{item}'")
         field, _, raw = item.partition("=")
         try:
-            value: Any = json.loads(raw)
+            value: object = json.loads(raw)
         except json.JSONDecodeError:
             value = raw
         answers[field.strip()] = value

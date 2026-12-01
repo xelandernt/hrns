@@ -5,9 +5,8 @@ from __future__ import annotations
 import asyncio
 import weakref
 from collections.abc import Awaitable, Callable
-from typing import Any
 
-Subscriber = Callable[[Any], Awaitable[None] | None]
+Subscriber = Callable[[object], Awaitable[None] | None]
 
 
 class EventBus:
@@ -38,7 +37,7 @@ class EventBus:
 
         return unsubscribe
 
-    def publish(self, event: Any) -> None:
+    def publish(self, event: object) -> None:
         for handler in list(self._subscribers):
             try:
                 result = handler(event)

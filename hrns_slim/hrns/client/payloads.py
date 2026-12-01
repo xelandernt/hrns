@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import ntpath
 import posixpath
-from typing import Any
 
 from acp.schema import (
     ElicitationFormRequestMode,
@@ -24,7 +23,7 @@ def _clip(text: str, limit: int = 2000) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _raw_arguments(value: Any) -> Any:
+def _raw_arguments(value: object) -> object:
     """Decode ``raw_input``, which agents send as an object or as a JSON string.
 
     A string payload left undecoded renders as a JSON blob in approval prompts and hides the
@@ -52,17 +51,10 @@ def absolute_path(value: str, *, label: str) -> str:
     return value
 
 
-def checked_limit(limit: int | None) -> int | None:
-    if limit is None:
-        return None
-    if not 1 <= limit <= 100:
-        raise HrnsClientError("The pagination limit must be between 1 and 100.")
-    return limit
-
-
-def text_of(content: Any) -> str | None:
+def text_of(content: object) -> str | None:
     if getattr(content, "type", None) == "text":
-        return getattr(content, "text", None)
+        text = getattr(content, "text", None)
+        return text if isinstance(text, str) else None
     kind = getattr(content, "type", None) or "attachment"
     if kind == "image":
         return f"[image {getattr(content, 'mime_type', '') or ''}]".strip()

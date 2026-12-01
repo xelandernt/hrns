@@ -222,7 +222,7 @@ def _discover_roles(folders: Sequence[Path]) -> tuple[_LoadedRole, ...]:
                     if entry.suffix == ".toml"
                     else _parse_markdown_role(text, entry)
                 )
-            except (ValueError, tomllib.TOMLDecodeError) as exc:
+            except ValueError as exc:
                 _logger.warning("Skipping invalid subagent definition %s: %s", entry, exc)
                 continue
             if not role.name:

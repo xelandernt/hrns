@@ -353,20 +353,11 @@ impl SessionRunner<'_> {
                 if let Ok(mut io) = self.io.lock() {
                     io.reset_session(session_id.clone());
                 }
-                let skills = response
-                    .meta
-                    .as_ref()
-                    .map(crate::skills::catalog)
-                    .unwrap_or_default();
-                let subagents = response
-                    .meta
-                    .as_ref()
-                    .map(crate::subagents::catalog)
-                    .unwrap_or_default();
-                let execution = response
-                    .meta
-                    .and_then(|mut meta| meta.remove("hrns/session/state"))
-                    .and_then(|state| serde_json::from_value(state).ok());
+                let super::rpc::SessionMeta {
+                    skills,
+                    subagents,
+                    execution,
+                } = super::rpc::extract_session_meta(response.meta);
                 self.send_event(Event::SessionForked {
                     session: session_id,
                     options: response.config_options,

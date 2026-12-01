@@ -39,11 +39,7 @@ impl App {
         if let Some(picker) = &self.picker
             && picker.is_agents()
         {
-            self.transcript_area = Rect::default();
-            self.scroll_bar = None;
-            self.scroll_drag = None;
-            self.follow_area = None;
-            self.follow_pressed = false;
+            self.viewport.clear_geometry();
             self.plan_panel.clear_geometry();
             self.draw_agents(frame, area, picker, &palette);
             return;
@@ -206,10 +202,11 @@ impl App {
                 // Reserve the column the composer's right border sits in for the scrollbar.
                 transcript.width -= 1;
             }
-            self.transcript_area = transcript;
+            self.viewport.area = transcript;
             if floating_plan && sidebar.width > 0 {
-                self.transcript_area.width = self
-                    .transcript_area
+                self.viewport.area.width = self
+                    .viewport
+                    .area
                     .width
                     .min(sidebar.x.saturating_sub(transcript.x));
             }
@@ -238,7 +235,7 @@ impl App {
                     );
                 }
             }
-            self.scroll_bar = None;
+            self.viewport.scroll_bar = None;
             let total = self.transcript.total();
             let viewport = self.transcript.viewport_height();
             if total > viewport
@@ -252,9 +249,9 @@ impl App {
                 if sidebar.width > 0 {
                     hit_width = hit_width.min(sidebar.x.saturating_sub(bar.x));
                 }
-                let highlighted =
-                    self.bar_hover || matches!(self.scroll_drag, Some(ScrollDrag::Transcript(_)));
-                self.scroll_bar = draw_scrollbar(
+                let highlighted = self.viewport.bar_hover
+                    || matches!(self.viewport.scroll_drag, Some(ScrollDrag::Transcript(_)));
+                self.viewport.scroll_bar = draw_scrollbar(
                     frame,
                     bar,
                     hit_width.max(1),
@@ -370,7 +367,7 @@ impl App {
             frame.render_widget(Paragraph::new(rows), suggestions.inner(gutter));
         }
 
-        self.follow_area = None;
+        self.viewport.follow_area = None;
         if !self.transcript.following() && follow.height > 0 {
             self.draw_follow_control(frame, follow.inner(gutter), &palette);
         }
@@ -632,7 +629,7 @@ impl App {
         };
         let width = u16::try_from(label.chars().count()).unwrap_or(area.width);
         let target = Rect::new(area.x + (area.width - width) / 2, area.y, width, 1);
-        let style = if self.follow_hover || self.follow_pressed {
+        let style = if self.viewport.follow_hover || self.viewport.follow_pressed {
             Style::default().fg(palette.accent).bold().reversed()
         } else {
             Style::default().fg(palette.muted)
@@ -640,7 +637,7 @@ impl App {
         frame.render_widget(Paragraph::new(label).style(style), target);
         let left = target.x.saturating_sub(1).max(area.x);
         let right = target.right().saturating_add(1).min(area.right());
-        self.follow_area = Some(Rect::new(left, target.y, right.saturating_sub(left), 1));
+        self.viewport.follow_area = Some(Rect::new(left, target.y, right.saturating_sub(left), 1));
     }
 }
 

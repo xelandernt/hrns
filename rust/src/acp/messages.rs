@@ -19,7 +19,7 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 
 #[cfg(not(target_family = "wasm"))]
-use crate::client_io::ClientIo;
+use crate::client_io::{ClientIo, ClientIoError};
 use crate::elicitation::{self, ElicitationReply};
 
 #[cfg(not(target_family = "wasm"))]
@@ -250,7 +250,7 @@ impl SessionRunner<'_> {
     fn spawn_blocking_client_io<T, R>(
         &self,
         responder: Responder<R>,
-        operation: impl FnOnce(&mut ClientIo) -> Result<T, String> + Send + 'static,
+        operation: impl FnOnce(&mut ClientIo) -> Result<T, ClientIoError> + Send + 'static,
         response: impl FnOnce(T) -> R + Send + 'static,
     ) -> Result<(), Error>
     where

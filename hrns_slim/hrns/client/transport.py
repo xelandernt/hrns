@@ -7,9 +7,11 @@ import contextlib
 import socket
 import sys
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Protocol
+from contextlib import AbstractAsyncContextManager
+from typing import Protocol
 
 from acp.client.connection import ClientSideConnection
+from acp.interfaces import Client as AcpClientProtocol
 from acp.transports import spawn_stdio_transport
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as ws_connect
@@ -58,10 +60,10 @@ class ConnectionBundle:
         *,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        handle: Any,
+        handle: object,
         conn: ClientSideConnection,
-        reader_handle: Awaitable[Any] | Callable[[], Awaitable[Any]] | None = None,
-        closer: Callable[[], Any] | None = None,
+        reader_handle: Awaitable[object] | Callable[[], Awaitable[object]] | None = None,
+        closer: Callable[[], object] | None = None,
         name: str = "agent",
     ) -> None:
         self.reader = reader
@@ -114,7 +116,7 @@ class AgentTransport(Protocol):
     def stderr_diagnostic(self) -> str: ...
 
     async def open(
-        self, client: Any, *, on_loss: LossHandler | None = None
+        self, client: AcpClientProtocol, *, on_loss: LossHandler | None = None
     ) -> ConnectionBundle: ...
 
     async def close(self) -> None: ...
@@ -145,7 +147,12 @@ class StdioAgentTransport(AgentTransport):
         self.stderr_handler = stderr_handler
         self.name = name
         self.connect_timeout = connect_timeout
-        self._cm: Any = None
+        self._cm: (
+            AbstractAsyncContextManager[
+                tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.subprocess.Process]
+            ]
+            | None
+        ) = None
         self._bundle: ConnectionBundle | None = None
         self._stderr_tail: list[str] = []
         self._stderr_task: asyncio.Task[None] | None = None
@@ -161,7 +168,9 @@ class StdioAgentTransport(AgentTransport):
         resolved.update(self.env)
         return resolved
 
-    async def open(self, client: Any, *, on_loss: LossHandler | None = None) -> ConnectionBundle:
+    async def open(
+        self, client: AcpClientProtocol, *, on_loss: LossHandler | None = None
+    ) -> ConnectionBundle:
         env = self.resolve_environment()
         try:
             self._cm = spawn_stdio_transport(
@@ -303,7 +312,9 @@ class WebSocketAgentTransport(AgentTransport):
             headers.setdefault("Authorization", f"Bearer {token}")
         return headers
 
-    async def open(self, client: Any, *, on_loss: LossHandler | None = None) -> ConnectionBundle:
+    async def open(
+        self, client: AcpClientProtocol, *, on_loss: LossHandler | None = None
+    ) -> ConnectionBundle:
         if self._bundle is not None:
             raise TransportError(
                 "This WebSocket transport is already connected; create a new one to reconnect."
@@ -346,7 +357,7 @@ class WebSocketAgentTransport(AgentTransport):
 
     async def _bridge(
         self,
-        client: Any,
+        client: AcpClientProtocol,
         ws: ClientConnection,
         *,
         on_loss: LossHandler | None,

@@ -157,7 +157,7 @@ impl App {
                 Span::styled(action, Style::default().fg(color)),
             ])]
         };
-        let actions = match (self.title_supported, self.delete_supported) {
+        let actions = match (self.features.title, self.features.delete) {
             (true, true) if footer.width >= 66 => {
                 "Ctrl+N  New session    F2  Rename session    Delete  Delete session"
             }

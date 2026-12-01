@@ -137,7 +137,7 @@ def run(
         before = resolver.catalog_state()
         await resolver.load_provider_catalogs()
         if resolver.catalog_state() != before:
-            await registration._push_option_changes({})
+            await registration.push_option_changes({})
 
     def factory(session: SessionContext) -> AbstractAgent[None, object]:
         # Resolve the selected catalog entry at prompt time, including after local setup.
@@ -199,7 +199,7 @@ def run(
             adapter,
             store.path,
             configuration_id(settings, env_only=env_only),
-            has_pending_runs=registration._has_pending_runs,
+            has_pending_runs=registration.has_pending_runs,
             on_start=(lambda: refresh_catalogs(registration)) if background_refresh else None,
         )
         return

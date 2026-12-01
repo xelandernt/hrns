@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from acp.schema import AcpMcpServer
 from fastmcp import Client
@@ -50,24 +51,14 @@ from hrns.shared.config.mcp import (
     McpSettings,
     build_client,
     build_token_store,
-    server_target,
 )
+
+if TYPE_CHECKING:
+    from key_value.aio.protocols import AsyncKeyValue
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["ClientMcpProvider", "McpServerHealth"]
-
-
-@dataclass(frozen=True, kw_only=True)
-class McpServerHealth:
-    """One configured MCP server as seen by the client provider."""
-
-    name: str
-    transport: str
-    target: str
-    state: str
-    detail: str = ""
-    protocol: str = ""
+__all__ = ["ClientMcpProvider"]
 
 
 @dataclass
@@ -87,11 +78,7 @@ class ClientMcpProvider:
     _exported: dict[str, McpServerSettings] = field(default_factory=dict)
     _offerings: list[_Offering] = field(default_factory=list)
     _started: dict[str, McpServerRegistration] = field(default_factory=dict)
-    _failures: dict[str, str] = field(default_factory=dict)
-    _protocols: dict[str, str] = field(default_factory=dict)
-    _active: bool = False
-    _agent_ready: bool = False
-    _token_store: object | None = None
+    _token_store: AsyncKeyValue | None = None
 
     async def declarations(self) -> tuple[AcpMcpServer, ...]:
         """Return the pre-approved servers for ACP session setup."""
@@ -111,9 +98,7 @@ class ClientMcpProvider:
         """Bind the provider and start the servers that do not need consent."""
         await self.close()
         self._provider = McpOverAcpProvider()
-        self._active = True
-        self._agent_ready = _agent_supports_acp(initialized)
-        if not self._agent_ready:
+        if not _agent_supports_acp(initialized):
             return
         self._exported = {
             name: server for name, server in self.settings.servers.items() if server.enabled
@@ -139,58 +124,12 @@ class ClientMcpProvider:
         self._offerings.clear()
         self._started.clear()
         self._exported.clear()
-        self._failures.clear()
-        self._protocols.clear()
-        self._active = False
-        self._agent_ready = False
         self._channel = None
 
-    @property
-    def agent_supports_acp(self) -> bool:
-        """Whether the connected agent advertised ``mcpCapabilities.acp``."""
-        return self._agent_ready
-
-    def health(self) -> tuple[McpServerHealth, ...]:
-        """A read-only snapshot of every configured server for the ``/mcp`` view."""
-        items: list[McpServerHealth] = []
-        for name, server in sorted(self.settings.servers.items()):
-            if not server.enabled:
-                state, detail = "disabled", f"enable it with `hrns mcp enable {name}`"
-            elif not self._active:
-                state, detail = "not started", "connect to an agent to start it"
-            elif not self._agent_ready:
-                state, detail = (
-                    "agent cannot use ACP",
-                    "the connected agent did not advertise mcpCapabilities.acp",
-                )
-            elif name in self._failures:
-                state, detail = "failed", self._failures[name]
-            elif name in self._started:
-                state, detail = "running", ""
-            else:
-                state, detail = "denied", "set always_allow = true for headless use"
-            items.append(
-                McpServerHealth(
-                    name=name,
-                    transport=server.transport,
-                    target=server_target(server),
-                    state=state,
-                    detail=detail,
-                    protocol=self._protocols.get(name, ""),
-                )
-            )
-        return tuple(items)
-
-    def failures(self) -> tuple[McpServerHealth, ...]:
-        """Servers that failed to start or authenticate."""
-        return tuple(item for item in self.health() if item.state == "failed")
-
     async def _offer(self, name: str, server: McpServerSettings) -> None:
-        self._failures.pop(name, None)
         try:
             offering = await self._start_offering(name, server)
-        except Exception as exc:
-            self._failures[name] = _failure_reason(exc)
+        except Exception:
             logger.warning("cannot export MCP server %r over ACP", name, exc_info=True)
             return
         self._offerings.append(offering)
@@ -203,7 +142,6 @@ class ClientMcpProvider:
             upstream = build_client(server, store=store, interactive=False)
             await stack.enter_async_context(upstream)
             _log_era(name, upstream)
-            self._protocols[name] = upstream.protocol_version or ""
             adapter = from_mcp_server(lambda: _proxy_server(upstream, name, server))
             assert self._channel is not None
             registration = self._provider.register_server(
@@ -215,7 +153,7 @@ class ClientMcpProvider:
             raise
         return _Offering(registration=registration, stack=stack)
 
-    def _store_for(self, server: McpServerSettings) -> object | None:
+    def _store_for(self, server: McpServerSettings) -> AsyncKeyValue | None:
         if not server.is_http or server.oauth_config() is None:
             return None
         if self._token_store is None:
@@ -229,14 +167,6 @@ def _agent_supports_acp(initialized: object) -> bool:
     capabilities = getattr(initialized, "agent_capabilities", None)
     mcp = getattr(capabilities, "mcp_capabilities", None)
     return bool(getattr(mcp, "acp", False))
-
-
-def _failure_reason(error: BaseException) -> str:
-    """A short, display-safe reason for the TUI."""
-    text = str(error).strip() or type(error).__name__
-    if len(text) > 240:
-        text = text[:237].rstrip() + "…"
-    return text
 
 
 def _log_era(name: str, upstream: Client) -> None:

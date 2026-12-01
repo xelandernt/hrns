@@ -296,6 +296,56 @@ const DETAILS_CHOICES: [(&str, &str); 4] = [
     ("always-off", "Always off"),
 ];
 
+#[derive(Clone, Copy, Default)]
+struct AgentFeatures {
+    attachments: bool,
+    load: bool,
+    fork: bool,
+    close: bool,
+    delete: bool,
+    title: bool,
+    managed_sessions: bool,
+    provider_editor: bool,
+    provider_routing: bool,
+    terminal_auth: bool,
+}
+
+#[derive(Default)]
+struct ViewportState {
+    area: Rect,
+    scroll_bar: Option<ScrollBar>,
+    scroll_drag: Option<ScrollDrag>,
+    bar_hover: bool,
+    follow_area: Option<Rect>,
+    follow_hover: bool,
+    follow_pressed: bool,
+}
+
+impl ViewportState {
+    fn clear_geometry(&mut self) {
+        self.area = Rect::default();
+        self.scroll_bar = None;
+        self.scroll_drag = None;
+        self.follow_area = None;
+        self.follow_pressed = false;
+    }
+}
+
+#[derive(Default)]
+struct UsageState {
+    context: Option<(u64, u64)>,
+    cost: Option<String>,
+    last_tokens: Option<u64>,
+}
+
+impl UsageState {
+    fn clear(&mut self) {
+        self.context = None;
+        self.cost = None;
+        self.last_tokens = None;
+    }
+}
+
 pub struct App {
     destination: String,
     workspace: Option<PathBuf>,
@@ -311,17 +361,8 @@ pub struct App {
     queue: VecDeque<Prompt>,
     attachments: Vec<Attachment>,
     attachment_reads: usize,
-    attachments_supported: bool,
-    load_supported: bool,
-    fork_supported: bool,
-    close_supported: bool,
-    delete_supported: bool,
-    title_supported: bool,
-    managed_sessions: bool,
+    features: AgentFeatures,
     session_inputs: HashMap<String, SessionInput>,
-    provider_editor: bool,
-    provider_routing: bool,
-    terminal_auth: bool,
     auth_methods: Vec<AuthMethod>,
     loaded: bool,
     /// The current session produced a user turn, so quitting keeps it.
@@ -331,13 +372,7 @@ pub struct App {
     approval_scope: Option<String>,
     draft: Composer,
     transcript: Transcript,
-    transcript_area: Rect,
-    scroll_bar: Option<ScrollBar>,
-    scroll_drag: Option<ScrollDrag>,
-    bar_hover: bool,
-    follow_area: Option<Rect>,
-    follow_hover: bool,
-    follow_pressed: bool,
+    viewport: ViewportState,
     approvals: VecDeque<PendingApproval>,
     elicitations: VecDeque<PendingElicitation>,
     mcp_consent: VecDeque<PendingMcpConsent>,
@@ -357,9 +392,7 @@ pub struct App {
     plans: PlanState,
     replay_plans: Vec<PlanUpdateEvent>,
     plan_panel: PlanPanel,
-    usage: Option<(u64, u64)>,
-    usage_cost: Option<String>,
-    last_usage_tokens: Option<u64>,
+    usage: UsageState,
     providers: Option<providers::Dialog>,
     selected_provider: Option<providers::Selected>,
     model_change_pending: bool,
@@ -407,17 +440,8 @@ impl App {
             queue: VecDeque::new(),
             attachments: Vec::new(),
             attachment_reads: 0,
-            attachments_supported: false,
-            load_supported: false,
-            fork_supported: false,
-            close_supported: false,
-            delete_supported: false,
-            title_supported: false,
-            managed_sessions: false,
+            features: AgentFeatures::default(),
             session_inputs: HashMap::new(),
-            provider_editor: false,
-            provider_routing: false,
-            terminal_auth: false,
             auth_methods: Vec::new(),
             loaded: false,
             prompted: false,
@@ -426,13 +450,7 @@ impl App {
             approval_scope: None,
             draft: Composer::default(),
             transcript,
-            transcript_area: Rect::default(),
-            scroll_bar: None,
-            scroll_drag: None,
-            bar_hover: false,
-            follow_area: None,
-            follow_hover: false,
-            follow_pressed: false,
+            viewport: ViewportState::default(),
             approvals: VecDeque::new(),
             elicitations: VecDeque::new(),
             mcp_consent: VecDeque::new(),
@@ -452,9 +470,7 @@ impl App {
             plans: PlanState::default(),
             replay_plans: Vec::new(),
             plan_panel: PlanPanel::default(),
-            usage: None,
-            usage_cost: None,
-            last_usage_tokens: None,
+            usage: UsageState::default(),
             providers: None,
             selected_provider: None,
             model_change_pending: false,

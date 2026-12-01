@@ -359,7 +359,7 @@ impl App {
         if model_ready {
             for field in [
                 self.token_usage(),
-                Line::from(self.usage_cost.as_deref().unwrap_or_default()),
+                Line::from(self.usage.cost.as_deref().unwrap_or_default()),
                 Line::from(vec!["Effort ".into(), effort.fg(palette.accent)]),
             ] {
                 append_status_field(&mut right, field, budget);
@@ -410,9 +410,11 @@ impl App {
 
     fn token_usage(&self) -> Line<'_> {
         self.usage
+            .context
             .map(|(used, size)| format!("ctx {used}/{size}"))
             .or_else(|| {
-                self.last_usage_tokens
+                self.usage
+                    .last_tokens
                     .map(|tokens| format!("{tokens} tokens"))
             })
             .map_or_else(Line::default, Line::from)
@@ -526,8 +528,8 @@ impl App {
             let bar = Rect::new(text_area.right(), entries.y, 1, entries.height);
             // Include the right border column in the hit target so the thumb is easy to grab.
             let hit_width = area.right().saturating_sub(bar.x).clamp(1, 2);
-            let highlighted =
-                self.plan_panel.bar_hover || matches!(self.scroll_drag, Some(ScrollDrag::Plan(_)));
+            let highlighted = self.plan_panel.bar_hover
+                || matches!(self.viewport.scroll_drag, Some(ScrollDrag::Plan(_)));
             self.plan_panel.scroll_bar = draw_scrollbar(
                 frame,
                 bar,
@@ -598,10 +600,10 @@ impl App {
         lines.push(
             Line::from(format!("permissions {}", self.approval_mode.label())).fg(palette.muted),
         );
-        if let Some((used, size)) = self.usage {
+        if let Some((used, size)) = self.usage.context {
             lines.push(Line::from(format!("usage {used}/{size}")).fg(palette.muted));
         }
-        if let Some(cost) = &self.usage_cost {
+        if let Some(cost) = &self.usage.cost {
             lines.push(Line::from(format!("cost {cost}")).fg(palette.muted));
         }
         if !self.queue.is_empty() {

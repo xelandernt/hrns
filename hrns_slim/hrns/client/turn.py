@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from acp import RequestError
-from acp.schema import TextContentBlock
+from acp.schema import PromptResponse, TextContentBlock
 
 from ..shared.errors import (
     ConnectionLost,
@@ -17,6 +17,7 @@ from ..shared.errors import (
     TransportError,
     describe_rpc_error,
 )
+from .attachments import PromptBlock
 from .constants import MAX_MESSAGE_BYTES
 from .events import ConfigOptionsUpdated, SessionExecutionState, TurnCompleted, TurnStarted
 from .skills import SKILL_META_KEY, SkillMention
@@ -28,7 +29,9 @@ if TYPE_CHECKING:
 _TOTAL_PROMPT_BYTES = MAX_MESSAGE_BYTES
 
 
-def _with_skill_meta(blocks: list[Any], skills: tuple[SkillMention, ...]) -> list[Any]:
+def _with_skill_meta(
+    blocks: list[PromptBlock], skills: tuple[SkillMention, ...]
+) -> list[PromptBlock]:
     """Attach the skill references to the prompt's first text block.
 
     ACP reserves ``_meta`` for exactly this kind of out-of-band payload, and the block
@@ -39,18 +42,11 @@ def _with_skill_meta(blocks: list[Any], skills: tuple[SkillMention, ...]) -> lis
         return blocks
     payload = [mention.to_meta() for mention in skills]
     for index, block in enumerate(blocks):
-        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-        if kind != "text":
+        if block.type != "text":
             continue
-        if isinstance(block, dict):
-            updated = dict(block)
-            meta = dict(updated.get("_meta") or {})
-            meta[SKILL_META_KEY] = payload
-            updated["_meta"] = meta
-        else:
-            meta = dict(block.field_meta or {})
-            meta[SKILL_META_KEY] = payload
-            updated = block.model_copy(update={"field_meta": meta})
+        meta = dict(block.field_meta or {})
+        meta[SKILL_META_KEY] = payload
+        updated = block.model_copy(update={"field_meta": meta})
         return [*blocks[:index], updated, *blocks[index + 1 :]]
     return blocks
 
@@ -114,7 +110,7 @@ class TurnService:
             SessionExecutionState(session_id=session_id, status=str(status), turn_id=turn_id)
         )
 
-    def check_prompt_capabilities(self, blocks: list[Any]) -> None:
+    def check_prompt_capabilities(self, blocks: Sequence[PromptBlock]) -> None:
         """Never send a content kind the agent did not advertise."""
         client = self.client
         capabilities = getattr(
@@ -128,7 +124,7 @@ class TurnService:
             "resource": bool(getattr(capabilities, "embedded_context", False)),
         }
         for block in blocks:
-            kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            kind = block.type
             if kind in allowed and not allowed[kind]:
                 label = "embedded context" if kind == "resource" else kind
                 raise ProtocolError(
@@ -139,24 +135,23 @@ class TurnService:
     async def prompt(
         self,
         session_id: str,
-        prompt: str | list[Any],
+        prompt: str | list[PromptBlock],
         *,
         display_text: str | None = None,
         skills: Sequence[SkillMention] = (),
-    ) -> Any:
+    ) -> PromptResponse:
         client = self.client
         client._pending_interaction_error = None
-        blocks = (
-            prompt if isinstance(prompt, list) else [TextContentBlock(type="text", text=prompt)]
+        blocks: list[PromptBlock] = (
+            list(prompt)
+            if isinstance(prompt, list)
+            else [TextContentBlock(type="text", text=prompt)]
         )
-        blocks = _with_skill_meta(list(blocks), tuple(skills))
+        blocks = _with_skill_meta(blocks, tuple(skills))
         self.check_prompt_capabilities(blocks)
-        payloads: list[Any] = []
-        for block in blocks:
-            try:
-                payloads.append(block.model_dump(mode="json", by_alias=True, exclude_none=True))
-            except AttributeError:
-                payloads.append(block)
+        payloads: list[dict[str, object]] = [
+            block.model_dump(mode="json", by_alias=True, exclude_none=True) for block in blocks
+        ]
         # Match the SDK's wire serialization (ASCII-escaped JSON, compact
         # separators) and include the JSON-RPC envelope so multi-byte text and
         # escaped characters cannot slip past the frame limit.
@@ -247,7 +242,7 @@ class TurnService:
 
     async def set_config_option(
         self, session_id: str, config_id: str, value: str | bool
-    ) -> tuple[dict[str, Any], ...]:
+    ) -> tuple[dict[str, object], ...]:
         client = self.client
         try:
             response = await client.connection.set_config_option(

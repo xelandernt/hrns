@@ -21,6 +21,7 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
 
+from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
 from .._types import PrincipalT
@@ -29,7 +30,7 @@ from .content import PromptContentBlock
 from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_permission_modes
 from .presentation import ToolCallPresenter
 from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt
-from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
+from .session import AttachmentConfigFunc, McpServers, SessionConfigFunc, SessionContext
 from .store import DeletableSessionStore, InMemorySessionStore, SessionStore
 
 if TYPE_CHECKING:
@@ -115,6 +116,86 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     def history(self) -> list[ModelMessage]:
         return list(self._runtime.state.history)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def attached_client(self) -> Client | None:
+        return self._runtime.attached_client
+
+    @property
+    def title(self) -> str | None:
+        return self._runtime.title
+
+    def is_attached_to(self, conn: Client | None) -> bool:
+        return not self._closed and self._runtime.attached_client is conn
+
+    async def attach(
+        self,
+        conn: Client,
+        capabilities: schema.ClientCapabilities | None,
+        mcp_servers: McpServers,
+        caller: McpOverAcpCaller,
+        channel: AcpChannel | None,
+        *,
+        replay: bool = True,
+    ) -> None:
+        await self._runtime.attach(conn, capabilities, mcp_servers, caller, channel, replay=replay)
+
+    def detach_client(self, conn: Client | None) -> None:
+        if self._runtime.attached_client is conn:
+            self._runtime.detach()
+
+    def config_options(self) -> ConfigOptions | None:
+        return self._runtime.config.config_options(self._runtime.state)
+
+    async def session_meta(self) -> dict[str, object]:
+        return await self._runtime.config.session_meta()
+
+    async def prepare_prompt(self, prompt: Sequence[PromptContentBlock]) -> bool:
+        """Validate prompt setup when required and return whether the prompt is a slash command."""
+        is_command = self._runtime.commands.is_slash_command(prompt)
+        if self._runtime.commands.requires_model_for_prompt(prompt):
+            await self._runtime.config.ensure_model_ready(self._runtime.state.model)
+            self._runtime.config.check_prompt_setup()
+        return is_command
+
+    async def accept_prompt(
+        self,
+        prompt: str | Sequence[PromptContentBlock],
+        origin: Client | None = None,
+        *,
+        steer: bool = False,
+    ) -> TurnHandle[OutputDataT]:
+        return await self._accept(prompt, origin, steer=steer)
+
+    def has_active_subagent(self, child_session_id: str) -> bool:
+        return self._runtime.has_active_subagent(child_session_id)
+
+    def cancel_subagent(self, child_session_id: str) -> bool:
+        return self._runtime.cancel_subagent(child_session_id)
+
+    def owns_subagent(self, child_session_id: str) -> bool:
+        return self._runtime.owns_subagent(child_session_id)
+
+    async def set_title(self, title: str) -> None:
+        await self._runtime.set_title(title)
+
+    async def set_config_option(
+        self,
+        config_id: str,
+        value: str | bool,
+        *,
+        remember_model: Callable[[str], Awaitable[None]] | None = None,
+    ) -> schema.SetSessionConfigOptionResponse:
+        return await self._runtime.config.set_config_option(
+            config_id=config_id,
+            session_id=self.session_id,
+            value=value,
+            remember_model=remember_model,
+        )
+
     async def submit(self, prompt: str | Sequence[PromptContentBlock]) -> TurnHandle[OutputDataT]:
         """Queue a separate turn, even when another turn is running."""
         return await self._accept(prompt)
@@ -146,7 +227,11 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         # Consume unobserved failures without changing what result() raises.
         handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         queued = _QueuedTurn(handle, origin)
-        if steer and self._active is not None and not self._runtime.is_slash_command(blocks):
+        if (
+            steer
+            and self._active is not None
+            and not self._runtime.commands.is_slash_command(blocks)
+        ):
             self._steering.append(queued)
         else:
             self._queue.append(queued)
@@ -235,12 +320,8 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._closed = True
         await self.cancel()
         await self.clear_queue()
-        async with self._runtime._persist_lock:
-            pass
-        delivery = self._runtime._delivery
-        self._runtime.detach()
-        if delivery is not None:
-            await asyncio.gather(delivery, return_exceptions=True)
+        await self._runtime.flush_persistence()
+        await self._runtime.close_delivery()
         if self._worker is not None:
             await asyncio.shield(self._worker)
         if self._runtime.observer is not None:
@@ -429,21 +510,69 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
 
         return PydanticAIACPAgent(self, principal=principal)
 
+    def active_session(
+        self, session_id: str
+    ) -> Session[PrincipalT, AgentDepsT, OutputDataT] | None:
+        return self._sessions.get(session_id)
+
+    async def delete_session(
+        self,
+        session_id: str,
+        *,
+        owner: Client | None,
+        principal: PrincipalT | None = None,
+    ) -> None:
+        """Close (if loaded) and permanently delete one stored session."""
+        if not isinstance(self.store, DeletableSessionStore):
+            raise acp.RequestError.method_not_found("session/delete")
+        async with self._lock:
+            stored = await self.store.load(
+                session_id, principal=principal, operation="session/delete"
+            )
+            if stored is None:
+                raise KeyError(session_id)
+            session = self._sessions.get(session_id)
+            if session is not None:
+                attached = session.attached_client
+                if attached is not None and attached is not owner:
+                    raise acp.RequestError.invalid_params(
+                        {"reason": "session has another ACP client"}
+                    )
+                await session._close()
+            await self.store.delete(session_id, principal=principal)
+
+    async def set_session_title(
+        self,
+        session_id: str,
+        title: str,
+        *,
+        principal: PrincipalT | None = None,
+    ) -> None:
+        """Persist a client-chosen title for a live or stored session."""
+        async with self._lock:
+            stored = await self.store.load(
+                session_id, principal=principal, operation="session/set_title"
+            )
+            if stored is None:
+                raise KeyError(session_id)
+            session = self._sessions.get(session_id)
+            if session is not None and not session.closed:
+                await session.set_title(title)
+            else:
+                await self.store.save(session_id, replace(stored, title=title))
+
     async def close(self) -> None:
         await asyncio.gather(*(session.close() for session in tuple(self._sessions.values())))
 
-    def _options_snapshot(self) -> dict[str, ConfigOptions | None]:
-        return {
-            sid: session._runtime._config_options(session._runtime.state)
-            for sid, session in self._sessions.items()
-        }
+    def options_snapshot(self) -> dict[str, ConfigOptions | None]:
+        return {sid: session.config_options() for sid, session in self._sessions.items()}
 
-    async def _push_option_changes(self, before: dict[str, ConfigOptions | None]) -> None:
+    async def push_option_changes(self, before: dict[str, ConfigOptions | None]) -> None:
         async with self._lock:
             for sid, session in tuple(self._sessions.items()):
-                await session._runtime._push_option_changes(before.get(sid))
+                await session._runtime.config.push_option_changes(before.get(sid))
 
-    def _has_pending_runs(self) -> bool:
+    def has_pending_runs(self) -> bool:
         return any(session.execution_status() != "idle" for session in self._sessions.values())
 
 

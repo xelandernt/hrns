@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any
+from typing import Annotated
 
 import tomli_w
 from cyclopts import Parameter
@@ -75,7 +75,7 @@ def _config_show_command(
 def _config_show(args: SimpleNamespace) -> int:
     settings = _config(args)
     sources = _config_sources(settings, explicit=args.config is not None)
-    payload: dict[str, Any] = settings.model_dump(
+    payload: dict[str, object] = settings.model_dump(
         mode="json",
         exclude={"config_file", "api_key"},
         exclude_defaults=not args.all,

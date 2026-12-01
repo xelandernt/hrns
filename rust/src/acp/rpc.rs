@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -8,16 +9,43 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     DeleteSessionRequest, ListSessionsRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionInfo,
 };
 use agent_client_protocol::{Agent, Error, ErrorCode, UntypedMessage};
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 #[cfg(not(target_family = "wasm"))]
-use crate::client_io::{self, ClientIo};
+use crate::client_io::{self, ClientIo, ClientIoError};
 
+use super::ExecutionState;
 #[cfg(not(target_family = "wasm"))]
 use super::{ExecutionStatus, session_activity};
+
+pub(super) struct SessionMeta {
+    pub(super) skills: Vec<crate::skills::Skill>,
+    pub(super) subagents: Vec<crate::subagents::SubAgent>,
+    pub(super) execution: Option<ExecutionState>,
+}
+
+pub(super) fn extract_session_meta(meta: Option<Map<String, Value>>) -> SessionMeta {
+    let skills = meta
+        .as_ref()
+        .map(crate::skills::catalog)
+        .unwrap_or_default();
+    let subagents = meta
+        .as_ref()
+        .map(crate::subagents::catalog)
+        .unwrap_or_default();
+    let execution = meta
+        .and_then(|mut meta| meta.remove("hrns/session/state"))
+        .and_then(|state| serde_json::from_value(state).ok());
+    SessionMeta {
+        skills,
+        subagents,
+        execution,
+    }
+}
 
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn wait_for_terminal_exit(
@@ -37,7 +65,7 @@ pub(super) async fn wait_for_terminal_exit(
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn with_client_io_blocking<T: Send + 'static>(
     io: Arc<Mutex<ClientIo>>,
-    operation: impl FnOnce(&mut ClientIo) -> Result<T, String> + Send + 'static,
+    operation: impl FnOnce(&mut ClientIo) -> Result<T, ClientIoError> + Send + 'static,
 ) -> Result<T, Error> {
     tokio::task::spawn_blocking(move || with_client_io(&io, operation))
         .await
@@ -47,7 +75,7 @@ pub(super) async fn with_client_io_blocking<T: Send + 'static>(
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn with_client_io<T>(
     io: &Mutex<ClientIo>,
-    operation: impl FnOnce(&mut ClientIo) -> Result<T, String>,
+    operation: impl FnOnce(&mut ClientIo) -> Result<T, ClientIoError>,
 ) -> Result<T, Error> {
     let mut io = io
         .lock()
@@ -56,13 +84,10 @@ pub(super) fn with_client_io<T>(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn io_error(message: String) -> Error {
-    // The I/O service reports an unadvertised capability with this wording; map it
-    // to the JSON-RPC method-not-found the ACP contract expects.
-    if message.ends_with("is not advertised") {
-        Error::method_not_found()
-    } else {
-        Error::new(ErrorCode::INVALID_PARAMS, message)
+fn io_error(error: ClientIoError) -> Error {
+    match error {
+        ClientIoError::NotAdvertised(_) => Error::method_not_found(),
+        ClientIoError::Invalid(message) => Error::new(ErrorCode::INVALID_PARAMS, message),
     }
 }
 
@@ -92,41 +117,27 @@ pub(super) async fn provider_call<T: serde::de::DeserializeOwned>(
         .send_request(request)
         .block_task()
         .await
-        .map_err(|error| {
-            error
-                .data
-                .as_ref()
-                .and_then(|data| data.get("reason"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or(error.message)
-        })?;
+        .map_err(|error| request_error(&error))?;
     serde_json::from_value(result).map_err(|_| "Invalid local provider response".into())
 }
 
-pub(super) async fn find_workspace(
+async fn visit_session_pages<T>(
     connection: &ConnectionTo<Agent>,
-    id: &SessionId,
-) -> Result<PathBuf, Error> {
+    cwd: Option<PathBuf>,
+    mut visit: impl FnMut(Vec<SessionInfo>) -> ControlFlow<T>,
+) -> Result<Option<T>, Error> {
     let mut cursor = None;
     let mut visited = HashSet::new();
     loop {
         let page = connection
-            .send_request(ListSessionsRequest::new().cursor(cursor))
+            .send_request(ListSessionsRequest::new().cursor(cursor).cwd(cwd.clone()))
             .block_task()
             .await?;
-        if let Some(session) = page
-            .sessions
-            .into_iter()
-            .find(|session| &session.session_id == id)
-        {
-            return Ok(session.cwd);
+        if let ControlFlow::Break(found) = visit(page.sessions) {
+            return Ok(Some(found));
         }
         let Some(next) = page.next_cursor else {
-            return Err(Error::new(
-                ErrorCode::INVALID_PARAMS,
-                "The agent did not list that session; provide its workspace with --cwd",
-            ));
+            return Ok(None);
         };
         if !visited.insert(next.clone()) {
             return Err(Error::new(
@@ -138,41 +149,51 @@ pub(super) async fn find_workspace(
     }
 }
 
+pub(super) async fn find_workspace(
+    connection: &ConnectionTo<Agent>,
+    id: &SessionId,
+) -> Result<PathBuf, Error> {
+    visit_session_pages(connection, None, |sessions| {
+        match sessions
+            .into_iter()
+            .find(|session| &session.session_id == id)
+        {
+            Some(session) => ControlFlow::Break(session.cwd),
+            None => ControlFlow::Continue(()),
+        }
+    })
+    .await?
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::INVALID_PARAMS,
+            "The agent did not list that session; provide its workspace with --cwd",
+        )
+    })
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(super) async fn only_active_session(
     connection: &ConnectionTo<Agent>,
     current: &SessionId,
 ) -> Result<bool, Error> {
     flush_prompts(connection).await?;
-    let mut cursor = None;
-    let mut visited = HashSet::new();
     let mut current_active = false;
-    loop {
-        let page = connection
-            .send_request(ListSessionsRequest::new().cursor(cursor))
-            .block_task()
-            .await?;
-        for info in &page.sessions {
+    let other_active = visit_session_pages(connection, None, |sessions| {
+        for info in &sessions {
             if session_activity(info)
                 .is_some_and(|activity| !matches!(activity.status, ExecutionStatus::Idle))
             {
                 if &info.session_id != current {
-                    return Ok(false);
+                    return ControlFlow::Break(());
                 }
                 current_active = true;
             }
         }
-        let Some(next) = page.next_cursor else {
-            return Ok(current_active);
-        };
-        if !visited.insert(next.clone()) {
-            return Err(Error::new(
-                ErrorCode::INTERNAL_ERROR,
-                "Repeated session-list cursor",
-            ));
-        }
-        cursor = Some(next);
-    }
+        ControlFlow::Continue(())
+    })
+    .await?
+    .is_some();
+    Ok(!other_active && current_active)
 }
 
 /// Discard the session the client opened and every untitled session left in its workspace.
@@ -202,20 +223,10 @@ async fn untitled_sessions(
     current: &SessionId,
     cwd: &Path,
 ) -> Result<Vec<String>, Error> {
-    let mut cursor = None;
-    let mut visited = HashSet::new();
     let mut ids = Vec::new();
-    loop {
-        let page = connection
-            .send_request(
-                ListSessionsRequest::new()
-                    .cursor(cursor)
-                    .cwd(Some(cwd.to_path_buf())),
-            )
-            .block_task()
-            .await?;
-        for info in &page.sessions {
-            let in_use = session_activity(info).is_some_and(|activity| {
+    visit_session_pages(connection, Some(cwd.to_path_buf()), |sessions| {
+        for info in sessions {
+            let in_use = session_activity(&info).is_some_and(|activity| {
                 activity.attached_elsewhere || !matches!(activity.status, ExecutionStatus::Idle)
             });
             let untitled = info.title.as_deref().is_none_or(str::is_empty);
@@ -223,17 +234,10 @@ async fn untitled_sessions(
                 ids.push(info.session_id.to_string());
             }
         }
-        let Some(next) = page.next_cursor else {
-            return Ok(ids);
-        };
-        if !visited.insert(next.clone()) {
-            return Err(Error::new(
-                ErrorCode::INTERNAL_ERROR,
-                "Repeated session-list cursor",
-            ));
-        }
-        cursor = Some(next);
-    }
+        ControlFlow::<()>::Continue(())
+    })
+    .await?;
+    Ok(ids)
 }
 
 pub(super) async fn delete_session(

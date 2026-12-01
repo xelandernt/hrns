@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from acp import RequestError
-from acp.schema import AcpMcpServer, HttpMcpServer, McpServerStdio, SseMcpServer
+from acp.schema import (
+    AcpMcpServer,
+    HttpMcpServer,
+    McpServerStdio,
+    PromptResponse,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionModeState,
+    SseMcpServer,
+)
 
 from ..shared.errors import HrnsClientError, ProtocolError, describe_rpc_error
+from .attachments import PromptBlock
 from .events import SessionsListed
 from .payloads import absolute_path
 from .skills import SkillMention, from_session_meta
@@ -17,6 +27,7 @@ if TYPE_CHECKING:
     from .client import HrnsAcpClient
 
 McpServerDeclaration = AcpMcpServer | HttpMcpServer | McpServerStdio | SseMcpServer
+SessionConfigOption = SessionConfigOptionSelect | SessionConfigOptionBoolean
 
 
 class SessionProxy:
@@ -28,13 +39,16 @@ class SessionProxy:
         self.cwd = cwd
         # The agent may ask this client for file I/O and terminal commands from here on.
         client.io.remember(session_id, cwd)
-        self.config_options: tuple[dict[str, Any], ...] = ()
+        self.config_options: tuple[dict[str, object], ...] = ()
         self.skills: tuple[dict[str, object], ...] = ()
-        self.modes: dict[str, Any] | None = None
+        self.modes: dict[str, object] | None = None
         self.current_mode_id: str | None = None
-        self._unsubscribe: list[Callable[[], None]] = []
 
-    def apply_state(self, modes: Any, config_options: Any) -> None:
+    def apply_state(
+        self,
+        modes: SessionModeState | None,
+        config_options: Sequence[SessionConfigOption] | None,
+    ) -> None:
         if modes is not None:
             self.modes = modes.model_dump(mode="json", by_alias=True, exclude_none=True)
             self.current_mode_id = modes.current_mode_id
@@ -44,7 +58,7 @@ class SessionProxy:
                 for option in config_options
             )
 
-    def remember(self, options: tuple[dict[str, Any], ...]) -> None:
+    def remember(self, options: tuple[dict[str, object], ...]) -> None:
         self.config_options = options
 
     # commands ---------------------------------------------------------------
@@ -55,18 +69,18 @@ class SessionProxy:
         *,
         display_text: str | None = None,
         skills: Sequence[SkillMention] = (),
-    ) -> Any:
+    ) -> PromptResponse:
         return await self.client.prompt(
             self.session_id, text, display_text=display_text, skills=skills
         )
 
     async def prompt_blocks(
         self,
-        blocks: list[Any],
+        blocks: list[PromptBlock],
         *,
         display_text: str,
         skills: Sequence[SkillMention] = (),
-    ) -> Any:
+    ) -> PromptResponse:
         return await self.client.prompt(
             self.session_id, blocks, display_text=display_text, skills=skills
         )
@@ -76,7 +90,7 @@ class SessionProxy:
 
     async def set_config_option(
         self, config_id: str, value: str | bool
-    ) -> tuple[dict[str, Any], ...]:
+    ) -> tuple[dict[str, object], ...]:
         options = await self.client.set_config_option(self.session_id, config_id, value)
         self.remember(options)
         return options

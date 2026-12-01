@@ -1,4 +1,4 @@
-"""Model/setting configuration, skills resolution, and document tracking for SessionRuntime."""
+"""Model/setting configuration, skills resolution, and subagent catalog for SessionRuntime."""
 
 from __future__ import annotations
 
@@ -38,14 +38,10 @@ from .runtime_types import (
     _subagent_references,
     _TurnState,
 )
-from .session import (
-    SessionState,
-    SessionUpdate,
-)
+from .session import SessionState, SessionUpdate
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AbstractAgent
-
+    from .runtime import SessionRuntime
 
 _PERMISSION_MODE_COPY: dict[PermissionMode, tuple[str, str]] = {
     "ask": ("Ask", "Ask before approving tools."),
@@ -54,30 +50,32 @@ _PERMISSION_MODE_COPY: dict[PermissionMode, tuple[str, str]] = {
 }
 
 
-class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
-    _agent: AbstractAgent[AgentDepsT, OutputDataT]
-    _model_resolver: ModelResolver | None
-    _permission_modes: tuple[PermissionMode, ...]
-    _state: SessionState[AgentDepsT] | None
-    _skills: Skills[AgentDepsT] | None
-    _remember_model: Callable[[str], Awaitable[None]] | None
-    _usage_update: schema.UsageUpdate | None
+class SessionConfigController(Generic[AgentDepsT, OutputDataT]):
+    """Owns model/setting config options, permissions mode, and skill/subagent metadata."""
+
+    def __init__(
+        self,
+        runtime: SessionRuntime[AgentDepsT, OutputDataT],
+        *,
+        model_resolver: ModelResolver | None,
+        permission_modes: tuple[PermissionMode, ...],
+        skills: Skills[AgentDepsT] | None,
+    ) -> None:
+        self._runtime = runtime
+        self._model_resolver = model_resolver
+        self._permission_modes = permission_modes
+        self._skills = skills
 
     @property
-    def state(self) -> SessionState[AgentDepsT]: ...
+    def resolver(self) -> ModelResolver | None:
+        return self._model_resolver
 
-    async def _persist(self, state: SessionState[AgentDepsT]) -> None: ...
-
-    async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None: ...
-
-    async def _deliver_update(self, update: SessionUpdate) -> None: ...
-
-    def _model_choices(self) -> Sequence[ModelChoice]:
+    def model_choices(self) -> Sequence[ModelChoice]:
         """The models advertised in the ``model`` config option, in priority order."""
         resolver = self._model_resolver
         return resolver.list_models() if resolver is not None else ()
 
-    async def _session_meta(self) -> dict[str, object]:
+    async def session_meta(self) -> dict[str, object]:
         """The ``session/new``/``session/load`` ``_meta`` carrying skill and subagent catalogs."""
         meta: dict[str, object] = {}
         skills_meta = await self._skills_meta()
@@ -88,22 +86,20 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             meta.update(subagents_meta)
         return meta
 
-    def _active_subagents_capability(self) -> SubAgents[AgentDepsT] | None: ...
-
     def _subagents_meta(self) -> dict[str, object] | None:
         """The ``session/new``/``session/load`` ``_meta`` carrying the subagent catalog."""
-        subagents = self._active_subagents_capability()
+        subagents = self._runtime.active_subagents_capability()
         if subagents is None:
             return None
         entries = [info.to_meta() for info in subagents.metadata()]
         return {SUBAGENTS_META_KEY: entries} if entries else None
 
-    def _resolve_subagents(self, prompt: Sequence[PromptContentBlock]) -> tuple[SubAgentInfo, ...]:
+    def resolve_subagents(self, prompt: Sequence[PromptContentBlock]) -> tuple[SubAgentInfo, ...]:
         """Validate ``#agent`` references a prompt carries, or reject unknown ids."""
         ids = _subagent_references(prompt)
         if not ids:
             return ()
-        subagents = self._active_subagents_capability()
+        subagents = self._runtime.active_subagents_capability()
         if subagents is None:
             raise acp.RequestError.invalid_params(
                 {"reason": "this deployment exposes no subagents"}
@@ -123,13 +119,13 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             resolved.append(info)
         return tuple(resolved)
 
-    def _with_subagent_requests(
+    def with_subagent_requests(
         self,
         content: list[UserContent],
         subagents: Sequence[SubAgentInfo],
     ) -> list[UserContent]:
         """Translate user ``#agent`` mentions into an explicit delegation request."""
-        capability = self._active_subagents_capability()
+        capability: SubAgents[AgentDepsT] | None = self._runtime.active_subagents_capability()
         if not subagents or capability is None:
             return content
         tool_name = capability.tool_name
@@ -148,7 +144,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         entries = [info.to_meta() for info in await skills.metadata()]
         return {SKILLS_META_KEY: entries} if entries else None
 
-    async def _resolve_skills(self, prompt: Sequence[PromptContentBlock]) -> tuple[SkillInfo, ...]:
+    async def resolve_skills(self, prompt: Sequence[PromptContentBlock]) -> tuple[SkillInfo, ...]:
         """Validate the skill references a prompt carries, or reject the prompt."""
         ids = _skill_references(prompt)
         if not ids:
@@ -176,7 +172,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             resolved.append(info)
         return tuple(resolved)
 
-    async def _with_skill_instructions(
+    async def with_skill_instructions(
         self,
         state: SessionState[AgentDepsT],
         content: list[UserContent],
@@ -194,10 +190,10 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         ]
         return [*injected, *content]
 
-    async def _announce_skills(self, turn: _TurnState, skills: Sequence[SkillInfo]) -> None:
+    async def announce_skills(self, turn: _TurnState, skills: Sequence[SkillInfo]) -> None:
         """Show one completed tool call per skill the person invoked, as a transcript marker."""
         for info in skills:
-            await self._send_update(
+            await self._runtime.send_update(
                 turn,
                 updates.start_tool_call(
                     tool_call_id=f"{_SKILL_TOOL_PREFIX}{info.id}",
@@ -211,7 +207,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
     def _model_option(
         self, current_model_id: str | None
     ) -> schema.SessionConfigOptionSelect | None:
-        choices = self._model_choices()
+        choices = self.model_choices()
         if current_model_id is None or not choices:
             return None
         setup_message = self._model_setup_message(current_model_id, choices)
@@ -257,14 +253,15 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         )
 
     def check_prompt_setup(self) -> None:
-        model_id = self.state.model
+        state = self._runtime.state
+        model_id = state.model
         if model_id is None:
-            if self._agent.model is None:
+            if self._runtime.agent.model is None:
                 raise acp.RequestError(-32600, "Set up a provider and model to send messages.")
-        elif message := self._model_setup_message(model_id, self._model_choices()):
+        elif message := self._model_setup_message(model_id, self.model_choices()):
             raise acp.RequestError(-32000, message)
         try:
-            self._resolver_settings(self.state)
+            self.resolver_settings(state)
         except ValueError as exc:
             raise acp.RequestError(-32602, str(exc)) from exc
 
@@ -292,7 +289,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             ],
         )
 
-    def _reconcile_permission_mode(self, state: SessionState[AgentDepsT]) -> bool:
+    def reconcile_permission_mode(self, state: SessionState[AgentDepsT]) -> bool:
         """Reset a stored permission mode if this server does not allow it."""
         if state.permission_mode in self._permission_modes:
             return False
@@ -301,7 +298,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         state.permission_mode = "ask"
         return True
 
-    def _config_options(self, state: SessionState[AgentDepsT]) -> ConfigOptions | None:
+    def config_options(self, state: SessionState[AgentDepsT]) -> ConfigOptions | None:
         """The complete config-option state ACP returns after every change.
 
         The model option comes first, then the resolver's setting options, then the
@@ -364,7 +361,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             None,
         )
 
-    def _reconcile_setting_selections(self, state: SessionState[AgentDepsT]) -> bool:
+    def reconcile_setting_selections(self, state: SessionState[AgentDepsT]) -> bool:
         """Drop setting selections the session's current model no longer offers.
 
         A model switch or a provider reroute can remove a value. Dropping it makes the
@@ -384,14 +381,14 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
                 changed = True
         return changed
 
-    def _resolver_settings(self, state: SessionState[AgentDepsT]) -> ModelSettings:
+    def resolver_settings(self, state: SessionState[AgentDepsT]) -> ModelSettings:
         """The settings delta the session's setting selections currently imply."""
         resolver = self._model_resolver
         if resolver is None or state.model is None:
             return ModelSettings()
         return resolver.resolve_settings(state.model, dict(state.setting_selections))
 
-    def _run_settings(
+    def run_settings(
         self, state: SessionState[AgentDepsT], resolved: ResolvedModel | None
     ) -> Callable[[RunContext[AgentDepsT]], ModelSettings]:
         """Model settings resolved before every request, so a change lands mid-turn.
@@ -407,7 +404,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         if resolver is None or model_id is None:
             return lambda _run_context: base or ModelSettings()
         initial_options = tuple(resolver.list_options(model_id))
-        selected = self._resolver_settings(state)
+        selected = self.resolver_settings(state)
 
         def settings(_run_context: RunContext[AgentDepsT]) -> ModelSettings:
             nonlocal selected
@@ -416,15 +413,15 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
                 state.model == model_id
                 and tuple(resolver.list_options(model_id)) == initial_options
             ):
-                selected = self._resolver_settings(state)
+                selected = self.resolver_settings(state)
             return merge_settings(base, selected) or ModelSettings()
 
         return settings
 
-    def _reconcile_model(self, state: SessionState[AgentDepsT]) -> bool:
+    def reconcile_model(self, state: SessionState[AgentDepsT]) -> bool:
         if self._model_resolver is None:
             return False
-        choices = self._model_choices()
+        choices = self.model_choices()
         if any(choice.model_id == state.model for choice in choices):
             return False
         next_model = choices[0].model_id if choices else None
@@ -434,17 +431,18 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         state.model = next_model
         return True
 
-    async def _push_option_changes(self, before: ConfigOptions | None) -> None:
-        state = self.state
-        model_changed = self._reconcile_model(state)
-        settings_changed = self._reconcile_setting_selections(state)
+    async def push_option_changes(self, before: ConfigOptions | None) -> None:
+        state = self._runtime.state
+        model_changed = self.reconcile_model(state)
+        settings_changed = self.reconcile_setting_selections(state)
         if model_changed or settings_changed:
-            await self._persist(state)
-        after = self._config_options(state)
+            await self._runtime.persist(state)
+        after = self.config_options(state)
         if after != before:
-            await self._deliver_update(schema.ConfigOptionUpdate(config_options=after or []))
+            update: SessionUpdate = schema.ConfigOptionUpdate(config_options=after or [])
+            await self._runtime.deliver_update(update)
 
-    def _resolve_run_model(self, state: SessionState[AgentDepsT]) -> ResolvedModel | None:
+    def resolve_run_model(self, state: SessionState[AgentDepsT]) -> ResolvedModel | None:
         model_id = state.model
         if model_id is None:
             return None
@@ -460,7 +458,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         except ModelSetupError as exc:
             raise acp.RequestError(-32602, str(exc)) from exc
 
-    async def _ensure_model_ready(self, model_id: str | None) -> None:
+    async def ensure_model_ready(self, model_id: str | None) -> None:
         """Let an in-flight catalog refresh finish before resolving an uncached model."""
         if model_id is None or self._model_resolver is None:
             return
@@ -477,15 +475,14 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
         value: str | bool,
         *,
         remember_model: Callable[[str], Awaitable[None]] | None = None,
-        **kwargs: object,
-    ) -> schema.SetSessionConfigOptionResponse | None:
+    ) -> schema.SetSessionConfigOptionResponse:
         """Change the session's model or one of the resolver's settings.
 
         The advertised options are the contract: a value outside them is rejected rather
         than clamped. The response carries the complete option state because a model switch
         can change which settings exist and which values they offer.
         """
-        state = self.state if session_id == self.state.session_id else None
+        state = self._runtime.state if session_id == self._runtime.state.session_id else None
         if state is None:
             raise acp.RequestError.invalid_params({"session_id": session_id})
         if not isinstance(value, str):
@@ -493,7 +490,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
                 {"config_id": config_id, "reason": "only select options are supported"}
             )
         if config_id == _MODEL_CONFIG_ID:
-            if value not in {choice.model_id for choice in self._model_choices()}:
+            if value not in {choice.model_id for choice in self.model_choices()}:
                 raise acp.RequestError.invalid_params(
                     {"model_id": value, "reason": "not an advertised model"}
                 )
@@ -502,7 +499,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             if state.model != value:
                 state.setting_selections.clear()
             state.model = value
-            self._reconcile_setting_selections(state)
+            self.reconcile_setting_selections(state)
         elif config_id == _PERMISSIONS_CONFIG_ID:
             if not self._permission_modes:
                 raise acp.RequestError(
@@ -540,7 +537,7 @@ class _SessionConfigMixin(Generic[AgentDepsT, OutputDataT]):
             except ValueError as exc:
                 raise acp.RequestError(-32602, str(exc), {"config_id": config_id}) from exc
             state.setting_selections = candidate
-        self._usage_update = None
-        await self._persist(state)
-        options = self._config_options(state)
+        self._runtime.events.reset_usage_cache()
+        await self._runtime.persist(state)
+        options = self.config_options(state)
         return schema.SetSessionConfigOptionResponse(config_options=options or [])

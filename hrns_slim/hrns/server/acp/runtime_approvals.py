@@ -28,50 +28,30 @@ from .elicitation import (
     ask_user_tool_result,
     build_ask_user_schema,
 )
-from .interactions import Interactions
 from .permission import READ_ONLY_TOOL_KINDS, PermissionPolicy, ToolCallPermission
-from .presentation import ToolCallPresenter
-from .runtime_subagents import ActiveSubagentSession, SubagentSessionRegistry
+from .runtime_subagents import ActiveSubagentSession
 from .runtime_types import _ASK_USER_TOOL, _ToolCallFields, _TurnCancelled, _TurnState
 from .serialize import bounded_jsonable
-from .session import AcpSessionConfig, SessionState, SessionUpdate
+from .session import AcpSessionConfig, SessionState
 
 if TYPE_CHECKING:
-    from pydantic_ai.agent import AbstractAgent
-
-    from hrns.server.capabilities import SubAgents
+    from .runtime import SessionRuntime
 
 _logger = logging.getLogger(__name__)
 _InteractionT = TypeVar("_InteractionT")
 
 
-class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
-    _agent: AbstractAgent[AgentDepsT, OutputDataT]
-    _tool_presenter: ToolCallPresenter
-    _permission_policy: PermissionPolicy
-    interactions: Interactions
-    on_state: Callable[[], None]
-    _conn: Client | None
-    _client_capabilities: schema.ClientCapabilities | None
-    attachment_toolsets: Sequence[AbstractToolset[AgentDepsT]]
-    _active_subagents: SubagentSessionRegistry | None
+class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
+    """Resolves deferred tool approvals and ``ask_user_question`` elicitations."""
 
-    @property
-    def state(self) -> SessionState[AgentDepsT]: ...
-
-    def _supports_subagent_sessions(self) -> bool: ...
-
-    def _active_subagents_capability(self) -> SubAgents[AgentDepsT] | None: ...
-
-    def _tool_call_fields(
-        self, call: ToolCallPart, cwd: str, *, default_kind: schema.ToolKind
-    ) -> _ToolCallFields: ...
-
-    async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None: ...
-
-    async def _send_child_update(
-        self, turn: _TurnState, child_session_id: str, update: SessionUpdate
-    ) -> None: ...
+    def __init__(
+        self,
+        runtime: SessionRuntime[AgentDepsT, OutputDataT],
+        *,
+        permission_policy: PermissionPolicy,
+    ) -> None:
+        self._runtime = runtime
+        self._permission_policy = permission_policy
 
     async def _await_interaction(
         self,
@@ -80,7 +60,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         child: ActiveSubagentSession | None = None,
     ) -> _InteractionT:
         """Mark the session (and optional child) as waiting while blocked on a human response."""
-        async with self.interactions.lock:
+        async with self._runtime.interactions.lock:
             return await self._await_interaction_locked(operation, child=child)
 
     async def _await_interaction_locked(
@@ -89,34 +69,33 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         *,
         child: ActiveSubagentSession | None = None,
     ) -> _InteractionT:
-        registry = self._active_subagents if child is not None else None
-        if self.interactions.begin_wait():
-            self.on_state()
+        registry = self._runtime.active_subagents if child is not None else None
+        if self._runtime.interactions.begin_wait():
+            self._runtime.on_state()
         if registry is not None and child is not None:
             await registry.set_waiting(child, True)
         try:
-            return await self.interactions.request(operation)
+            return await self._runtime.interactions.request(operation)
         finally:
             if registry is not None and child is not None:
                 await registry.set_waiting(child, False)
-            if self.interactions.end_wait():
-                self.on_state()
+            if self._runtime.interactions.end_wait():
+                self._runtime.on_state()
 
-    def _auto_approved_by_mode(
-        self, state: SessionState[AgentDepsT], fields: _ToolCallFields
-    ) -> bool:
+    @staticmethod
+    def _auto_approved_by_mode(state: SessionState[AgentDepsT], fields: _ToolCallFields) -> bool:
         if state.permission_mode == "all":
             return True
         if state.permission_mode == "reads":
             return fields.kind in READ_ONLY_TOOL_KINDS
         return False
 
-    async def _resolve_approvals(
+    async def resolve_approvals(
         self, turn: _TurnState, state: SessionState[AgentDepsT], requests: DeferredToolRequests
     ) -> DeferredToolResults:
         return await self._resolve_deferred_for_session(turn, state, requests, child=None)
 
-    async def _resolve_subagent_deferred(
+    async def resolve_subagent_deferred(
         self,
         turn: _TurnState,
         state: SessionState[AgentDepsT],
@@ -125,7 +104,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
     ) -> DeferredToolResults:
         """Resolve one child subagent's deferred tool calls on its own ACP child session."""
         root_call_id = call_id_path[0] if call_id_path else None
-        registry = self._active_subagents
+        registry = self._runtime.active_subagents
         child = (
             registry.by_tool_call(root_call_id)
             if registry is not None and root_call_id is not None
@@ -147,7 +126,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         denied = child.denied if child is not None else turn.denied
         announced_status = child.announced_status if child is not None else turn.announced_status
         target_cwd = child.cwd if child is not None else turn.cwd
-        can_prompt_child = child is None or self._supports_subagent_sessions()
+        can_prompt_child = child is None or self._runtime.delivery.supports_subagent_sessions()
 
         if requests.calls:
             results.calls.update(
@@ -182,7 +161,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 results.approvals[call.tool_call_id] = ToolDenied("Rejected by the client.")
                 denied.add(call.tool_call_id)
                 continue
-            fields = self._tool_call_fields(call, target_cwd, default_kind="execute")
+            fields = self._runtime.events.tool_call_fields(call, target_cwd, default_kind="execute")
             if self._auto_approved_by_mode(state, fields):
                 results.approvals[call.tool_call_id] = True
                 if (
@@ -231,16 +210,16 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         update = updates.update_tool_call(tool_call_id=tool_call_id, status=status)
         if child is not None:
             child.announced_status[tool_call_id] = status
-            await self._send_child_update(turn, child.session_id, update)
+            await self._runtime.send_child_update(turn, child.session_id, update)
         else:
             turn.announced_status[tool_call_id] = status
-            await self._send_update(turn, update)
+            await self._runtime.send_update(turn, update)
 
     def _static_toolsets(
         self, config: AcpSessionConfig[AgentDepsT]
     ) -> list[AbstractToolset[AgentDepsT]]:
         toolsets: list[AbstractToolset[AgentDepsT]] = [
-            *self._agent.toolsets,
+            *self._runtime.agent.toolsets,
             *(config.toolsets or []),
         ]
         for capability in config.capabilities or ():
@@ -249,14 +228,14 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 toolsets.append(contributed)
         return toolsets
 
-    def _approval_tool_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
+    def approval_tool_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
         names: set[str] = set()
         for toolset in self._static_toolsets(config):
             if isinstance(toolset, FunctionToolset):
                 names.update(name for name, tool in toolset.tools.items() if tool.requires_approval)
         return frozenset(names)
 
-    def _known_non_approval_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
+    def known_non_approval_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
         names: set[str] = set()
         for toolset in self._static_toolsets(config):
             if isinstance(toolset, FunctionToolset):
@@ -264,11 +243,6 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                     name for name, tool in toolset.tools.items() if not tool.requires_approval
                 )
         return frozenset(names)
-
-    def _supports_form_elicitation(self) -> bool:
-        capabilities = self._client_capabilities
-        elicitation = capabilities.elicitation if capabilities is not None else None
-        return elicitation is not None and elicitation.form is not None
 
     async def _resolve_calls(
         self,
@@ -322,7 +296,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
         try:
 
             async def ask(conn: Client) -> schema.CreateElicitationResponse:
-                if not self._supports_form_elicitation():
+                if not self._runtime.delivery.supports_form_elicitation():
                     raise acp.RequestError.method_not_found("elicitation/create")
                 return await conn.create_elicitation(
                     message=message,
@@ -380,7 +354,7 @@ class _SessionApprovalsMixin(Generic[AgentDepsT, OutputDataT]):
                 ],
             )
 
-        async with self.interactions.lock:
+        async with self._runtime.interactions.lock:
             if scope in state.always_allow:
                 return True
             if scope in state.always_reject:

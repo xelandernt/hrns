@@ -10,7 +10,13 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from fastmcp import Client
+    from fastmcp.client.auth import OAuth
+    from fastmcp.client.transports import ClientTransport
+    from key_value.aio.protocols import AsyncKeyValue
 from urllib.parse import urlsplit
 
 from platformdirs import user_data_path
@@ -176,7 +182,7 @@ def expand_env_map(values: dict[str, str]) -> dict[str, str]:
 def build_token_store(
     kind: Literal["file", "keyring"] = "file",
     path: str | Path = "",
-) -> Any:
+) -> AsyncKeyValue:
     """Create the FastMCP token store, defaulting to private JSON files on disk."""
     if kind == "keyring":
         from key_value.aio.stores.keyring import KeyringStore
@@ -198,7 +204,9 @@ def build_token_store(
     )
 
 
-def _oauth(server: McpServerSettings, store: Any, *, interactive: bool) -> Any:
+def _oauth(
+    server: McpServerSettings, store: AsyncKeyValue | None, *, interactive: bool
+) -> OAuth | None:
     from fastmcp.client.auth import OAuth
 
     config = server.oauth_config()
@@ -234,9 +242,9 @@ def _oauth(server: McpServerSettings, store: Any, *, interactive: bool) -> Any:
 def build_transport(
     server: McpServerSettings,
     *,
-    store: Any = None,
+    store: AsyncKeyValue | None = None,
     interactive: bool = False,
-) -> Any:
+) -> ClientTransport:
     """Build the FastMCP transport for one server, with headers and auth applied."""
     if server.is_http:
         from fastmcp.client.transports import SSETransport, StreamableHttpTransport
@@ -261,9 +269,9 @@ def build_transport(
 def build_client(
     server: McpServerSettings,
     *,
-    store: Any = None,
+    store: AsyncKeyValue | None = None,
     interactive: bool = False,
-) -> Any:
+) -> Client[ClientTransport]:
     """Build (but do not connect) a FastMCP client for status checks and OAuth."""
     from fastmcp import Client
 
@@ -281,7 +289,7 @@ def build_client(
     )
 
 
-async def has_tokens(server: McpServerSettings, store: Any) -> bool | None:
+async def has_tokens(server: McpServerSettings, store: AsyncKeyValue) -> bool | None:
     """Whether OAuth tokens are stored for this server; ``None`` when OAuth is off."""
     if server.oauth_config() is None:
         return None
@@ -294,7 +302,7 @@ async def has_tokens(server: McpServerSettings, store: Any) -> bool | None:
         return False
 
 
-async def clear_tokens(server: McpServerSettings, store: Any) -> None:
+async def clear_tokens(server: McpServerSettings, store: AsyncKeyValue) -> None:
     """Forget any OAuth tokens and registration cached for this server."""
     from fastmcp.client.auth.oauth import TokenStorageAdapter
 

@@ -57,7 +57,7 @@ impl App {
 
     #[cfg(target_family = "wasm")]
     pub fn transcript_page_height(&self) -> f64 {
-        f64::from(self.transcript_area.height.saturating_sub(2).max(1))
+        f64::from(self.viewport.area.height.saturating_sub(2).max(1))
     }
 
     pub fn pointer_scroll(&mut self, position: Position, rows: i32) -> bool {
@@ -69,7 +69,7 @@ impl App {
             return false;
         }
         if let Some(child) = self.child_sessions.active_view_mut() {
-            if self.transcript_area.contains(position) {
+            if self.viewport.area.contains(position) {
                 child.transcript.scroll(rows);
                 return true;
             }
@@ -81,8 +81,9 @@ impl App {
         if self.plan_panel.open && self.plan_panel.area.contains(position) {
             return self.plan_panel.scroll_by(rows);
         }
-        if !(self.transcript_area.contains(position)
+        if !(self.viewport.area.contains(position)
             || self
+                .viewport
                 .scroll_bar
                 .is_some_and(|bar| bar.area.contains(position)))
         {
@@ -98,6 +99,7 @@ impl App {
         let in_subagent = self.child_sessions.active_view_id().is_some();
         let over_bar = !modal_active
             && self
+                .viewport
                 .scroll_bar
                 .is_some_and(|bar| bar.area.contains(position));
         let over_plan_bar = !modal_active
@@ -108,21 +110,32 @@ impl App {
                 .is_some_and(|bar| bar.area.contains(position));
         let over_follow = !modal_active
             && !in_subagent
-            && self.follow_area.is_some_and(|area| area.contains(position));
+            && self
+                .viewport
+                .follow_area
+                .is_some_and(|area| area.contains(position));
         if (over_bar, over_plan_bar, over_follow)
-            == (self.bar_hover, self.plan_panel.bar_hover, self.follow_hover)
+            == (
+                self.viewport.bar_hover,
+                self.plan_panel.bar_hover,
+                self.viewport.follow_hover,
+            )
         {
             return false;
         }
-        self.bar_hover = over_bar;
+        self.viewport.bar_hover = over_bar;
         self.plan_panel.bar_hover = over_plan_bar;
-        self.follow_hover = over_follow;
+        self.viewport.follow_hover = over_follow;
         true
     }
 
     pub fn pointer_down(&mut self, position: Position) -> bool {
         if self.child_sessions.active_view_id().is_some() {
-            if let Some(bar) = self.scroll_bar.filter(|bar| bar.area.contains(position)) {
+            if let Some(bar) = self
+                .viewport
+                .scroll_bar
+                .filter(|bar| bar.area.contains(position))
+            {
                 let (new_top, grab) =
                     Self::begin_bar_drag(bar, position.y, self.transcript_scroll_top());
                 if let Some(top) = new_top
@@ -130,14 +143,14 @@ impl App {
                 {
                     child.transcript.scroll_to(top);
                 }
-                self.scroll_drag = Some(ScrollDrag::Transcript(grab));
+                self.viewport.scroll_drag = Some(ScrollDrag::Transcript(grab));
                 return true;
             }
             if let Some(child) = self.child_sessions.active_view_mut() {
-                return self.transcript_area.contains(position)
+                return self.viewport.area.contains(position)
                     && child
                         .transcript
-                        .toggle_disclosure_at(position.y - self.transcript_area.y);
+                        .toggle_disclosure_at(position.y - self.viewport.area.y);
             }
             return false;
         }
@@ -153,18 +166,26 @@ impl App {
             if let Some(top) = new_top {
                 self.plan_panel.scroll_to(top);
             }
-            self.scroll_drag = Some(ScrollDrag::Plan(grab));
+            self.viewport.scroll_drag = Some(ScrollDrag::Plan(grab));
             return true;
         }
-        if self.follow_area.is_some_and(|area| area.contains(position)) {
-            self.follow_pressed = true;
+        if self
+            .viewport
+            .follow_area
+            .is_some_and(|area| area.contains(position))
+        {
+            self.viewport.follow_pressed = true;
             return true;
         }
-        let Some(bar) = self.scroll_bar.filter(|bar| bar.area.contains(position)) else {
-            if !self.transcript_area.contains(position) {
+        let Some(bar) = self
+            .viewport
+            .scroll_bar
+            .filter(|bar| bar.area.contains(position))
+        else {
+            if !self.viewport.area.contains(position) {
                 return false;
             }
-            let relative_row = position.y - self.transcript_area.y;
+            let relative_row = position.y - self.viewport.area.y;
             if let Some((tool_id, in_header)) = self.transcript.tool_hit_at(relative_row)
                 && !in_header
                 && let Some(child_id) = self
@@ -181,17 +202,17 @@ impl App {
         if let Some(top) = new_top {
             self.transcript.scroll_to(top);
         }
-        self.scroll_drag = Some(ScrollDrag::Transcript(grab));
+        self.viewport.scroll_drag = Some(ScrollDrag::Transcript(grab));
         true
     }
 
     pub fn pointer_drag(&mut self, position: Position) -> bool {
-        let Some(drag) = self.scroll_drag else {
+        let Some(drag) = self.viewport.scroll_drag else {
             return false;
         };
         match drag {
             ScrollDrag::Transcript(grab) => {
-                let Some(bar) = self.scroll_bar else {
+                let Some(bar) = self.viewport.scroll_bar else {
                     return false;
                 };
                 let row = position.y.saturating_sub(bar.area.y);
@@ -216,9 +237,12 @@ impl App {
     }
 
     pub fn pointer_up(&mut self, position: Position) -> bool {
-        let mut changed = self.scroll_drag.take().is_some();
-        if std::mem::take(&mut self.follow_pressed)
-            && self.follow_area.is_some_and(|area| area.contains(position))
+        let mut changed = self.viewport.scroll_drag.take().is_some();
+        if std::mem::take(&mut self.viewport.follow_pressed)
+            && self
+                .viewport
+                .follow_area
+                .is_some_and(|area| area.contains(position))
         {
             if let Some(child) = self.child_sessions.active_view_mut() {
                 child.transcript.follow();

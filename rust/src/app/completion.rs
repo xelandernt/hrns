@@ -84,7 +84,7 @@ impl App {
                 .into_iter()
                 .map(|(value, label)| (value.into(), label.into()))
                 .collect(),
-            "/provider" if self.provider_editor => [
+            "/provider" if self.features.provider_editor => [
                 ("add", "Add a provider"),
                 ("edit", "Edit a provider"),
                 ("remove", "Remove a provider"),
@@ -92,7 +92,7 @@ impl App {
             .into_iter()
             .map(|(value, description)| (value.into(), description.into()))
             .collect(),
-            "/provider" if self.provider_routing => [
+            "/provider" if self.features.provider_routing => [
                 ("set", "Set a provider route"),
                 ("disable", "Disable a provider route"),
             ]

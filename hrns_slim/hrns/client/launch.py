@@ -48,11 +48,6 @@ class ConnectionTarget:
             }
         return {"kind": "local", "name": self.name, "cwd": self.cwd}
 
-    def location_text(self) -> str:
-        if self.kind == "remote":
-            return f"remote · {self.profile.url} · {self.cwd}"
-        return f"local · {self.name} · {self.cwd}"
-
 
 def local_cwd(profile: Profile, override: str | None = None) -> str:
     """The local working directory for a stdio session."""

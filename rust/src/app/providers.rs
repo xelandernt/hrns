@@ -325,7 +325,7 @@ impl App {
     }
 
     fn local_providers_available(&mut self) -> bool {
-        if self.ready && self.provider_editor {
+        if self.ready && self.features.provider_editor {
             return true;
         }
         self.transcript.push(
@@ -336,7 +336,7 @@ impl App {
     }
 
     pub(super) fn show_providers(&mut self) {
-        let action = if self.ready && self.provider_routing {
+        let action = if self.ready && self.features.provider_routing {
             Action::ListProviderRoutes
         } else if self.local_providers_available() {
             Action::ListProviders
@@ -419,7 +419,7 @@ impl App {
     }
 
     fn sync_local_auth_methods(&mut self, items: &[ProviderInfo]) {
-        if !self.provider_editor {
+        if !self.features.provider_editor {
             return;
         }
         let mut synced = Vec::new();
@@ -434,7 +434,7 @@ impl App {
                     synced.push(existing.clone());
                 } else {
                     let name = format!("{} · {}", item.id, method_kind_label(method_kind));
-                    let method = if method_kind == "aws-sso" && self.terminal_auth {
+                    let method = if method_kind == "aws-sso" && self.features.terminal_auth {
                         AuthMethod::Terminal(
                             AuthMethodTerminal::new(id.clone(), name)
                                 .args(vec!["--terminal-login".into(), id]),
