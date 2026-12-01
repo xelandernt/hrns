@@ -32,8 +32,6 @@ pub struct ExecutionState {
     pub active_turn_id: Option<String>,
     #[serde(default)]
     pub last_outcome: Option<String>,
-    #[serde(default)]
-    pub last_usage: Option<TurnUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -54,21 +52,6 @@ pub struct SessionActivity {
 pub fn session_activity(info: &SessionInfo) -> Option<SessionActivity> {
     let activity = info.meta.as_ref()?.get("hrns/session/activity")?;
     SessionActivity::deserialize(activity).ok()
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnUsage {
-    #[serde(default)]
-    pub input_tokens: Option<u64>,
-    #[serde(default)]
-    pub output_tokens: Option<u64>,
-    #[serde(default)]
-    pub total_tokens: Option<u64>,
-    #[serde(default)]
-    pub cached_read_tokens: Option<u64>,
-    #[serde(default)]
-    pub cached_write_tokens: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -482,6 +465,7 @@ pub enum Event {
     Warning(String),
     End {
         interrupted: bool,
+        total_tokens: Option<u64>,
     },
     Error(String),
     Connecting,

@@ -232,8 +232,9 @@ outcome. Server-side tools/workspace stay configured across attachments.
 
 The advertised `_hrns/session/state` notification and `hrns/session/state` load metadata
 synchronize server-started turns. They carry `sessionId`, `revision`, `status`,
-`activeTurnId`, `lastOutcome`, and `lastUsage`. The existing client handles these
-alongside the prompt responses for client-started turns.
+`activeTurnId`, and `lastOutcome`. End-of-turn token usage travels on standard ACP
+`PromptResponse.usage` (v1) and `state_update.usage` (v2). The existing client handles
+these alongside the prompt responses for client-started turns.
 
 ## Admission and storage
 

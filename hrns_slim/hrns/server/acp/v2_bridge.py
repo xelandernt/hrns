@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from typing import TypeAlias, TypeVar
+from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from acp import schema as v1
 from acp.exceptions import RequestError
@@ -74,6 +74,12 @@ _V2SessionUpdate: TypeAlias = (
 )
 _V1McpServer: TypeAlias = v1.HttpMcpServer | v1.SseMcpServer | v1.AcpMcpServer | v1.McpServerStdio
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+@runtime_checkable
+class _SupportsSessionUsage(Protocol):
+    def session_last_usage(self, session_id: str) -> v1.Usage | None: ...
+
 
 #: ``hrns/session/state`` is served as a standard v2 ``state_update`` instead.
 _STATE_NOTIFICATION = "hrns/session/state"
@@ -144,7 +150,7 @@ def _required(value: _T | None, what: str) -> _T:
 
 #: An elicitation response is a union, so it needs an adapter rather than a class call.
 _CREATE_ELICITATION_RESPONSE = TypeAdapter(v1.CreateElicitationResponse)
-_V1_MCP_SERVER = TypeAdapter(_V1McpServer)
+_V1_MCP_RESPONSE = TypeAdapter(v1.MessageMcpResponse)
 _V1_PROMPT_BLOCK = TypeAdapter(PromptContentBlock)
 _V2_SESSION_UPDATE_ADAPTERS: dict[str, TypeAdapter[_V2SessionUpdate]] = {
     name: TypeAdapter(getattr(_V2, name))
@@ -207,9 +213,20 @@ def _mcp_servers(servers: Sequence[BaseModel] | None) -> list[_V1McpServer] | No
     converted: list[_V1McpServer] = []
     for server in servers:
         name = type(server).__name__
-        if getattr(v1, name, None) is None:
+        if name == "StdioMcpServer":
+            raw = _payload(server)
+            raw.pop("type", None)
+            raw.setdefault("args", [])
+            raw.setdefault("env", [])
+            converted.append(v1.McpServerStdio.model_validate(raw))
+        elif name == "HttpMcpServer":
+            raw = _payload(server)
+            raw.setdefault("headers", [])
+            converted.append(v1.HttpMcpServer.model_validate(raw))
+        elif name == "AcpMcpServer":
+            converted.append(v1.AcpMcpServer.model_validate(_payload(server)))
+        else:
             raise RequestError.invalid_params({"reason": f"unsupported MCP server {name}"})
-        converted.append(_V1_MCP_SERVER.validate_python(_payload(server)))
     return converted
 
 
@@ -247,14 +264,25 @@ def _agent_capabilities(capabilities: v1.AgentCapabilities | None) -> _V2.AgentC
     if capabilities.providers is not None:
         payload["providers"] = _payload(capabilities.providers)
     session = capabilities.session_capabilities
+    advertised: dict[str, object] = {}
     if session is not None:
-        advertised = {
-            key: _payload(getattr(session, key))
-            for key in ("prompt", "mcp", "delete", "additional_directories", "fork")
-            if getattr(session, key, None) is not None
-        }
-        if advertised:
-            payload["session"] = advertised
+        advertised.update(
+            {
+                key: _payload(getattr(session, key))
+                for key in ("delete", "additional_directories", "fork")
+                if getattr(session, key, None) is not None
+            }
+        )
+    mcp = capabilities.mcp_capabilities
+    if mcp is not None:
+        mcp_caps: dict[str, object] = {"stdio": {}}
+        if mcp.acp:
+            mcp_caps["acp"] = {}
+        if mcp.http:
+            mcp_caps["http"] = {}
+        advertised["mcp"] = mcp_caps
+    if advertised:
+        payload["session"] = advertised
     return _V2.AgentCapabilities.model_validate(payload)
 
 
@@ -292,15 +320,8 @@ def _stop_reason(outcome: object) -> str | None:
 
 
 def bind_adapter(adapter: AcpAgent, conn: AcpClient) -> None:
-    """Adopt the bridged connection on the adapter.
-
-    ``on_connect`` would also install the SDK's ``mcp/message`` routes, which a v2
-    connection cannot host, so the bridge uses the adapter's narrower binding.
-    """
-    attach = getattr(adapter, "attach_client", None)
-    if not callable(attach):
-        raise TypeError("the ACP adapter must expose attach_client for the v2 leg")
-    attach(conn)
+    """Connect the bridged v1 client view to the adapter."""
+    adapter.on_connect(conn)
 
 
 class AcpV2Bridge(AcpClient):
@@ -402,7 +423,18 @@ class AcpV2Bridge(AcpClient):
         tool_call_id: str | None = None,
         **kwargs: object,
     ) -> v1.MessageMcpResponse:
-        raise self._unsupported("mcp/message")
+        # v2 MessageMcpRequest omits v1's session_id / tool_call_id fields.
+        response = await self._connection.mcp_message(
+            server_id=server_id,
+            request_id=request_id,
+            method=method,
+            params=params,
+            **kwargs,
+        )
+        dumped = response.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        if dumped.get("_meta") is None:
+            dumped.pop("_meta", None)
+        return _V1_MCP_RESPONSE.validate_python(dumped)
 
     async def read_text_file(
         self,
@@ -491,7 +523,13 @@ class AcpV2Bridge(AcpClient):
             payload["messageId"] = self._message_id(session_id, role)
         return adapter.validate_python(payload)
 
-    def _state_update(self, state: Mapping[str, object]) -> _V2StateUpdate | None:
+    def _session_usage(self, session_id: str) -> _V2.Usage | None:
+        if not isinstance(self._adapter, _SupportsSessionUsage):
+            return None
+        usage = self._adapter.session_last_usage(session_id)
+        return _convert(_V2.Usage, usage) if usage is not None else None
+
+    def _state_update(self, session_id: str, state: Mapping[str, object]) -> _V2StateUpdate | None:
         status = state.get("status")
         if status == "running":
             return _V2.RunningSessionStateUpdate()
@@ -499,10 +537,9 @@ class AcpV2Bridge(AcpClient):
             return _V2.RequiresActionSessionStateUpdate()
         if status != "idle":
             return None
-        usage = state.get("lastUsage")
         return _V2.IdleSessionStateUpdate(
             stop_reason=_stop_reason(state.get("lastOutcome")),
-            usage=_V2.Usage.model_validate(usage) if isinstance(usage, dict) else None,
+            usage=self._session_usage(session_id),
         )
 
     async def _publish_state(self, state: Mapping[str, object]) -> None:
@@ -515,7 +552,7 @@ class AcpV2Bridge(AcpClient):
             self._turns[session_id] = turn_id
             for key in [key for key in self._messages if key[0] == session_id]:
                 del self._messages[key]
-        update = self._state_update(state)
+        update = self._state_update(session_id, state)
         if update is not None:
             await self._connection.session_update(session_id=session_id, update=update)
 

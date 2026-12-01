@@ -759,12 +759,12 @@ low-level `Server`) through `mcp.server.runner.serve_one`, so the MCP SDK owns
 discovery, capability checks, tool/resource/prompt handlers, and
 input-required results.
 
-The Python SDK's generated schema still has the stateful prototype and
-validates `connectionId` before application handlers run. `router.py` is the
-narrow compatibility shim: it replaces the two `mcp/message` routes on the
-SDK's `MessageRouter` and sends raw stateless frames through the same
-connection. It is isolated so it can be removed when the Python SDK catches up
-with the RFD.
+`agent-client-protocol` 1.1+ exposes the stateless `mcp/message` request and
+notification surface natively (`Client.mcp_message`, `Agent.notify_mcp`,
+`AgentSideConnection.mcp_message`, `ClientSideConnection.notify_mcp`).
+`router.py` adapts those public SDK methods to `AcpChannel` and converts
+`McpOutcome` values to SDK response models (`outcome_to_sdk`) without touching
+private connection or router internals.
 
 The Python headless client's `ClientMcpProvider` reads enabled `[mcp]` servers,
 launches the stdio command or connects to the HTTP/SSE URL,
@@ -1001,16 +1001,15 @@ selects a version per connection at `initialize` and hands the connection to eit
 `AgentProtocolRouter` because that router attaches the v1 side without
 `use_unstable_protocol`, which turns every unstable v1 method — providers, session
 titles, fork, archive, compaction — into `method_not_found`. The v1 leg here keeps
-them. The version selector passes the SDK's v1 message router to the adapter after
-attaching the connection so the adapter can register its stateless `mcp/message`
-notification handler on the router that handles v1 messages.
+them.
 
 `server/acp/v2_bridge.py` is the v2 leg while the runtime is still v1-shaped. It
 hands the v1 adapter a client connection whose sink is the v2 connection, so the
 adapter keeps emitting v1 session updates, and converts those plus
 `hrns/session/state` into v2 objects. A v2 client therefore receives
 `running`/`requires_action`/`idle` ``state_update`` notifications (with ``stopReason``
-and ``usage`` on idle) and standard updates for everything else, and never
+and ``usage`` on idle, reading per-turn usage from the session rather than from the
+v1 state extension) and standard updates for everything else, and never
 `_hrns/session/state` itself. v2 replaced `session/load` with `session/resume`, so the
 bridge answers `session/resume` with the v1 attach-with-replay. v2 requires a message
 id on every streamed chunk; the bridge allocates one per prompt and starts a new one
@@ -1018,10 +1017,8 @@ whenever a tool call ends the assistant message, since v1 carries no ids at all.
 forwarded: current-mode updates, prompt suggestions and cursor updates. Plan entries
 are sent in their v2 plan-content form rather than the v1 entry list. A v2 client also
 has no filesystem or terminal methods, so the v2 leg serves those tools from the
-workspace instead of from the client. MCP-over-ACP is not bound on the v2 leg:
-`bind_caller` installs routes on the SDK's `MessageRouter`, which a v2 connection does
-not use, so the adapter adopts the bridged connection with `attach_client` and runs
-without it until the bridge carries the v2 `mcp/message` channel.
+workspace instead of from the client. MCP-over-ACP runs through the same public
+`mcp_message` / `notify_mcp` methods on both v1 and v2 connections.
 
 Remaining work keeps the tree working at every step, because deleting the extension
 before `state_update` is live would remove cross-client execution state:
@@ -1033,7 +1030,7 @@ before `state_update` is live would remove cross-client execution state:
    the v1 leg.
 3. Remove `_hrns/session/state` and `hrns/session/activity` with their plumbing:
    `host.status`/`publish_state`, the three `field_meta` sites in the adapter,
-   `ExecutionState`/`ExecutionStatus`/`TurnUsage`/`session_activity` in Rust, and the
+   `ExecutionState`/`ExecutionStatus`/`session_activity` in Rust, and the
    state-derived turn lifecycle in `client/turn.py`. The bridge's state translation is
    what disappears from the server, replaced by updates the runtime emits itself.
 

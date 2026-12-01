@@ -90,7 +90,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._closed = False
         self._revision = 0
         self._last_outcome: str | None = None
-        self._last_usage: dict[str, object] | None = None
+        self._last_usage: schema.Usage | None = None
         runtime.on_state = self._publish
         runtime.take_steering = self._take_steering
 
@@ -101,8 +101,12 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             "status": self.execution_status(),
             "activeTurnId": self._active.turn_id if self._active else None,
             "lastOutcome": self._last_outcome,
-            "lastUsage": self._last_usage,
         }
+
+    @property
+    def last_usage(self) -> schema.Usage | None:
+        """Standard ACP usage from the last completed turn (for ACP v2 ``state_update``)."""
+        return self._last_usage
 
     def execution_status(self) -> Literal["idle", "running", "waiting"]:
         if self._active is None:
@@ -262,11 +266,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 try:
                     response = await task
                     self._last_outcome = response.stop_reason
-                    self._last_usage = (
-                        response.usage.model_dump(mode="json", by_alias=True, exclude_none=True)
-                        if response.usage
-                        else None
-                    )
+                    self._last_usage = response.usage
                     result = TurnResult[OutputDataT](
                         response.stop_reason, self._runtime.last_output, response.usage
                     )

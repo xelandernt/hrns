@@ -65,7 +65,7 @@ Every method in `acp.AGENT_METHODS`, in wire order.
 | `session/close` | request | **Yes** | Cancels any active turn and discards session state |
 | `logout` | request | **Yes** | Returns `null` |
 
-`mcp/message` is routed by `hrns_slim/hrns/shared/acp_mcp/router.py`.
+`mcp/message` uses the ACP SDK's native stateless `mcp_message` and `notify_mcp` handlers, adapted via `hrns_slim/hrns/shared/acp_mcp/router.py`.
 
 ## Client methods the agent calls
 

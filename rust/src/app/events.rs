@@ -132,9 +132,6 @@ impl App {
                     old.session_id != state.session_id || old.revision < state.revision
                 });
                 if matches && newer {
-                    if let Some(usage) = &state.last_usage {
-                        self.usage.last_tokens = usage.total_tokens;
-                    }
                     self.execution = Some(state);
                     self.update_execution();
                 }
@@ -381,8 +378,14 @@ impl App {
                 }
                 self.transcript.push(Role::Error, text);
             }
-            Event::End { interrupted } => {
+            Event::End {
+                interrupted,
+                total_tokens,
+            } => {
                 self.transcript.finish_actions();
+                if let Some(tokens) = total_tokens {
+                    self.usage.last_tokens = Some(tokens);
+                }
                 self.turns = self.turns.saturating_sub(1);
                 self.activity.push_back(if interrupted {
                     "turn cancelled".into()

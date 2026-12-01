@@ -20,11 +20,8 @@ from acp.experimental import v2
 from acp.experimental.v2 import AgentSideConnection as V2AgentConnection
 from acp.interfaces import Agent as V1Agent
 from acp.meta import PROTOCOL_VERSION as V1_PROTOCOL_VERSION
-from acp.router import MessageRouter
 from acp.stdio import stdio_streams
 from pydantic import ValidationError
-
-from .adapter import PydanticAIACPAgent
 
 __all__ = ["AcpProtocolRouter", "STDIO_BUFFER_LIMIT"]
 
@@ -102,13 +99,9 @@ class _VersionSelection:
         if version >= v2.PROTOCOL_VERSION:
             _, handler = V2AgentConnection.attach(self._v2_factory, connection)
         elif version >= V1_PROTOCOL_VERSION:
-            client, handler = V1AgentConnection.attach(
+            _, handler = V1AgentConnection.attach(
                 self._agent, connection, use_unstable_protocol=True
             )
-            if isinstance(self._agent, PydanticAIACPAgent):
-                if not isinstance(handler, MessageRouter):
-                    raise TypeError("the ACP SDK did not return a v1 MessageRouter")
-                self._agent.bind_v1_mcp(client, handler)
         else:
             raise RequestError.invalid_request(
                 {"details": f"unsupported ACP protocol version {version}"}

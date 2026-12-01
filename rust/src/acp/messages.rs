@@ -31,14 +31,20 @@ impl SessionRunner<'_> {
     pub(super) async fn handle_update(&mut self, update: SessionMessage) -> Result<(), Error> {
         match update {
             SessionMessage::PromptResponse(result) => {
-                let interrupted = match result {
-                    Ok(response) => response.stop_reason == StopReason::Cancelled,
+                let (interrupted, total_tokens) = match result {
+                    Ok(response) => (
+                        response.stop_reason == StopReason::Cancelled,
+                        response.usage.map(|usage| usage.total_tokens),
+                    ),
                     Err(error) => {
                         self.send_event(Event::Error(error.message));
-                        true
+                        (true, None)
                     }
                 };
-                self.send_event(Event::End { interrupted });
+                self.send_event(Event::End {
+                    interrupted,
+                    total_tokens,
+                });
             }
             SessionMessage::Message(dispatch) => {
                 self.dispatch_session_message(dispatch.into_raw()).await?;

@@ -30,7 +30,7 @@ from .core import (
     parse_mcp_outcome,
     with_mcp_request_meta,
 )
-from .router import SdkAcpChannel, bind_caller, bind_provider
+from .router import SdkAcpChannel, mcp_envelope, outcome_to_sdk
 
 if TYPE_CHECKING:
     from .server import McpServerAdapter, from_mcp_server
@@ -61,9 +61,9 @@ __all__ = [
     "McpServerOptions",
     "McpServerRegistration",
     "SdkAcpChannel",
-    "bind_caller",
-    "bind_provider",
     "from_mcp_server",
+    "mcp_envelope",
+    "outcome_to_sdk",
     "outcome_to_wire",
     "parse_mcp_outcome",
     "with_mcp_request_meta",

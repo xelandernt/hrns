@@ -11,12 +11,11 @@ from typing import Generic, Literal
 import acp
 from acp import schema
 from acp.interfaces import Client
-from acp.router import MessageRouter
 from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 
-from hrns.shared.acp_mcp import McpOverAcpCaller, bind_caller
+from hrns.shared.acp_mcp import McpOverAcpCaller, SdkAcpChannel, mcp_envelope
 
 from .._types import PrincipalT
 from .content import PromptContentBlock
@@ -79,22 +78,16 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self._mcp_capabilities = registration.mcp_capabilities
         self._prompt_capabilities = schema.PromptCapabilities()
         self._mcp_caller = McpOverAcpCaller()
-        self._mcp_channel = None
+        self._mcp_channel: SdkAcpChannel | None = None
 
     def on_connect(self, conn: Client) -> None:
-        self.attach_client(conn)
-
-    def bind_v1_mcp(self, conn: Client, router: MessageRouter) -> None:
-        self._mcp_channel = bind_caller(conn, self._mcp_caller, router=router)
-
-    def attach_client(self, conn: Client) -> None:
-        """Adopt a client connection without the MCP-over-ACP binding.
-
-        ``bind_caller`` installs routes on the SDK's ``MessageRouter``, which an ACP v2
-        client connection does not use, so the v2 leg runs without MCP-over-ACP until
-        the bridge carries it.
-        """
         self._conn = conn
+        self._mcp_channel = SdkAcpChannel(conn)
+
+    def session_last_usage(self, session_id: str) -> schema.Usage | None:
+        """Return the last turn's usage for a live session (used by the ACP v2 bridge)."""
+        session = self._sessions.get(session_id) or self._registration.active_session(session_id)
+        return session.last_usage if session is not None else None
 
     def detach(self) -> None:
         for session in self._sessions.values():
@@ -615,6 +608,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         params: dict[str, object] | None = None,
         **kwargs: object,
     ) -> None:
+        channel = self._mcp_channel
+        if channel is None:
+            return None
+        envelope = mcp_envelope(
+            server_id=server_id,
+            request_id=request_id,
+            method=method,
+            params=params,
+            meta=kwargs or None,
+        )
+        self._mcp_caller.handle_notification(channel, envelope)
         return None
 
     async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:

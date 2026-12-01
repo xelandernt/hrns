@@ -12,7 +12,7 @@ completions, progress, and input-required results. For configuration and example
 | `McpOverAcpCaller` | `hrns.shared.acp_mcp.core` | Send requests with protocol metadata, correlate notifications, and forward cancellation |
 | `from_mcp_server` | `hrns.shared.acp_mcp.server` | Adapt server handlers to one exchange through `serve_one` |
 | `AcpMcpClientTransport` | `hrns.shared.acp_mcp.transport` | Expose the binding as an MCP client transport |
-| Route binding | `hrns.shared.acp_mcp.router` | Install request and notification handlers on the ACP connection |
+| SDK adapter | `hrns.shared.acp_mcp.router` | Adapt public SDK `mcp_message` / `notify_mcp` methods to `AcpChannel` and convert outcomes to SDK models |
 | `ClientMcpProvider` | `hrns.client.mcp_provider` | Obtain consent, start upstream servers, publish declarations, and own cleanup |
 | `acp_mcp_toolsets` | `hrns.server.acp.mcp` | Build attachment toolsets from client declarations |
 
@@ -35,10 +35,11 @@ codes. See the [error table](mcp.md#the-binding).
 
 ## Connection routing
 
-The route binding installs stateless `mcp/message` request and notification handlers on
-both connection directions. It uses the connection's router and raw request/notification
-send methods. Access to private connection attributes is isolated in `router.py`; review
-that boundary when upgrading the ACP dependency.
+`mcp/message` uses the ACP SDK's native stateless protocol surface: `Client.mcp_message`
+and `AgentSideConnection.mcp_message` for requests, and `Agent.notify_mcp` and
+`ClientSideConnection.notify_mcp` for request-scoped notifications. `SdkAcpChannel` in
+`router.py` adapts those public methods to `AcpChannel` without accessing private
+connection attributes.
 
 A connection owns its server registrations and active request IDs. Attachment cleanup
 releases those resources. Agent tool dispatch validates attachment generation to keep

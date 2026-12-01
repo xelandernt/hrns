@@ -476,7 +476,15 @@ class HrnsAcpClient:
         tool_call_id: str | None = None,
         **kwargs: object,
     ) -> MessageMcpResponse:
-        raise RequestError.method_not_found("mcp/message")
+        if self.mcp is None:
+            raise RequestError.method_not_found("mcp/message")
+        return await self.mcp.handle_request(
+            server_id=server_id,
+            request_id=request_id,
+            method=method,
+            params=params,
+            meta=kwargs or None,
+        )
 
     async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
         raise RequestError.method_not_found(method)

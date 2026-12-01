@@ -59,16 +59,19 @@ class TurnService:
         self._revisions: dict[str, int] = {}
         self._active: dict[str, str | None] = {}
         self._pending: dict[str, int] = {}
+        self._prompt_completed: dict[str, str | None] = {}
 
     def reset(self) -> None:
         self._revisions.clear()
         self._active.clear()
         self._pending.clear()
+        self._prompt_completed.clear()
 
     def forget_session(self, session_id: str) -> None:
         """A restored runtime may restart its revision sequence."""
         self._revisions.pop(session_id, None)
         self._active.pop(session_id, None)
+        self._prompt_completed.pop(session_id, None)
 
     def is_running(self, session_id: str) -> bool:
         if self.server_lifecycle:
@@ -95,17 +98,18 @@ class TurnService:
         previous = self._active.get(session_id)
         self._active[session_id] = turn_id
         if turn_id is not None and turn_id != previous:
+            self._prompt_completed.pop(session_id, None)
             self.client.bus.publish(TurnStarted(session_id=session_id, prompt_text=""))
         elif turn_id is None and previous is not None:
-            outcome = state.get("lastOutcome")
-            usage = state.get("lastUsage")
-            self.client.bus.publish(
-                TurnCompleted(
-                    session_id=session_id,
-                    stop_reason=outcome if isinstance(outcome, str) else "end_turn",
-                    usage=usage if isinstance(usage, dict) else None,
+            completed_turn = self._prompt_completed.pop(session_id, None)
+            if not self._pending.get(session_id) and completed_turn != previous:
+                outcome = state.get("lastOutcome")
+                self.client.bus.publish(
+                    TurnCompleted(
+                        session_id=session_id,
+                        stop_reason=outcome if isinstance(outcome, str) else "end_turn",
+                    )
                 )
-            )
         self.client.bus.publish(
             SessionExecutionState(session_id=session_id, status=str(status), turn_id=turn_id)
         )
@@ -222,7 +226,9 @@ class TurnService:
             if response.usage
             else None
         )
-        if not self.server_lifecycle and not self.is_running(session_id):
+        if not self._pending.get(session_id):
+            if self.server_lifecycle and (active_turn := self._active.get(session_id)) is not None:
+                self._prompt_completed[session_id] = active_turn
             client.bus.publish(
                 TurnCompleted(session_id=session_id, stop_reason=response.stop_reason, usage=usage)
             )

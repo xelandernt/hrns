@@ -14,7 +14,8 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from acp.schema import AcpMcpServer
+from acp.exceptions import RequestError
+from acp.schema import AcpMcpServer, MessageMcpResponse
 from fastmcp import Client
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server as LowLevelServer
@@ -43,8 +44,10 @@ from hrns.shared.acp_mcp import (
     McpOverAcpProvider,
     McpServerOptions,
     McpServerRegistration,
-    bind_provider,
+    SdkAcpChannel,
     from_mcp_server,
+    mcp_envelope,
+    outcome_to_sdk,
 )
 from hrns.shared.config.mcp import (
     McpServerSettings,
@@ -105,10 +108,32 @@ class ClientMcpProvider:
         }
         if not self._exported:
             return
-        self._channel = bind_provider(connection, self._provider)
+        self._channel = SdkAcpChannel(connection)
         for name, server in self._exported.items():
             if server.always_allow:
                 await self._offer(name, server)
+
+    async def handle_request(
+        self,
+        *,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, object] | None = None,
+        meta: dict[str, object] | None = None,
+    ) -> MessageMcpResponse:
+        """Dispatch an incoming ``mcp/message`` request from the ACP agent."""
+        channel = self._channel
+        if channel is None:
+            raise RequestError.method_not_found("mcp/message")
+        envelope = mcp_envelope(
+            server_id=server_id,
+            request_id=request_id,
+            method=method,
+            params=params,
+            meta=meta,
+        )
+        return outcome_to_sdk(await self._provider.handle_request(channel, envelope))
 
     async def close(self) -> None:
         """Cancel provider operations and stop every upstream connection."""
