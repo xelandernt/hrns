@@ -122,7 +122,7 @@ The adapter advertises them when a
   `thought_level` effort option). The bundled terminal client's `/models` picker steps
   through `model_config` and `thought_level` options in sequence, and `/effort` saves
   choices by model in Local mode and in named profiles. See
-  [Saved reasoning effort](configuration.md#saved-reasoning-effort).
+  [Saved model options](configuration.md#saved-model-options).
 - `session/set_config_option` accepts `model` and any advertised setting id; a value
   outside the advertised choices is `invalid_params`. Selections are persisted with the
   session and revalidated on `session/load`, so a value that a model switch or provider
