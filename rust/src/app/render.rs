@@ -11,8 +11,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    App, MCP_CONSENT_CHOICES, ScrollBar, ScrollDrag, SuggestionKind, is_local_command,
-    slash_command,
+    App, MCP_CONSENT_CHOICES, ScrollBar, ScrollDrag, SuggestionKind, command_spans,
+    is_local_command, queued_tail_offset, slash_command,
 };
 use crate::theme::Palette;
 use crate::transcript::{wrap, wrap_up_to};
@@ -451,15 +451,16 @@ impl App {
             }
         } else if let Some(message) = self.prompt_setup_message() {
             message
-        } else if let Some(hint) = slash_command(self.draft.text())
-            .filter(|command| !is_local_command(command))
-            .and_then(|command| self.agent_command(command))
-            .and_then(|command| command.input_hint.as_deref())
-            .filter(|hint| !hint.is_empty())
+        } else if let Some(hint) =
+            slash_command(&self.draft.text()[queued_tail_offset(self.draft.text())..])
+                .filter(|command| !is_local_command(command))
+                .and_then(|command| self.agent_command(command))
+                .and_then(|command| command.input_hint.as_deref())
+                .filter(|hint| !hint.is_empty())
         {
             hint
         } else if slash_command(self.draft.text()) == Some("/queue") {
-            "Enter queue message"
+            "Enter queue message or command"
         } else {
             ""
         };
@@ -521,13 +522,17 @@ impl App {
     fn composer_text(&self, rows: Vec<Range<usize>>, palette: &Palette) -> Text<'_> {
         let draft = self.draft.text();
         let mut highlights = Vec::new();
-        if let Some(command) = slash_command(draft).filter(|command| self.is_command(command)) {
+        for span in command_spans(draft) {
+            let command = &draft[span.clone()];
+            if !self.is_command(command) {
+                break;
+            }
             let color = if is_local_command(command) {
                 palette.accent
             } else {
                 palette.agent_command
             };
-            highlights.push((0..command.len(), color));
+            highlights.push((span, color));
         }
         #[cfg(not(target_family = "wasm"))]
         highlights.extend(
@@ -584,24 +589,22 @@ impl App {
             heading.spans.push(" · Shift+← edit".fg(palette.muted));
         }
         let mut lines = vec![heading];
-        for (index, prompt) in self.queue.iter().enumerate() {
+        for (index, entry) in self.queue.iter().enumerate() {
             let remaining = height - lines.len();
             let more = self.queue.len() - index - 1;
             if remaining == 1 && more > 0 {
                 lines.push(Line::from(format!("+{} more", more + 1)).fg(palette.muted));
                 break;
             }
+            let text = entry.text();
             let limit = (remaining - usize::from(more > 0)).min(3);
             // Leave room for the bullet and for an ellipsis on a truncated last row.
-            let rows = wrap_up_to(&prompt.text, usize::from(width) - 3, limit + 1);
+            let rows = wrap_up_to(text, usize::from(width) - 3, limit + 1);
             let truncated = rows.len() > limit;
             for (row, range) in rows.into_iter().take(limit).enumerate() {
                 let marker = if row == 0 { "• " } else { "  " };
-                let mut line = Line::from(vec![
-                    marker.fg(palette.accent),
-                    Span::raw(&prompt.text[range]),
-                ])
-                .fg(palette.muted);
+                let mut line = Line::from(vec![marker.fg(palette.accent), Span::raw(&text[range])])
+                    .fg(palette.muted);
                 if truncated && row + 1 == limit {
                     line.spans.push(Span::raw("…"));
                 }

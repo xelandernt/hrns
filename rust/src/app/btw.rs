@@ -307,7 +307,7 @@ impl App {
             Key::Text('c') if !modal.streaming && !modal.answer.trim().is_empty() => {
                 modal.copied = true;
                 let text = modal.answer.trim().to_owned();
-                self.local_effect = Some(LocalEffect::Copy(text));
+                self.push_local_effect(LocalEffect::Copy(text));
             }
             Key::HistoryUp | Key::Text('k') => modal.transcript.scroll(-1),
             Key::HistoryDown | Key::Text('j') => modal.transcript.scroll(1),

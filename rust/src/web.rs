@@ -115,7 +115,7 @@ impl WebTerminal {
     }
 
     pub fn draw(&mut self) -> Result<(), JsValue> {
-        let effect = {
+        let effects: Vec<_> = {
             let mut app = self.app.borrow_mut();
             for _ in 0..256 {
                 let Ok(update) = self.events.try_recv() else {
@@ -123,9 +123,9 @@ impl WebTerminal {
                 };
                 app.event(update);
             }
-            app.take_local_effect()
+            std::iter::from_fn(|| app.take_local_effect()).collect()
         };
-        if let Some(effect) = effect {
+        for effect in effects {
             apply_effect(&self.app, &self.input, &self.requests, effect);
         }
         if let Some(display) = self.display.as_mut() {
@@ -514,12 +514,12 @@ fn bind_input(
             }
             if let Some(key) = translate(&event) {
                 event.prevent_default();
-                let effect = {
+                let effects: Vec<_> = {
                     let mut app = app.borrow_mut();
                     app.key(key);
-                    app.take_local_effect()
+                    std::iter::from_fn(|| app.take_local_effect()).collect()
                 };
-                if let Some(effect) = effect {
+                for effect in effects {
                     apply_effect(&app, &input, &requests, effect);
                 }
             }

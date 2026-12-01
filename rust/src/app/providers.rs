@@ -602,7 +602,7 @@ impl App {
                     env: terminal.env.clone(),
                 };
                 self.providers = None;
-                self.local_effect = Some(LocalEffect::TerminalAuth {
+                self.push_local_effect(LocalEffect::TerminalAuth {
                     request,
                     respond: required,
                 });

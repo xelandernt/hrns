@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use futures::channel::oneshot;
 use ignore::WalkBuilder;
 
-use super::{App, Completion, FileCompletion, Suggestion, path_match_rank, slash_command};
+use super::{
+    App, Completion, FileCompletion, Suggestion, path_match_rank, queued_tail_offset, slash_command,
+};
 use crate::composer::prompt_tokens;
 
 const MAX_MATCHES: usize = 50;
@@ -61,9 +63,8 @@ impl App {
     pub(super) fn file_completion(&mut self) -> Option<Completion> {
         let text = self.draft.text();
         let workspace = self.workspace.as_ref().filter(|_| {
-            self.ready
-                && !self.remote
-                && slash_command(text).is_none_or(|command| command == "/queue")
+            let tail = &text[queued_tail_offset(text)..];
+            self.ready && !self.remote && slash_command(tail).is_none()
         });
         let references: Vec<_> = file_references(text)
             .filter(|reference| !self.draft.overlaps_paste(&reference.range))
@@ -133,6 +134,7 @@ impl App {
         Some(Completion {
             items,
             selected,
+            replace_from: range.start,
             file: Some(FileCompletion { range, status }),
         })
     }

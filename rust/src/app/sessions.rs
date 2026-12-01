@@ -10,11 +10,15 @@ use crate::skills;
 use crate::subagents;
 use crate::transcript::Role;
 
-use super::{App, LocalEffect, SessionInput, session_workspace_path};
+use super::{App, LocalEffect, QueuedCommandOutcome, SessionInput, session_workspace_path};
 
 impl App {
     pub fn take_local_effect(&mut self) -> Option<LocalEffect> {
-        self.local_effect.take()
+        self.local_effects.pop_front()
+    }
+
+    pub(super) fn push_local_effect(&mut self, effect: LocalEffect) {
+        self.local_effects.push_back(effect);
     }
 
     pub fn reconnect(&mut self) {
@@ -26,7 +30,7 @@ impl App {
             self.transcript.begin_replay();
         }
         self.status = "Reconnecting";
-        self.local_effect = Some(LocalEffect::Reconnect);
+        self.push_local_effect(LocalEffect::Reconnect);
     }
 
     pub fn new_session(&mut self) {
@@ -141,7 +145,7 @@ impl App {
         self.ready = false;
         self.status = "Connecting";
         self.transcript.begin_replay();
-        self.local_effect = Some(LocalEffect::Switch(target));
+        self.push_local_effect(LocalEffect::Switch(target));
     }
 
     pub(super) fn can_switch(&self) -> bool {
@@ -223,7 +227,7 @@ impl App {
             .is_ok()
     }
 
-    pub fn rename_session(&mut self, title: &str) {
+    pub(super) fn rename_session(&mut self, title: &str, from_draft: bool) -> QueuedCommandOutcome {
         let title = title.trim();
         if !self.features.title && self.agent_command("/rename").is_some() {
             let prompt = if title.is_empty() {
@@ -231,12 +235,11 @@ impl App {
             } else {
                 format!("/rename {title}")
             };
-            self.send_message(prompt);
-            return;
+            return self.submit_prompt_input(prompt, from_draft);
         }
         if let Some(message) = self.session_rename_blocker() {
             self.transcript.push(Role::Warning, message.into());
-            return;
+            return QueuedCommandOutcome::Executed;
         }
         if title.is_empty() {
             let message = match self.session_title.as_deref() {
@@ -246,15 +249,16 @@ impl App {
                 None => "Use /rename <title>".into(),
             };
             self.transcript.push(Role::Warning, message);
-            return;
+            return QueuedCommandOutcome::Executed;
         }
         let Some(id) = self.session.clone() else {
             self.command_status = Some("There is no current session to rename".into());
-            return;
+            return QueuedCommandOutcome::Executed;
         };
         if let Err(message) = self.request_session_title(&id, title) {
             self.transcript.push(Role::Warning, message.into());
         }
+        QueuedCommandOutcome::Executed
     }
 
     pub(super) fn session_rename_blocker(&self) -> Option<&'static str> {
@@ -315,14 +319,22 @@ impl App {
             self.command_status = Some("There is no current session to close".into());
             return;
         };
-        if self.session.as_deref() == Some(&id) && (self.turns > 0 || self.remote_busy()) {
+        let closing_current = self.session.as_deref() == Some(&id);
+        if closing_current && (self.turns > 0 || self.remote_busy()) {
             self.transcript.push(
                 Role::Warning,
                 "Stop the running turn before closing its session".into(),
             );
             return;
         }
-        let _ = self.actions.unbounded_send(Action::CloseSession(id));
+        if self
+            .actions
+            .unbounded_send(Action::CloseSession(id))
+            .is_ok()
+            && closing_current
+        {
+            self.ending_current_session = true;
+        }
     }
 
     pub fn delete_session(&mut self, id: String) {
@@ -348,16 +360,24 @@ impl App {
         }
     }
 
-    pub(super) fn request_session_delete(&self, id: &str) -> Result<(), &'static str> {
+    pub(super) fn request_session_delete(&mut self, id: &str) -> Result<(), &'static str> {
         if let Some(message) = self.session_delete_blocker(id) {
             return Err(message);
         }
         self.actions
             .unbounded_send(Action::DeleteSession(id.to_owned()))
-            .map_err(|_| "Disconnected from the agent")
+            .map_err(|_| "Disconnected from the agent")?;
+        if self.session.as_deref() == Some(id) {
+            self.ending_current_session = true;
+        }
+        Ok(())
     }
 
     pub(super) fn session_delete_result(&mut self, id: String, result: Result<(), String>) {
+        let active = self.session.as_deref() == Some(&id);
+        if active {
+            self.ending_current_session = false;
+        }
         let open_agents = self.open_agents_after_delete.as_deref() == Some(id.as_str());
         if open_agents {
             self.open_agents_after_delete = None;
@@ -366,12 +386,12 @@ impl App {
             if !self.agents_delete_failed(&id, &error) {
                 self.transcript.push(Role::Error, error);
             }
+            self.flush_queue();
             return;
         }
         self.session_inputs.remove(&id);
         self.session_details.remove(&id);
         self.command_status = Some(format!("Deleted session {id}"));
-        let active = self.session.as_deref() == Some(&id);
         self.agents_delete_completed(&id, active);
         if active {
             self.new_session();
@@ -379,6 +399,7 @@ impl App {
                 self.show_sessions();
             }
         }
+        self.flush_queue();
     }
 
     pub(super) fn close_plan(&mut self) {
@@ -526,7 +547,7 @@ impl App {
     }
 
     pub(super) fn save_preferences(&mut self) {
-        self.local_effect = Some(LocalEffect::SavePreferences(self.preferences.clone()));
+        self.push_local_effect(LocalEffect::SavePreferences(self.preferences.clone()));
     }
 
     pub(super) fn trim_activity(&mut self) {
@@ -562,31 +583,6 @@ impl App {
             self.session.as_ref() == Some(&state.session_id)
                 && !matches!(state.status, ExecutionStatus::Idle)
         })
-    }
-
-    pub(super) fn flush_queue(&mut self) {
-        if !self.ready
-            || self.turns > 0
-            || self.remote_busy()
-            || self.prompt_setup_message().is_some()
-        {
-            return;
-        }
-        if let Some(prompt) = self.queue.pop_front()
-            && let Err(prompt) = self.send_prompt(prompt)
-        {
-            self.queue.push_front(prompt);
-        }
-    }
-
-    pub(super) fn clear_queue_for_switch(&mut self) {
-        if !self.queue.is_empty() {
-            self.queue.clear();
-            self.transcript.push(
-                Role::Note,
-                "Cleared queued prompts for the previous session".into(),
-            );
-        }
     }
 
     pub(super) fn update_options(&mut self, options: Vec<SessionConfigOption>) {
@@ -634,6 +630,7 @@ impl App {
             Ok(options) => options,
             Err(error) => {
                 self.transcript.push(Role::Error, error);
+                self.flush_queue();
                 return;
             }
         };
@@ -723,6 +720,12 @@ impl App {
             );
             return None;
         }
+        let mut prompt = self.build_text_prompt(text);
+        prompt.attachments = std::mem::take(&mut self.attachments);
+        Some(prompt)
+    }
+
+    pub(super) fn build_text_prompt(&self, text: String) -> Prompt {
         let mut meta = agent_client_protocol::v1::schema::Meta::new();
         if let Some(payload) = skills::prompt_meta(&text, &self.skills) {
             meta.insert(skills::META_KEY.to_owned(), payload);
@@ -730,11 +733,11 @@ impl App {
         if let Some(payload) = subagents::prompt_meta(&text, &self.subagents) {
             meta.insert(subagents::META_KEY.to_owned(), payload);
         }
-        Some(Prompt {
+        Prompt {
             meta: (!meta.is_empty()).then(|| Box::new(meta)),
             text,
-            attachments: std::mem::take(&mut self.attachments),
-        })
+            attachments: Vec::new(),
+        }
     }
 
     pub(super) fn send_draft(&mut self, text: String) {

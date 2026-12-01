@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::acp::AgentCommand;
 use crate::skills::Skill;
 use crate::subagents::SubAgent;
@@ -14,14 +16,21 @@ impl App {
         }
 
         let input = self.draft.text();
-        self.completion = self
-            .argument_suggestions(input)
-            .or_else(|| suggestions(input, &self.commands, &self.skills, &self.subagents))
-            .map(|items| Completion {
-                items,
-                selected: 0,
-                file: None,
+        let base = queued_tail_offset(input);
+        let target = &input[base..];
+        let items = self
+            .argument_suggestions(target)
+            .map(|items| (base, items))
+            .or_else(|| {
+                suggestions(target, &self.commands, &self.skills, &self.subagents)
+                    .map(|(offset, items)| (base + offset, items))
             });
+        self.completion = items.map(|(replace_from, items)| Completion {
+            items,
+            selected: 0,
+            replace_from,
+            file: None,
+        });
     }
 
     pub(super) fn is_command(&self, command: &str) -> bool {
@@ -36,20 +45,14 @@ impl App {
     }
 
     pub(super) fn has_unknown_command(&self, input: &str) -> bool {
-        let Some(command) = slash_command(input) else {
-            return false;
-        };
-        !self.is_command(command)
-            || command == "/queue"
-                && slash_command(input[command.len()..].trim_start())
-                    .is_some_and(|queued| !self.is_command(queued))
+        command_spans(input).any(|range| !self.is_command(&input[range]))
     }
 
     pub(super) fn argument_suggestions(&self, input: &str) -> Option<Vec<Suggestion>> {
         use agent_client_protocol::v1::schema::SessionConfigOptionCategory;
 
-        let (command, prefix) = input.split_once(' ')?;
-        let prefix = prefix.to_ascii_lowercase();
+        let (command, rest) = input.split_once(' ')?;
+        let prefix = rest.trim_start().to_ascii_lowercase();
         let choices: Vec<(String, String)> = match command {
             "/theme" => theme::NAMES
                 .iter()
@@ -182,13 +185,11 @@ impl App {
             self.insert_file_reference(file.range, &suggestion.insert);
             return;
         }
-        let text = self.draft.text();
-        if let Some(start) = last_token_start(text)
-            .filter(|start| text[*start..].starts_with('$') || text[*start..].starts_with('#'))
-        {
-            self.draft.replace_from(start, &suggestion.insert);
-        } else {
+        if completion.replace_from == 0 {
             self.draft.set_text(&suggestion.insert);
+        } else {
+            self.draft
+                .replace_from(completion.replace_from, &suggestion.insert);
         }
     }
 
@@ -217,12 +218,44 @@ pub(super) fn slash_command(text: &str) -> Option<&str> {
         .then(|| &text[..text.find(char::is_whitespace).unwrap_or(text.len())])
 }
 
+/// Yields the byte range of each leading slash command through any `/queue ` chain.
+pub(super) fn command_spans(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut next_offset = Some(0);
+    std::iter::from_fn(move || {
+        let offset = next_offset?;
+        let slice = &text[offset..];
+        let command = slash_command(slice)?;
+        let span = offset..offset + command.len();
+        next_offset = (command == "/queue")
+            .then(|| &slice[command.len()..])
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(|rest| text.len() - rest.trim_start().len());
+        Some(span)
+    })
+}
+
+/// Returns the byte offset of the command/prompt inside zero or more leading `/queue ` prefixes.
+pub(super) fn queued_tail_offset(text: &str) -> usize {
+    let mut tail = 0;
+    for span in command_spans(text) {
+        if &text[span.clone()] != "/queue" {
+            break;
+        }
+        let rest = &text[span.end..];
+        if !rest.starts_with(char::is_whitespace) {
+            break;
+        }
+        tail = text.len() - rest.trim_start().len();
+    }
+    tail
+}
+
 pub(super) fn suggestions(
     text: &str,
     commands: &[AgentCommand],
     skills: &[Skill],
     subagents: &[SubAgent],
-) -> Option<Vec<Suggestion>> {
+) -> Option<(usize, Vec<Suggestion>)> {
     if text.contains('\n') || text.trim().is_empty() {
         return None;
     }
@@ -240,7 +273,7 @@ pub(super) fn suggestions(
                 kind: SuggestionKind::Skill,
             })
             .collect();
-        return (!items.is_empty()).then_some(items);
+        return (!items.is_empty()).then_some((start, items));
     }
     if let Some(prefix) = token.strip_prefix('#') {
         let items: Vec<Suggestion> = subagents
@@ -252,7 +285,7 @@ pub(super) fn suggestions(
                 kind: SuggestionKind::SubAgent,
             })
             .collect();
-        return (!items.is_empty()).then_some(items);
+        return (!items.is_empty()).then_some((start, items));
     }
     if start == 0 && token.starts_with('/') {
         let mut items: Vec<Suggestion> = COMMANDS
@@ -275,7 +308,7 @@ pub(super) fn suggestions(
                 kind: SuggestionKind::AgentCommand,
             });
         }
-        return (!items.is_empty()).then_some(items);
+        return (!items.is_empty()).then_some((0, items));
     }
     None
 }

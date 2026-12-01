@@ -3,7 +3,7 @@ use agent_client_protocol::v1::schema::{
     SetProviderRequest,
 };
 
-use super::{App, LocalEffect, is_local_command, slash_command};
+use super::{App, LocalEffect, QueuedCommandOutcome, is_local_command, slash_command};
 use crate::acp::{Action, ConnectTarget, ModelChange, ProviderEdit};
 use crate::options;
 use crate::preferences::ApprovalMode;
@@ -14,23 +14,46 @@ impl App {
     pub(super) fn submit(&mut self) {
         self.command_status = None;
         let draft = self.draft.text().to_owned();
-        let Some(command) = slash_command(&draft) else {
+        if slash_command(&draft).is_none() {
             self.send_message(self.draft.expanded_text().into_owned());
             return;
-        };
+        }
         if self.has_unknown_command(&draft) {
             return;
         }
         let input = self.draft.expanded_text().into_owned();
+        self.execute_submission(input, true);
+    }
+
+    pub(super) fn execute_queued_command(&mut self, input: String) -> QueuedCommandOutcome {
+        self.execute_submission(input, false)
+    }
+
+    fn execute_submission(&mut self, input: String, from_draft: bool) -> QueuedCommandOutcome {
+        let Some(command) = slash_command(&input).map(str::to_owned) else {
+            return self.submit_prompt_input(input, from_draft);
+        };
+        if !self.is_command(&command) {
+            self.transcript.push(
+                Role::Warning,
+                format!("Unknown command {command} · /help commands"),
+            );
+            return QueuedCommandOutcome::Executed;
+        }
         let arguments = input[command.len()..].trim();
         let invocation = if arguments.is_empty() {
-            std::borrow::Cow::Borrowed(command)
+            std::borrow::Cow::Borrowed(command.as_str())
         } else {
             std::borrow::Cow::Owned(format!("{command} {arguments}"))
         };
+        let finish_draft = |this: &mut Self| {
+            if from_draft {
+                this.draft.submit();
+            }
+        };
         match invocation.as_ref() {
             "/help" => {
-                self.draft.submit();
+                finish_draft(self);
                 let mut commands = vec![
                     "Sessions  /agents · /new [path] · /fork · /load <id> · /rename <title> · /close · /delete [id]"
                         .to_owned(),
@@ -66,40 +89,40 @@ impl App {
                     .push(Role::Command("/help".into()), commands.join("\n"));
             }
             "/agents" | "/sessions" | "/load" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_sessions();
             }
             "/new" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.new_session();
             }
             text if text.starts_with("/new ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.new_session_at(Some(&text["/new ".len()..]));
             }
             "/fork" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.fork_session();
             }
             text if text.starts_with("/fork ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.transcript
                     .push(Role::Warning, "Use /fork with no arguments".into());
             }
             "/sidebar" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.toggle_sidebar();
             }
             "/thoughts" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.toggle_thoughts();
             }
             "/skills" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_skills();
             }
             "/subagents" => {
-                self.draft.submit();
+                finish_draft(self);
                 if !self.child_sessions.is_empty() {
                     self.show_subagent_sessions();
                 } else {
@@ -107,19 +130,19 @@ impl App {
                 }
             }
             "/subagents roles" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_subagents();
             }
             "/subagent" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.open_latest_or_named_subagent("");
             }
             text if text.starts_with("/subagent ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.open_latest_or_named_subagent(&text["/subagent ".len()..]);
             }
             text if text.starts_with("/load ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let id = text["/load ".len()..].trim();
                 if id.is_empty() {
                     self.transcript
@@ -129,61 +152,61 @@ impl App {
                 }
             }
             "/rename" => {
-                self.draft.submit();
-                self.rename_session("");
+                finish_draft(self);
+                return self.rename_session("", from_draft);
             }
             text if text.starts_with("/rename ") => {
-                self.draft.submit();
-                self.rename_session(&text["/rename ".len()..]);
+                finish_draft(self);
+                return self.rename_session(&text["/rename ".len()..], from_draft);
             }
             "/close" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.close_session(None);
             }
             text if text.starts_with("/close ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.close_session(Some(text["/close ".len()..].trim().to_owned()));
             }
             "/delete" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_delete_current_session();
             }
             text if text.starts_with("/delete ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.delete_session(text["/delete ".len()..].trim().to_owned());
             }
             "/mcp" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_mcp();
             }
             "/plan" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.toggle_plan();
             }
             "/providers" | "/provider" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_providers();
             }
             "/login" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_provider_login();
             }
             "/provider add" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_provider_form();
             }
             "/provider edit" | "/provider remove" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_providers();
             }
             text if text.starts_with("/provider add ") || text.starts_with("/provider edit ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let mut words = text.split_whitespace().skip(1);
                 let (Some(operation), Some(id), Some(api_type)) =
                     (words.next(), words.next(), words.next())
                 else {
                     self.provider_usage();
-                    return;
+                    return QueuedCommandOutcome::Executed;
                 };
                 let base_url = words
                     .next()
@@ -192,7 +215,7 @@ impl App {
                 let models = words.next().map(super::providers::model_ids);
                 if words.next().is_some() {
                     self.provider_usage();
-                    return;
+                    return QueuedCommandOutcome::Executed;
                 }
                 self.edit_local_provider(Action::SaveProvider(ProviderEdit {
                     id: id.to_owned(),
@@ -205,12 +228,12 @@ impl App {
                 }));
             }
             text if text.starts_with("/provider remove ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let id = text["/provider remove ".len()..].trim();
                 self.confirm_provider_removal(id.to_owned());
             }
             text if self.features.provider_routing && text.starts_with("/provider set ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let mut args = text["/provider set ".len()..].split_whitespace();
                 if let (Some(id), Some(kind), Some(url), None) =
                     (args.next(), args.next(), args.next(), args.next())
@@ -228,7 +251,7 @@ impl App {
                 }
             }
             text if self.features.provider_routing && text.starts_with("/provider disable ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let id = text["/provider disable ".len()..].trim();
                 let request = DisableProviderRequest::new(id.to_owned());
                 let _ = self
@@ -236,11 +259,11 @@ impl App {
                     .unbounded_send(Action::DisableProviderRoute(request));
             }
             "/permissions" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_permissions_picker();
             }
             "/yolo" => {
-                self.draft.submit();
+                finish_draft(self);
                 if self.set_approval_mode(ApprovalMode::All) {
                     self.transcript.show_details(false);
                     if let Some(session) = &self.session {
@@ -249,15 +272,15 @@ impl App {
                 }
             }
             "/details" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_details_picker();
             }
             text if text.starts_with("/details ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.apply_details(&text["/details ".len()..]);
             }
             text if text.starts_with("/permissions ") => {
-                self.draft.submit();
+                finish_draft(self);
                 match ApprovalMode::parse(text["/permissions ".len()..].trim()) {
                     Some(mode) => {
                         self.set_approval_mode(mode);
@@ -268,11 +291,11 @@ impl App {
                 }
             }
             "/theme" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_theme_picker();
             }
             text if text.starts_with("/theme ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let name = text["/theme ".len()..].trim();
                 if theme::NAMES.contains(&name) {
                     self.set_theme(name.to_owned());
@@ -284,31 +307,31 @@ impl App {
                 }
             }
             "/settings" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_settings_picker();
             }
             text if text.starts_with("/settings ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.apply_setting(text["/settings ".len()..].trim());
             }
             "/agent" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_agent_commands_picker();
             }
             command if command.starts_with("/agent ") => {
-                self.draft.submit();
-                self.run_agent_command(command["/agent ".len()..].trim());
+                finish_draft(self);
+                return self.run_agent_command_inner(command["/agent ".len()..].trim(), from_draft);
             }
             "/model" | "/models" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_setting(SessionConfigOptionCategory::Model);
             }
             "/effort" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_setting(SessionConfigOptionCategory::ThoughtLevel);
             }
             text if text.starts_with("/model ") || text.starts_with("/models ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.set_config(
                     SessionConfigOptionCategory::Model,
                     text.split_once(' ').map_or("", |(_, value)| value.trim()),
@@ -318,7 +341,7 @@ impl App {
                 );
             }
             text if text.starts_with("/effort ") => {
-                self.draft.submit();
+                finish_draft(self);
                 self.set_config(
                     SessionConfigOptionCategory::ThoughtLevel,
                     text["/effort ".len()..].trim(),
@@ -326,14 +349,14 @@ impl App {
                 );
             }
             "/connect" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.transcript.push(
                     Role::Command("/connect".into()),
                     "Remote   /connect wss://host/acp/agent [workspace]\nNative   /connect local [workspace]".into(),
                 );
             }
             text if text.starts_with("/connect ") => {
-                self.draft.submit();
+                finish_draft(self);
                 if self.turns > 0 || self.remote_busy() || self.preparing_switch || self.forking {
                     let message = if self.forking {
                         "Wait for the session fork to finish before changing the connection"
@@ -341,37 +364,37 @@ impl App {
                         "Stop the running turn before changing the connection"
                     };
                     self.transcript.push(Role::Error, message.into());
-                    return;
+                    return QueuedCommandOutcome::Executed;
                 }
                 let (endpoint, workspace) = text["/connect ".len()..]
                     .trim()
                     .split_once(char::is_whitespace)
                     .unwrap_or((text["/connect ".len()..].trim(), ""));
                 let cwd = (!workspace.trim().is_empty()).then(|| workspace.trim().into());
-                self.local_effect = Some(LocalEffect::Connect(ConnectTarget {
+                self.push_local_effect(LocalEffect::Connect(ConnectTarget {
                     endpoint: endpoint.into(),
                     cwd,
                 }));
             }
             "/reconnect" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.reconnect();
             }
             "/copy" => {
-                self.draft.submit();
+                finish_draft(self);
                 if self.turns > 0 || self.remote_busy() {
                     self.transcript.push(
                         Role::Warning,
                         "Wait for the turn to finish before copying".into(),
                     );
                 } else if let Some(text) = self.transcript.latest_agent() {
-                    self.local_effect = Some(LocalEffect::Copy(text.to_owned()));
+                    self.push_local_effect(LocalEffect::Copy(text.to_owned()));
                 } else {
                     self.command_status = Some("No completed response to copy".into());
                 }
             }
             command if command == "/export" || command.starts_with("/export ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let path = command["/export".len()..].trim();
                 let path = (!path.is_empty()).then(|| path.to_owned());
                 if let Some(content) = self
@@ -382,7 +405,7 @@ impl App {
                         self.session_title.as_deref(),
                         self.session.as_deref(),
                     );
-                    self.local_effect = Some(LocalEffect::Export {
+                    self.push_local_effect(LocalEffect::Export {
                         path,
                         default_name,
                         content,
@@ -392,15 +415,15 @@ impl App {
                 }
             }
             text if text.starts_with("/find ") => {
-                self.draft.submit();
+                finish_draft(self);
                 if !self.transcript.find(text["/find ".len()..].trim()) {
                     self.command_status = Some("No matching transcript text".into());
                 }
             }
             command if command == "/attach" || command.starts_with("/attach ") => {
-                self.draft.submit();
+                finish_draft(self);
                 if self.features.attachments {
-                    self.local_effect = Some(LocalEffect::Attach(
+                    self.push_local_effect(LocalEffect::Attach(
                         command["/attach".len()..].trim().to_owned(),
                     ));
                 } else {
@@ -411,69 +434,66 @@ impl App {
                 }
             }
             "/detach" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.show_detach_picker();
             }
             command if command.starts_with("/detach ") => {
-                self.draft.submit();
+                finish_draft(self);
                 let name = command["/detach ".len()..].trim();
                 self.attachments
                     .retain(|attachment| attachment.name != name);
             }
             "/edit-queue" => {
-                self.draft.submit();
-                self.edit_queued_prompt();
+                finish_draft(self);
+                self.edit_queued_prompt(from_draft);
             }
             "/clear-queue" => {
-                self.draft.submit();
+                finish_draft(self);
                 self.queue.clear();
             }
             text if text.starts_with("/queue ") => {
                 let text = text["/queue ".len()..].trim();
-                if !text.is_empty()
-                    && let Some(prompt) = self.prepare_prompt(text.to_owned())
-                {
-                    self.draft.submit();
-                    self.queue.push_back(prompt);
-                    self.flush_queue();
+                if from_draft {
+                    self.enqueue_from_draft(text);
+                } else {
+                    self.enqueue_nested(text);
                 }
             }
             _ if command == "/btw"
                 && self.features.fork
                 && self.agent_command("/btw").is_some() =>
             {
-                self.draft.submit();
+                if !from_draft && self.prompt_setup_message().is_some() {
+                    return QueuedCommandOutcome::Deferred;
+                }
+                finish_draft(self);
                 self.start_btw(arguments);
             }
-            _ if !is_local_command(command) => self.send_message(input),
+            _ if !is_local_command(&command) => {
+                return self.submit_prompt_input(input, from_draft);
+            }
             _ => self.transcript.push(
                 Role::Warning,
                 format!("Check the arguments for {command} · /help commands"),
             ),
         }
-    }
-
-    pub(super) fn edit_queued_prompt(&mut self) {
-        if self.queue.is_empty() {
-            self.command_status = Some("No queued messages to edit".into());
-        } else if self.attachment_reads > 0 || !self.attachments.is_empty() {
-            self.transcript.push(
-                Role::Warning,
-                "Send or detach staged files before editing a queued message".into(),
-            );
-        } else if let Some(prompt) = self.queue.pop_back() {
-            self.draft.set_text(&format!("/queue {}", prompt.text));
-            self.attachments = prompt.attachments;
-        }
+        QueuedCommandOutcome::Executed
     }
 
     pub(super) fn run_agent_command(&mut self, command: &str) {
+        let _ = self.run_agent_command_inner(command, true);
+    }
+
+    fn run_agent_command_inner(&mut self, command: &str, from_draft: bool) -> QueuedCommandOutcome {
         let name = command.split_whitespace().next();
         if self
             .commands
             .iter()
             .any(|advertised| name == Some(advertised.name.as_str()))
         {
+            if !from_draft && self.prompt_setup_message().is_some() {
+                return QueuedCommandOutcome::Deferred;
+            }
             if name.is_some_and(|name| is_local_command(&format!("/{name}"))) {
                 self.transcript.push(
                     Role::Note,
@@ -483,12 +503,39 @@ impl App {
                     ),
                 );
             }
-            self.send_message(format!("/{command}"));
+            self.submit_prompt_input(format!("/{command}"), from_draft)
         } else {
             self.transcript.push(
                 Role::Error,
                 "The agent did not advertise that command".into(),
             );
+            QueuedCommandOutcome::Executed
+        }
+    }
+
+    pub(super) fn submit_prompt_input(
+        &mut self,
+        input: String,
+        from_draft: bool,
+    ) -> QueuedCommandOutcome {
+        if from_draft {
+            self.send_message(input);
+            return QueuedCommandOutcome::Executed;
+        }
+        if !self.ready {
+            self.transcript.push(
+                Role::Warning,
+                "Not connected · use /reconnect, /new or /load <id>".into(),
+            );
+            return QueuedCommandOutcome::Executed;
+        }
+        if self.status == "Cancelling" || self.prompt_setup_message().is_some() {
+            return QueuedCommandOutcome::Deferred;
+        }
+        let prompt = self.build_text_prompt(input);
+        match self.send_prompt(prompt) {
+            Ok(()) => QueuedCommandOutcome::Executed,
+            Err(_) => QueuedCommandOutcome::Deferred,
         }
     }
 

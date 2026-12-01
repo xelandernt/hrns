@@ -11,6 +11,7 @@ mod mcp_view;
 mod picker;
 mod plan;
 mod providers;
+mod queue;
 mod render;
 mod sessions;
 mod subagent_sessions;
@@ -30,7 +31,7 @@ use crate::acp::{
     Action, AgentCommand, AuthChoice, ClientIoMode, ConnectTarget, ExecutionState,
     PermissionRequest, PlanUpdateEvent, SessionTarget, TerminalAuthRequest,
 };
-use crate::attachments::{Attachment, Prompt};
+use crate::attachments::Attachment;
 use crate::composer::Composer;
 use crate::elicitation::{ElicitationReply, ElicitationState};
 #[cfg(not(target_family = "wasm"))]
@@ -42,7 +43,8 @@ use crate::subagents::SubAgent;
 use crate::theme::{self, Palette};
 use crate::transcript::Transcript;
 
-use completion::{is_local_command, slash_command};
+use completion::{command_spans, is_local_command, queued_tail_offset, slash_command};
+use queue::{QueuedCommandOutcome, QueuedEntry};
 
 pub enum LocalEffect {
     Copy(String),
@@ -153,6 +155,7 @@ fn session_workspace_path(workspace: &Path, path: &str, remote: bool) -> PathBuf
 struct Completion {
     items: Vec<Suggestion>,
     selected: usize,
+    replace_from: usize,
     file: Option<FileCompletion>,
 }
 
@@ -230,7 +233,7 @@ impl PendingApproval {
 #[derive(Default)]
 struct SessionInput {
     draft: Composer,
-    queue: VecDeque<Prompt>,
+    queue: VecDeque<QueuedEntry>,
     attachments: Vec<Attachment>,
 }
 
@@ -277,8 +280,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export the conversation as Markdown"),
     ("/connect", "Connect to an ACP endpoint"),
     ("/reconnect", "Reconnect the transport"),
-    ("/queue", "Queue a follow-up"),
-    ("/edit-queue", "Edit the last queued message"),
+    ("/queue", "Queue a follow-up message or command"),
+    ("/edit-queue", "Edit the last queued item"),
     ("/clear-queue", "Clear the local queue"),
     ("/attach", "Stage a file"),
     ("/detach", "Remove a staged file"),
@@ -362,7 +365,7 @@ pub struct App {
     ready: bool,
     turns: usize,
     execution: Option<ExecutionState>,
-    queue: VecDeque<Prompt>,
+    queue: VecDeque<QueuedEntry>,
     attachments: Vec<Attachment>,
     attachment_reads: usize,
     features: AgentFeatures,
@@ -374,6 +377,7 @@ pub struct App {
     prompted: bool,
     preparing_switch: bool,
     forking: bool,
+    ending_current_session: bool,
     approval_scope: Option<String>,
     draft: Composer,
     transcript: Transcript,
@@ -385,7 +389,7 @@ pub struct App {
     mcp_health: Vec<Health>,
     #[cfg(not(target_family = "wasm"))]
     mcp_authentication: Option<(String, AuthAction)>,
-    local_effect: Option<LocalEffect>,
+    local_effects: VecDeque<LocalEffect>,
     options: Vec<SessionConfigOption>,
     commands: Vec<AgentCommand>,
     skills: Vec<Skill>,
@@ -454,6 +458,7 @@ impl App {
             prompted: false,
             preparing_switch: false,
             forking: false,
+            ending_current_session: false,
             approval_scope: None,
             draft: Composer::default(),
             transcript,
@@ -465,7 +470,7 @@ impl App {
             mcp_health: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             mcp_authentication: None,
-            local_effect: None,
+            local_effects: VecDeque::new(),
             options: Vec::new(),
             commands: Vec::new(),
             skills: Vec::new(),

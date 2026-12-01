@@ -340,47 +340,8 @@ impl App {
     }
 
     pub fn key(&mut self, key: Key) {
-        if self.agents_action_key(key) {
-            return;
-        }
-        if matches!(key, Key::Agents) {
-            if self.picker.as_ref().is_some_and(picker::Picker::is_agents) {
-                self.picker = None;
-            } else {
-                self.show_sessions();
-            }
-            return;
-        }
-        if self.picker.as_ref().is_some_and(picker::Picker::is_agents) {
-            self.picker_key(key);
-            return;
-        }
-        if self.mcp_consent.front().is_some() {
-            self.mcp_consent_key(key);
-            return;
-        }
-        if self.elicitations.front().is_some() {
-            self.elicitation_key(key);
-            return;
-        }
-
-        if !self.approvals.is_empty() {
-            self.approval_key(key);
-            return;
-        }
-        if self.providers.is_some() {
-            self.provider_key(key);
-            return;
-        }
-        if self.picker.is_some() {
-            self.picker_key(key);
-            return;
-        }
-        if self.btw.is_some() {
-            self.btw_key(key);
-            return;
-        }
-        if self.subagent_view_key(key) {
+        if self.overlay_key(key) {
+            self.flush_queue();
             return;
         }
 
@@ -422,7 +383,7 @@ impl App {
             Key::Delete => self.draft.delete(),
             Key::Left => self.draft.left(),
             Key::EditQueuedPrompt if self.draft.text().is_empty() && !self.queue.is_empty() => {
-                self.edit_queued_prompt();
+                self.edit_queued_prompt(true);
             }
             Key::EditQueuedPrompt => self.draft.left(),
             Key::Right => self.draft.right(),
@@ -465,6 +426,49 @@ impl App {
             Key::Escape | Key::Enter | Key::BackTab => {}
         }
         self.refresh_completion();
+    }
+
+    fn overlay_key(&mut self, key: Key) -> bool {
+        if self.agents_action_key(key) {
+            return true;
+        }
+        if matches!(key, Key::Agents) {
+            if self.picker.as_ref().is_some_and(picker::Picker::is_agents) {
+                self.picker = None;
+            } else {
+                self.show_sessions();
+            }
+            return true;
+        }
+        if self.picker.as_ref().is_some_and(picker::Picker::is_agents) {
+            self.picker_key(key);
+            return true;
+        }
+        if self.mcp_consent.front().is_some() {
+            self.mcp_consent_key(key);
+            return true;
+        }
+        if self.elicitations.front().is_some() {
+            self.elicitation_key(key);
+            return true;
+        }
+        if !self.approvals.is_empty() {
+            self.approval_key(key);
+            return true;
+        }
+        if self.providers.is_some() {
+            self.provider_key(key);
+            return true;
+        }
+        if self.picker.is_some() {
+            self.picker_key(key);
+            return true;
+        }
+        if self.btw.is_some() {
+            self.btw_key(key);
+            return true;
+        }
+        self.subagent_view_key(key)
     }
 
     fn approval_key(&mut self, key: Key) {
@@ -644,10 +648,10 @@ impl App {
                 {
                     let _ = respond.send(ElicitationReply::AcceptUrl);
                 }
-                self.local_effect = Some(LocalEffect::OpenUrl(url));
+                self.push_local_effect(LocalEffect::OpenUrl(url));
             }
             Outcome::CopyUrl(url) => {
-                self.local_effect = Some(LocalEffect::Copy(url));
+                self.push_local_effect(LocalEffect::Copy(url));
             }
         }
     }

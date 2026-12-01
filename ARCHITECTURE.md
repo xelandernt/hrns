@@ -253,10 +253,15 @@ Both frontends remember the session ID and workspace from the Ready event when
 the agent supports session loading.
 `Ctrl-R` edits nothing, so the draft survives; `/reconnect` is an ordinary
 command and therefore consumes the current draft line. The transcript and
-queued prompts survive a reconnect to the same session. The next `Ready`
+queued items survive a reconnect to the same session. The next `Ready`
 refreshes the session, workspace and agent capabilities after the client
-discards connection-scoped state, approvals and in-flight turns. The client
-sends queued prompts once the session is idle. Submitted prompts are tracked
+discards connection-scoped state, approvals and in-flight turns. The local
+queue holds both prompts (`QueuedEntry::Prompt`) and delayed slash commands
+(`QueuedEntry::Command`, including local commands, `/btw`, and nested `/queue`).
+Once the session is idle and no modal, picker, or async transition is active,
+the client drains the queue in FIFO order: non-blocking local commands run and
+draining continues, while turns, pending model/session changes, or interactive
+pickers pause draining until they finish or close. Submitted prompts are tracked
 by the server.
 
 The same supervisor replaces a live connection when the composer asks for a new
@@ -317,13 +322,15 @@ or scrolled viewport and shows a footer notice until the reader returns to the
 bottom or presses `Ctrl+End`.
 
 Composer completion reads the draft. A slash in the first character starts a
-command. Recognized names use the theme accent. Partial and unknown names stay
-in the composer on Enter, including when used as the first token after
-`/queue`. Slashes elsewhere in a message are literal. The first token offers
-local command completions, while a `$token` offers user-invocable skills from the agent's
-`hrns/skills` metadata. Suggestion labels pad to the widest row so descriptions
-start on one column. `Tab` accepts the selected row, Up and Down move the
-selection while it is open, and Escape dismisses it before cancelling a turn.
+command. Recognized names use the theme accent (or the agent-command color).
+Partial and unknown names stay in the composer on Enter, including after one or
+more `/queue` prefixes. Slashes elsewhere in a message are literal. Command
+completion, argument suggestions, input hints, and command highlighting also
+operate on the command after leading `/queue ` prefixes, while a `$token`
+offers user-invocable skills from the agent's `hrns/skills` metadata. Suggestion
+labels pad to the widest row so descriptions start on one column. `Tab` accepts
+the selected row, Up and Down move the selection while it is open, and Escape
+dismisses it before cancelling a turn.
 On local native connections, `@` at the start of the token under the cursor
 starts a file search in the active session workspace. A background walk indexes
 regular files, respects ignore rules, and skips hidden entries and symlinks.

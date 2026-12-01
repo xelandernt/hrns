@@ -261,7 +261,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 app.refresh_agents();
                 next_refresh = Instant::now() + Duration::from_secs(2);
             }
-            if let Some(effect) = app.take_local_effect() {
+            while let Some(effect) = app.take_local_effect() {
                 local_effect(
                     effect,
                     &mut app,
@@ -301,7 +301,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some(key) = translate(key) {
                         app.key(key);
-                        if let Some(effect) = app.take_local_effect() {
+                        while let Some(effect) = app.take_local_effect() {
                             local_effect(
                                 effect,
                                 &mut app,

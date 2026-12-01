@@ -151,7 +151,10 @@ impl App {
                 self.preparing_switch = false;
                 match result {
                     Ok(target) => self.connect_session(target),
-                    Err(error) => self.transcript.push(Role::Error, error),
+                    Err(error) => {
+                        self.transcript.push(Role::Error, error);
+                        self.flush_queue();
+                    }
                 }
             }
             #[cfg(not(target_family = "wasm"))]
@@ -212,6 +215,7 @@ impl App {
             }
             Event::Authenticated { method_id, result } => {
                 self.auth_completed(method_id, result);
+                self.flush_queue();
             }
             Event::Providers(result) => self.provider_list(result),
             Event::ProviderRoutes(result) => self.provider_routes(result),
@@ -219,29 +223,31 @@ impl App {
             Event::LoadingAttachment => self.attachment_reads += 1,
             Event::Attachment(attachment) => {
                 self.attachment_reads = self.attachment_reads.saturating_sub(1);
-                let attachment = match attachment {
-                    Ok(attachment) => attachment,
+                match attachment {
+                    Ok(attachment) => {
+                        let staged: usize = self.attachments.iter().map(|item| item.size).sum();
+                        if staged.saturating_add(attachment.size) > MAX_PROMPT_BYTES {
+                            self.transcript.push(
+                                Role::Error,
+                                "Attachments exceed the ACP prompt limit".into(),
+                            );
+                        } else if !self
+                            .attachments
+                            .iter()
+                            .any(|item| item.name == attachment.name)
+                        {
+                            self.command_status = Some(format!("Attached {}", attachment.name));
+                            self.attachments.push(*attachment);
+                        } else {
+                            self.command_status =
+                                Some(format!("{} is already attached", attachment.name));
+                        }
+                    }
                     Err(error) => {
                         self.transcript.push(Role::Error, error);
-                        return;
                     }
-                };
-                let staged: usize = self.attachments.iter().map(|item| item.size).sum();
-                if staged.saturating_add(attachment.size) > MAX_PROMPT_BYTES {
-                    self.transcript.push(
-                        Role::Error,
-                        "Attachments exceed the ACP prompt limit".into(),
-                    );
-                } else if !self
-                    .attachments
-                    .iter()
-                    .any(|item| item.name == attachment.name)
-                {
-                    self.command_status = Some(format!("Attached {}", attachment.name));
-                    self.attachments.push(*attachment);
-                } else {
-                    self.command_status = Some(format!("{} is already attached", attachment.name));
                 }
+                self.flush_queue();
             }
             Event::Plan(update) => {
                 if self.ready {
@@ -258,8 +264,10 @@ impl App {
                 self.command_status =
                     Some(format!("Closed session {id}; the agent keeps its history"));
                 if self.session.as_deref() == Some(&id) {
+                    self.ending_current_session = false;
                     self.new_session();
                 }
+                self.flush_queue();
             }
             Event::SessionDeleteResult { id, result } => self.session_delete_result(id, result),
             Event::SessionTitleResult { id, result } => self.session_title_result(id, result),
@@ -319,6 +327,7 @@ impl App {
                 self.trim_activity();
                 self.refresh_completion();
                 self.update_execution();
+                self.flush_queue();
             }
             Event::SessionForkFailed(error) => {
                 self.forking = false;
@@ -328,6 +337,7 @@ impl App {
                 }
                 self.transcript
                     .push(Role::Error, format!("Could not fork session: {error}"));
+                self.flush_queue();
             }
             Event::BtwChunk { request_id, text } => self.btw_chunk(request_id, text),
             Event::BtwNotice { request_id, notice } => self.btw_notice(request_id, notice),
@@ -377,6 +387,10 @@ impl App {
                     self.transcript.cancel_replay();
                 }
                 self.transcript.push(Role::Error, text);
+                if self.ending_current_session {
+                    self.ending_current_session = false;
+                    self.flush_queue();
+                }
             }
             Event::End {
                 interrupted,
@@ -407,6 +421,7 @@ impl App {
                 self.approval_preference = None;
                 self.preparing_switch = false;
                 self.forking = false;
+                self.ending_current_session = false;
                 self.model_change_pending = false;
                 self.open_agents_after_delete = None;
                 self.agents_delete_interrupted();
@@ -465,6 +480,7 @@ impl App {
                 }
                 self.features = super::AgentFeatures::default();
                 self.forking = false;
+                self.ending_current_session = false;
                 self.approval_scope = None;
                 self.session_inputs.clear();
                 self.session_details.clear();
@@ -483,6 +499,7 @@ impl App {
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
                 self.forking = false;
+                self.ending_current_session = false;
                 self.model_change_pending = false;
                 self.open_agents_after_delete = None;
                 self.ready = false;
@@ -586,6 +603,7 @@ impl App {
                 {
                     let _ = respond.send(crate::elicitation::ElicitationReply::AcceptUrl);
                 }
+                self.flush_queue();
             }
         }
     }
