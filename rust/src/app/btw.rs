@@ -311,6 +311,8 @@ impl App {
             }
             Key::HistoryUp | Key::Text('k') => modal.transcript.scroll(-1),
             Key::HistoryDown | Key::Text('j') => modal.transcript.scroll(1),
+            Key::TranscriptScrollUp => modal.transcript.scroll(-3),
+            Key::TranscriptScrollDown => modal.transcript.scroll(3),
             Key::ScrollUp => modal.transcript.scroll_page(false),
             Key::ScrollDown => modal.transcript.scroll_page(true),
             Key::Home | Key::Text('g') => modal.transcript.scroll_to(0),

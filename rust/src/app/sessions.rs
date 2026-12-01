@@ -404,17 +404,16 @@ impl App {
 
     pub(super) fn close_plan(&mut self) {
         self.plan_panel.close();
-        if matches!(
-            self.viewport.scroll_drag,
-            Some(super::ScrollDrag::Plan(_) | super::ScrollDrag::PlanResize { .. })
-        ) {
-            self.viewport.scroll_drag = None;
-        }
+        self.clear_plan_drag();
     }
 
     pub(super) fn reset_plans(&mut self) {
         self.plans.clear();
         self.plan_panel.reset();
+        self.clear_plan_drag();
+    }
+
+    fn clear_plan_drag(&mut self) {
         if matches!(
             self.viewport.scroll_drag,
             Some(super::ScrollDrag::Plan(_) | super::ScrollDrag::PlanResize { .. })
@@ -438,7 +437,7 @@ impl App {
         }
         if self.plans.is_empty() {
             self.plan_panel.auto_opened = false;
-            if !self.plan_panel.focused {
+            if !self.plan_panel.manual_open {
                 self.close_plan();
             }
         }
@@ -449,7 +448,7 @@ impl App {
             self.close_plan();
         } else {
             self.plan_panel.open = true;
-            self.plan_panel.focused = true;
+            self.plan_panel.manual_open = true;
             self.plan_panel.following = false;
             self.plan_panel.scroll = 0;
         }

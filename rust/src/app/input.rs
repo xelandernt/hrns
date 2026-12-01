@@ -391,22 +391,21 @@ impl App {
             Key::End => self.draft.end(),
             Key::HistoryUp => self.draft.recall(true),
             Key::HistoryDown => self.draft.recall(false),
-            Key::ScrollUp if self.plan_panel.focused => {
+            Key::ScrollUp if self.plan_panel.open => {
                 self.plan_panel.scroll_by(-3);
             }
-            Key::ScrollDown if self.plan_panel.focused => {
+            Key::ScrollDown if self.plan_panel.open => {
                 self.plan_panel.scroll_by(3);
             }
-            Key::Escape if self.plan_panel.focused => {
-                self.close_plan();
-            }
+            Key::ScrollUp => self.transcript.scroll_page(false),
+            Key::ScrollDown => self.transcript.scroll_page(true),
+            Key::TranscriptScrollUp => self.transcript.scroll(-3),
+            Key::TranscriptScrollDown => self.transcript.scroll(3),
             Key::Escape
                 if !self.transcript.following() && self.turns == 0 && !self.remote_busy() =>
             {
                 self.transcript.follow()
             }
-            Key::ScrollUp => self.transcript.scroll_page(false),
-            Key::ScrollDown => self.transcript.scroll_page(true),
             Key::PreviousPrompt => self.transcript.jump_prompt(false),
             Key::NextPrompt => self.transcript.jump_prompt(true),
             Key::LatestOutput => self.transcript.follow(),

@@ -181,7 +181,8 @@ The composer offers four live completion triggers:
 | ++ctrl+r++ | Reconnect after a dropped connection |
 | ++shift+left++ | Pull the last locally queued follow-up back into an empty composer |
 | ++esc++ | Close a picker/overlay, return from a subagent view, or cancel the active turn |
-| ++page-up++ / ++page-down++ / Wheel | Scroll the transcript |
+| ++shift+up++ / ++shift+down++ / Wheel | Scroll the transcript |
+| ++page-up++ / ++page-down++ | Scroll the plan panel (or the transcript when closed) |
 
 ## Local daemon lifecycle
 

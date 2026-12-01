@@ -402,8 +402,11 @@ notifications populate the Plan panel. Plans are tracked by `planId`, displaying
 the most recently updated non-empty plan with completion counts, item status and
 priority for checklists or formatted Markdown (with `path` in the header when set)
 for Markdown plans. The first non-empty plan update for a session opens the Plan
-panel, and removing all plans closes it unless focused. `/plan` focuses it for
-scrolling, and narrow layouts render it as a drawer.
+panel, and removing all plans closes it unless manually opened via `/plan`.
+`/plan` toggles the panel open or closed (`Esc` never closes it), and narrow
+layouts render it as a drawer. Whenever the Plan panel is open, its footer shows
+`PgUp/PgDn scroll · /plan toggle`; `PgUp`/`PgDn` scroll the plan (falling back
+to the transcript when closed) while `Shift+↑`/`Shift+↓` scroll the transcript.
 
 Form elicitation uses a question dock with a tab per field and a confirmation
 view for multiple questions. Harness choice fields and their `_text` companions

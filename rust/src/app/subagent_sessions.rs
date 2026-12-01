@@ -516,12 +516,12 @@ impl App {
                     child.transcript.scroll_page(true);
                 }
             }
-            Key::HistoryUp => {
+            Key::HistoryUp | Key::TranscriptScrollUp => {
                 if let Some(child) = self.child_sessions.active_view_mut() {
                     child.transcript.scroll(-3);
                 }
             }
-            Key::HistoryDown => {
+            Key::HistoryDown | Key::TranscriptScrollDown => {
                 if let Some(child) = self.child_sessions.active_view_mut() {
                     child.transcript.scroll(3);
                 }

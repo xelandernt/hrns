@@ -96,6 +96,8 @@ pub enum Key {
     HistoryDown,
     ScrollUp,
     ScrollDown,
+    TranscriptScrollUp,
+    TranscriptScrollDown,
     PreviousPrompt,
     NextPrompt,
     LatestOutput,

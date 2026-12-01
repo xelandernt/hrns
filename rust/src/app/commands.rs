@@ -69,7 +69,8 @@ impl App {
                     "Ctrl+G  Open the Agents view".to_owned(),
                     "Click a header  Toggle actions, reasoning or tool output".to_owned(),
                     "Ctrl+O  Toggle all tool output".to_owned(),
-                    "Wheel / PgUp / PgDn  Scroll the transcript".to_owned(),
+                    "Wheel / Shift+↑ / Shift+↓  Scroll the transcript".to_owned(),
+                    "PgUp / PgDn  Scroll the plan (or transcript when closed)".to_owned(),
                     "Esc  Close a picker or cancel the turn".to_owned(),
                 ];
                 if !self.commands.is_empty() {

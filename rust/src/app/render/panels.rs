@@ -438,7 +438,6 @@ impl App {
             Rect::new(hit_x, area.y, hit_width, area.height)
         });
         self.plan_panel.scroll_bar = None;
-        let focused = self.plan_panel.focused;
         let resizing = self.plan_panel.resize_hover
             || matches!(
                 self.viewport.scroll_drag,
@@ -468,45 +467,17 @@ impl App {
             self.plan_panel.max_scroll = 0;
             return;
         }
+        let show_hint = inner.height >= 3;
         let [summary, entries, hint] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(u16::from(focused)),
+            Constraint::Length(u16::from(show_hint)),
         ])
         .areas(inner);
 
-        let revision = self.plans.revision();
-        let stale = self.plan_panel.cache.as_ref().is_none_or(|cache| {
-            cache.revision != revision
-                || cache.width != entries.width
-                || cache.height != entries.height
-                || cache.is_light != palette.is_light
-        });
-        if stale {
-            let viewport = usize::from(entries.height);
-            let (summary_text, mut rows, mut active_span) = if entries.width > 0 {
-                plan_rows(self.plans.active(), usize::from(entries.width), palette)
-            } else {
-                (plan_summary(self.plans.active()), Vec::new(), None)
-            };
-            let needs_bar = rows.len() > viewport && entries.width >= 3 && entries.height > 0;
-            if needs_bar {
-                let (_, narrowed_rows, narrowed_active) =
-                    plan_rows(self.plans.active(), usize::from(entries.width - 1), palette);
-                rows = narrowed_rows;
-                active_span = narrowed_active;
-            }
-            self.plan_panel.cache = Some(PlanRenderCache {
-                revision,
-                width: entries.width,
-                height: entries.height,
-                is_light: palette.is_light,
-                needs_bar,
-                summary: summary_text,
-                rows,
-                active_span,
-            });
-        }
+        let viewport = usize::from(entries.height);
+        self.refresh_plan_cache(entries.width, entries.height, palette);
+        self.plan_panel.sync_scroll(viewport);
 
         let Some(cache) = self.plan_panel.cache.as_ref() else {
             return;
@@ -516,28 +487,9 @@ impl App {
             summary,
         );
 
-        let viewport = usize::from(entries.height);
         let total = cache.rows.len();
-        let max_scroll = total.saturating_sub(viewport);
-        self.plan_panel.max_scroll = max_scroll;
-        if self.plan_panel.following
-            && let Some((active_start, active_end)) = cache.active_span
-            && viewport > 0
-        {
-            if active_start < self.plan_panel.scroll {
-                self.plan_panel.scroll = active_start;
-            } else if active_end > self.plan_panel.scroll + viewport {
-                let target = if active_end - active_start >= viewport {
-                    active_start
-                } else {
-                    active_end.saturating_sub(viewport)
-                };
-                self.plan_panel.scroll = target;
-            }
-        }
-        self.plan_panel.scroll = self.plan_panel.scroll.min(max_scroll);
-
-        let text_area = if cache.needs_bar {
+        let needs_bar = cache.needs_bar;
+        let text_area = if needs_bar {
             Rect::new(entries.x, entries.y, entries.width - 1, entries.height)
         } else {
             entries
@@ -549,7 +501,7 @@ impl App {
             .collect();
         frame.render_widget(Paragraph::new(visible), text_area);
 
-        if cache.needs_bar && total > viewport {
+        if needs_bar && total > viewport {
             let bar = Rect::new(text_area.right(), entries.y, 1, entries.height);
             // Include the right border column in the hit target so the thumb is easy to grab.
             let hit_width = area.right().saturating_sub(bar.x).clamp(1, 2);
@@ -567,12 +519,48 @@ impl App {
             );
         }
 
-        if focused {
+        if show_hint {
             frame.render_widget(
-                Paragraph::new("PgUp/PgDn scroll · Esc close").fg(palette.muted),
+                Paragraph::new("PgUp/PgDn scroll · /plan toggle").fg(palette.muted),
                 hint,
             );
         }
+    }
+
+    fn refresh_plan_cache(&mut self, width: u16, height: u16, palette: &Palette) {
+        let revision = self.plans.revision();
+        let fresh = self.plan_panel.cache.as_ref().is_some_and(|cache| {
+            cache.revision == revision
+                && cache.width == width
+                && cache.height == height
+                && cache.is_light == palette.is_light
+        });
+        if fresh {
+            return;
+        }
+        let viewport = usize::from(height);
+        let (summary, mut rows, mut active_span) = if width > 0 {
+            plan_rows(self.plans.active(), usize::from(width), palette)
+        } else {
+            (plan_summary(self.plans.active()), Vec::new(), None)
+        };
+        let needs_bar = rows.len() > viewport && width >= 3 && height > 0;
+        if needs_bar {
+            let (_, narrowed_rows, narrowed_active) =
+                plan_rows(self.plans.active(), usize::from(width - 1), palette);
+            rows = narrowed_rows;
+            active_span = narrowed_active;
+        }
+        self.plan_panel.cache = Some(PlanRenderCache {
+            revision,
+            width,
+            height,
+            is_light: palette.is_light,
+            needs_bar,
+            summary,
+            rows,
+            active_span,
+        });
     }
 
     pub(super) fn draw_sidebar(

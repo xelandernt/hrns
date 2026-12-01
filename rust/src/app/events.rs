@@ -103,7 +103,7 @@ impl App {
                 for update in replay_plans {
                     self.update_plan(update);
                 }
-                if loaded && self.plans.is_empty() && !self.plan_panel.focused {
+                if loaded && self.plans.is_empty() && !self.plan_panel.manual_open {
                     self.close_plan();
                     self.plan_panel.auto_opened = false;
                 }

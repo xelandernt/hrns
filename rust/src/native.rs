@@ -37,9 +37,15 @@ const HELP: &str =
        With no transport option, starts the built-in hrns agent.";
 
 /// Motion reporting needs SGR coordinates; RXVT encoding is deprecated and some terminals report
-/// motion in it badly, so it is cleared after the capture modes are set. Windows consoles use the
-/// platform mouse API instead of these sequences.
-const MOUSE_ENCODING: &str = if cfg!(windows) { "" } else { "\x1b[?1015l" };
+/// motion in it badly, so it is cleared after the capture modes are set. Re-asserting SGR (`1006h`)
+/// afterward is necessary for terminals like macOS Terminal.app that store mouse coordinate format as
+/// a single enum and reset it to legacy X10 (breaking clicks/scroll past column 95) when `?1015l` is
+/// processed. Windows consoles use the platform mouse API instead of these sequences.
+const MOUSE_ENCODING: &str = if cfg!(windows) {
+    ""
+} else {
+    "\x1b[?1015l\x1b[?1006h"
+};
 
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
@@ -912,6 +918,8 @@ fn translate(key: KeyEvent) -> Option<Key> {
         KeyCode::End => Some(Key::End),
         KeyCode::Up if key.modifiers == KeyModifiers::ALT => Some(Key::PreviousPrompt),
         KeyCode::Down if key.modifiers == KeyModifiers::ALT => Some(Key::NextPrompt),
+        KeyCode::Up if key.modifiers == KeyModifiers::SHIFT => Some(Key::TranscriptScrollUp),
+        KeyCode::Down if key.modifiers == KeyModifiers::SHIFT => Some(Key::TranscriptScrollDown),
         KeyCode::Up => Some(Key::HistoryUp),
         KeyCode::Down => Some(Key::HistoryDown),
         KeyCode::PageUp => Some(Key::ScrollUp),

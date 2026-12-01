@@ -76,7 +76,7 @@ pub(super) struct PlanRenderCache {
 pub(super) struct PlanPanel {
     pub(super) open: bool,
     pub(super) auto_opened: bool,
-    pub(super) focused: bool,
+    pub(super) manual_open: bool,
     pub(super) following: bool,
     pub(super) scroll: usize,
     pub(super) max_scroll: usize,
@@ -94,7 +94,7 @@ impl Default for PlanPanel {
         Self {
             open: false,
             auto_opened: false,
-            focused: false,
+            manual_open: false,
             following: true,
             scroll: 0,
             max_scroll: 0,
@@ -116,7 +116,7 @@ impl PlanPanel {
 
     pub(super) fn close(&mut self) {
         self.open = false;
-        self.focused = false;
+        self.manual_open = false;
         self.clear_geometry();
     }
 
@@ -144,5 +144,30 @@ impl PlanPanel {
     pub(super) fn scroll_to(&mut self, top: usize) {
         self.following = false;
         self.scroll = top.min(self.max_scroll);
+    }
+
+    pub(super) fn sync_scroll(&mut self, viewport: usize) {
+        let Some(cache) = self.cache.as_ref() else {
+            self.max_scroll = 0;
+            self.scroll = 0;
+            return;
+        };
+        let max_scroll = cache.rows.len().saturating_sub(viewport);
+        self.max_scroll = max_scroll;
+        if self.following
+            && let Some((active_start, active_end)) = cache.active_span
+            && viewport > 0
+        {
+            if active_start < self.scroll {
+                self.scroll = active_start;
+            } else if active_end > self.scroll + viewport {
+                self.scroll = if active_end - active_start >= viewport {
+                    active_start
+                } else {
+                    active_end.saturating_sub(viewport)
+                };
+            }
+        }
+        self.scroll = self.scroll.min(max_scroll);
     }
 }

@@ -721,6 +721,8 @@ fn translate(event: &KeyboardEvent) -> Option<Key> {
         "ArrowRight" => Some(Key::Right),
         "Home" => Some(Key::Home),
         "End" => Some(Key::End),
+        "ArrowUp" if event.shift_key() => Some(Key::TranscriptScrollUp),
+        "ArrowDown" if event.shift_key() => Some(Key::TranscriptScrollDown),
         "ArrowUp" => Some(Key::HistoryUp),
         "ArrowDown" => Some(Key::HistoryDown),
         "PageUp" => Some(Key::ScrollUp),
