@@ -160,7 +160,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         try:
             response_options = session.config_options()
             meta = await session.session_meta()
-            await self._attach(session, mcp_servers)
+            await self._attach(session, mcp_servers, replay=False)
             return schema.NewSessionResponse(
                 session_id=session.session_id,
                 config_options=response_options,

@@ -102,6 +102,11 @@ impl SessionRunner<'_> {
         child_session_id: String,
         dispatch: Dispatch,
     ) -> Result<(), Error> {
+        // An update for the active session can arrive on the wire before the client learns
+        // the new session id from `session/new` or `session/fork`; route it to the parent.
+        if child_session_id == self.session.session_id().0.as_ref() {
+            return self.dispatch_session_message(dispatch).await;
+        }
         MatchDispatch::new(dispatch)
             .if_notification(async |notification: SessionNotification| {
                 let tools = self

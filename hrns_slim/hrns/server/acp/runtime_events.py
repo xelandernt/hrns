@@ -67,11 +67,19 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
     ) -> None:
         self._runtime = runtime
         self._tool_presenter = tool_presenter
-        #: The last usage gauge sent, so a turn that changes nothing does not repeat it.
+        #: The last usage gauge sent to the current attachment, so a turn that changes
+        #: nothing does not repeat it.
         self._usage_update: schema.UsageUpdate | None = None
+        #: The most recent post-compaction token estimate, cleared once a real response lands
+        #: or the model changes.
+        self._compacted_tokens: int | None = None
 
     def reset_usage_cache(self) -> None:
         self._usage_update = None
+
+    def clear_usage_estimate(self) -> None:
+        self._usage_update = None
+        self._compacted_tokens = None
 
     def tool_call_fields(
         self, call: ToolCallPart, cwd: str, *, default_kind: schema.ToolKind | None
@@ -97,6 +105,41 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
             )
             await self._runtime.send_update(turn, update)
 
+    def _resolve_context_window(self, state: SessionState[AgentDepsT]) -> int | None:
+        resolved = self._runtime.config.resolve_run_model(state)
+        model = resolved.model if resolved is not None else self._runtime.agent.model
+        size = _context_window(model)
+        if size is None and model is not None:
+            size = resolve_context_window(model)
+        return size
+
+    def _build_usage_update(
+        self,
+        state: SessionState[AgentDepsT],
+        *,
+        used_tokens: int | None,
+        spent: Decimal | None = None,
+        allow_zero_context: bool = False,
+    ) -> schema.UsageUpdate | None:
+        size = self._resolve_context_window(state)
+        total = state.cost if spent is None else spent
+        amount = float(total) if total is not None else None
+        has_context = (
+            size is not None
+            and used_tokens is not None
+            and (used_tokens >= 0 if allow_zero_context else used_tokens > 0)
+        )
+        if not has_context and amount is None:
+            return None
+        return schema.UsageUpdate(
+            used=used_tokens if has_context and used_tokens is not None else 0,
+            size=size if has_context and size is not None else 0,
+            cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
+        )
+
+    def record_usage_sent(self, update: schema.UsageUpdate) -> None:
+        self._usage_update = update
+
     async def emit_context_usage_estimate(
         self,
         state: SessionState[AgentDepsT],
@@ -105,24 +148,39 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         spent: Decimal | None = None,
     ) -> None:
         """Publish an estimated context-usage gauge immediately after compaction."""
-        resolved = self._runtime.config.resolve_run_model(state)
-        model = resolved.model if resolved is not None else self._runtime.agent.model
-        size = _context_window(model)
-        if size is None and model is not None:
-            size = resolve_context_window(model)
-        total = state.cost if spent is None else spent
-        amount = float(total) if total is not None else None
-        if size is None:
-            return
-        update = schema.UsageUpdate(
-            used=max(used_tokens, 0),
-            size=size,
-            cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
+        clamped = max(used_tokens, 0)
+        self._compacted_tokens = clamped
+        update = self._build_usage_update(
+            state,
+            used_tokens=clamped,
+            spent=spent,
+            allow_zero_context=True,
         )
-        if update == self._usage_update:
+        if update is None or update.size <= 0 or update == self._usage_update:
             return
         self._usage_update = update
         await self._runtime.deliver_update(update)
+
+    def current_usage_update(
+        self,
+        state: SessionState[AgentDepsT],
+    ) -> schema.UsageUpdate | None:
+        """Build the current context-usage and cost gauge for replay on attach/load."""
+        if self._usage_update is not None:
+            return self._usage_update
+        if self._compacted_tokens is not None:
+            update = self._build_usage_update(
+                state,
+                used_tokens=self._compacted_tokens,
+                allow_zero_context=True,
+            )
+            if update is not None and update.size > 0:
+                return update
+        response = _last_response(state.history)
+        return self._build_usage_update(
+            state,
+            used_tokens=_context_tokens(response) if response is not None else None,
+        )
 
     async def emit_usage(
         self,
@@ -140,22 +198,13 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         """
         if response is None:
             return
-        resolved = self._runtime.config.resolve_run_model(state)
-        model = resolved.model if resolved is not None else self._runtime.agent.model
-        size = _context_window(model)
-        if size is None and model is not None:
-            size = resolve_context_window(model)
-        used = _context_tokens(response)
-        total = state.cost if spent is None else spent
-        amount = float(total) if total is not None else None
-        if (size is None or used <= 0) and amount is None:
-            return
-        update = schema.UsageUpdate(
-            used=used if size is not None and used > 0 else 0,
-            size=size if size is not None and used > 0 else 0,
-            cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
+        self._compacted_tokens = None
+        update = self._build_usage_update(
+            state,
+            used_tokens=_context_tokens(response),
+            spent=spent,
         )
-        if update == self._usage_update:
+        if update is None or update == self._usage_update:
             return
         self._usage_update = update
         await self._runtime.deliver_update(update)

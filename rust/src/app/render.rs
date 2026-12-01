@@ -65,7 +65,11 @@ impl App {
                 .areas(body);
         let floating_plan = !in_subagent_view && self.plan_panel.open && sidebar.width == 0;
         if floating_plan {
-            let width = (main_area.width / 2).max(36).min(main_area.width);
+            let width = if self.preferences.sidebar_width > 0 {
+                self.preferences.sidebar_width(main_area.width)
+            } else {
+                (main_area.width / 2).max(36).min(main_area.width)
+            };
             sidebar = Rect::new(
                 main_area.right() - width,
                 main_area.y,
@@ -189,6 +193,12 @@ impl App {
 
         if in_subagent_view {
             self.plan_panel.clear_geometry();
+            if matches!(
+                self.viewport.scroll_drag,
+                Some(ScrollDrag::Plan(_) | ScrollDrag::PlanResize { .. })
+            ) {
+                self.viewport.scroll_drag = None;
+            }
             self.draw_subagent_view(frame, transcript, &palette, animation_tick);
         } else {
             let mut transcript = transcript.inner(gutter);
@@ -473,6 +483,7 @@ impl App {
                 } else {
                     sidebar
                 };
+                self.plan_panel.frame_width = area.width;
                 self.draw_plan(frame, plan_area, &palette);
             } else {
                 self.plan_panel.clear_geometry();

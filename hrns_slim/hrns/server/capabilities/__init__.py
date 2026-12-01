@@ -25,7 +25,6 @@ from .compaction import (
     CompactionMode,
     CompactionStarted,
     CompactionSummaryChunkEvent,
-    default_file_read_key,
 )
 from .plan import Plan, PlanItem, PlanStore, PlanUpdated, bind_plan_store
 from .skills import SkillInfo, Skills, bind_invoked_skills, find_skills
@@ -84,7 +83,6 @@ __all__ = [
     "bind_subagent_event_handler",
     "bind_subagent_lifecycle",
     "bind_subagent_model_context",
-    "default_file_read_key",
     "find_skills",
     "find_slash_commands",
     "find_subagents",

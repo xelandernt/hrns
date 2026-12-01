@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from acp import schema
@@ -53,6 +54,8 @@ class StoredSession:
     skills: tuple[str, ...] = ()
     #: Explicit user-set session title, taking precedence over ``title_from_updates``.
     title: str | None = None
+    #: Cumulative session spend in USD across committed turns, if priced.
+    cost: Decimal | None = None
 
 
 class SessionStoreError(RuntimeError):

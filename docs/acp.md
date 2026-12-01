@@ -176,8 +176,8 @@ complete the turn directly (`CommandHandled`), rewrite it into a prompt
 (`CommandPrompt`), or fall through.
 
 The built-in `hrns` agent includes the reusable `Compaction` capability, which runs
-automatic `TieredCompaction` during turns and advertises `/compact [focus]` for
-unconditional `SummarizingCompaction`. When the client advertises
+`SummarizingCompaction` both automatically during turns and manually via `/compact [focus]`,
+retaining the same recent message tail in both modes. When the client advertises
 `clientCapabilities.session.compaction`, compaction streams `compaction_update` and
 `compaction_summary_chunk` updates and updates the `UsageUpdate` context gauge; clients
 without `session.compaction` receive a plain-text agent message fallback.

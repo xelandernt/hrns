@@ -537,7 +537,7 @@ class SessionConfigController(Generic[AgentDepsT, OutputDataT]):
             except ValueError as exc:
                 raise acp.RequestError(-32602, str(exc), {"config_id": config_id}) from exc
             state.setting_selections = candidate
-        self._runtime.events.reset_usage_cache()
+        self._runtime.events.clear_usage_estimate()
         await self._runtime.persist(state)
         options = self.config_options(state)
         return schema.SetSessionConfigOptionResponse(config_options=options or [])

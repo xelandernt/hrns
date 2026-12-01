@@ -422,17 +422,32 @@ impl App {
 
     pub(super) fn draw_plan(&mut self, frame: &mut Frame, area: Rect, palette: &Palette) {
         self.plan_panel.area = area;
+        self.plan_panel.resize_area = (area.width >= 2 && area.height > 0).then(|| {
+            let hit_x = area.x.saturating_sub(1);
+            let hit_width = area.x.saturating_sub(hit_x) + 1;
+            Rect::new(hit_x, area.y, hit_width, area.height)
+        });
         self.plan_panel.scroll_bar = None;
         let focused = self.plan_panel.focused;
+        let resizing = self.plan_panel.resize_hover
+            || matches!(
+                self.viewport.scroll_drag,
+                Some(ScrollDrag::PlanResize { .. })
+            );
         let active_count = self.plans.non_empty_count();
         let title = if active_count > 1 {
             format!(" Plan ({active_count}) ")
         } else {
             " Plan ".into()
         };
+        let border_style = if resizing {
+            Style::default().fg(palette.foreground).bold()
+        } else {
+            Style::default().fg(palette.accent)
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(palette.accent))
+            .border_style(border_style)
             .style(Style::default().bg(palette.panel))
             .title(title)
             .title_style(Style::default().fg(palette.accent).bold());

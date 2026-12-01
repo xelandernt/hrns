@@ -8,7 +8,7 @@ approval handling.
 | --- | --- | --- |
 | [Coder](#coder) | `hrns.server.capabilities.Coder` | File tools, shell commands, delegation, and context management |
 | [ApplyChanges](#apply_changes) | `hrns.server.capabilities.changes.ApplyChanges` | Batched file writes and edits; included in `Coder` |
-| [Compaction](#compaction) | `hrns.server.capabilities.Compaction` | Automatic tiered compaction and manual `/compact [focus]` over ACP |
+| [Compaction](#compaction) | `hrns.server.capabilities.Compaction` | Automatic and manual `/compact [focus]` summarizing compaction over ACP |
 | [SlashCommands](#slash-commands) | `hrns.server.capabilities.SlashCommands` | Declare capability-owned ACP slash commands (`available_commands_update`) |
 | [Plan](#plan) | `hrns.server.capabilities.Plan` | Ordered plans and `PlanUpdated` events |
 | [Skills](#skills) | `hrns.server.capabilities.Skills` | Skill discovery, a host catalog, and `$name` invocation |
@@ -300,10 +300,9 @@ tool approval to the surrounding deployment.
 ## Compaction
 
 `Compaction` wraps [`pydantic_ai_harness.compaction`](https://pydantic.dev/docs/ai/harness/compaction/)
-to provide both automatic in-run context compaction (`TieredCompaction`:
-`DeduplicateFileReads` → `ClearToolResults` → `SummarizingCompaction`) and an
-ACP-advertised `/compact [focus]` slash command that runs unconditional
-`SummarizingCompaction` via `compact_now`.
+to provide both automatic in-run context compaction and an ACP-advertised
+`/compact [focus]` slash command using the same `SummarizingCompaction`
+strategy and recent-message retention.
 
 ```python
 from hrns.server.capabilities import Compaction

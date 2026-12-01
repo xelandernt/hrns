@@ -108,16 +108,24 @@ impl App {
                 .plan_panel
                 .scroll_bar
                 .is_some_and(|bar| bar.area.contains(position));
+        let over_plan_resize = !modal_active
+            && !in_subagent
+            && !over_plan_bar
+            && self
+                .plan_panel
+                .resize_area
+                .is_some_and(|area| area.contains(position));
         let over_follow = !modal_active
             && !in_subagent
             && self
                 .viewport
                 .follow_area
                 .is_some_and(|area| area.contains(position));
-        if (over_bar, over_plan_bar, over_follow)
+        if (over_bar, over_plan_bar, over_plan_resize, over_follow)
             == (
                 self.viewport.bar_hover,
                 self.plan_panel.bar_hover,
+                self.plan_panel.resize_hover,
                 self.viewport.follow_hover,
             )
         {
@@ -125,6 +133,7 @@ impl App {
         }
         self.viewport.bar_hover = over_bar;
         self.plan_panel.bar_hover = over_plan_bar;
+        self.plan_panel.resize_hover = over_plan_resize;
         self.viewport.follow_hover = over_follow;
         true
     }
@@ -167,6 +176,18 @@ impl App {
                 self.plan_panel.scroll_to(top);
             }
             self.viewport.scroll_drag = Some(ScrollDrag::Plan(grab));
+            return true;
+        }
+        if self
+            .plan_panel
+            .resize_area
+            .is_some_and(|area| area.contains(position))
+            && self.plan_panel.frame_width > 0
+        {
+            self.viewport.scroll_drag = Some(ScrollDrag::PlanResize {
+                frame_width: self.plan_panel.frame_width,
+                initial_width: self.preferences.sidebar_width,
+            });
             return true;
         }
         if self
@@ -233,11 +254,27 @@ impl App {
                 self.plan_panel.scroll_to(top);
                 true
             }
+            ScrollDrag::PlanResize { frame_width, .. } => {
+                let desired = frame_width.saturating_sub(position.x).max(1);
+                let clamped =
+                    crate::preferences::Preferences::clamp_sidebar_width(desired, frame_width);
+                if self.preferences.sidebar_width == clamped {
+                    return false;
+                }
+                self.preferences.sidebar_width = clamped;
+                true
+            }
         }
     }
 
     pub fn pointer_up(&mut self, position: Position) -> bool {
-        let mut changed = self.viewport.scroll_drag.take().is_some();
+        let drag = self.viewport.scroll_drag.take();
+        if let Some(ScrollDrag::PlanResize { initial_width, .. }) = drag
+            && self.preferences.sidebar_width != initial_width
+        {
+            self.save_preferences();
+        }
+        let mut changed = drag.is_some();
         if std::mem::take(&mut self.viewport.follow_pressed)
             && self
                 .viewport

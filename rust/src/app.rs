@@ -175,6 +175,10 @@ struct ScrollBar {
 enum ScrollDrag {
     Transcript(u16),
     Plan(u16),
+    PlanResize {
+        frame_width: u16,
+        initial_width: u16,
+    },
 }
 
 pub struct PendingElicitation {
@@ -267,7 +271,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/settings", "Show or set terminal settings"),
     ("/theme", "Show or select a theme"),
     ("/mcp", "Show MCP server health"),
-    ("/plan", "Show the current plan"),
+    ("/plan", "Show or close the current plan"),
     ("/find", "Find transcript text"),
     ("/copy", "Copy the latest reply"),
     ("/export", "Export the conversation as Markdown"),
@@ -363,6 +367,7 @@ pub struct App {
     attachment_reads: usize,
     features: AgentFeatures,
     session_inputs: HashMap<String, SessionInput>,
+    session_details: HashMap<String, bool>,
     auth_methods: Vec<AuthMethod>,
     loaded: bool,
     /// The current session produced a user turn, so quitting keeps it.
@@ -442,6 +447,7 @@ impl App {
             attachment_reads: 0,
             features: AgentFeatures::default(),
             session_inputs: HashMap::new(),
+            session_details: HashMap::new(),
             auth_methods: Vec::new(),
             loaded: false,
             prompted: false,

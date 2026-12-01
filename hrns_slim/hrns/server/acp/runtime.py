@@ -267,6 +267,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             plan=PlanStore(items=stored.plan),
             invoked_skills=set(stored.skills),
             title=stored.title,
+            cost=stored.cost,
         )
         self._title = self.state.title or title_from_updates(self.state.transcript)
         model_changed = self.config.reconcile_model(self.state)
@@ -292,6 +293,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             plan=state.plan.items,
             skills=tuple(sorted(state.invoked_skills)),
             title=state.title,
+            cost=state.cost,
         )
 
     def snapshot(self) -> StoredSession:

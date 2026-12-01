@@ -365,6 +365,7 @@ impl App {
             return;
         }
         self.session_inputs.remove(&id);
+        self.session_details.remove(&id);
         self.command_status = Some(format!("Deleted session {id}"));
         let active = self.session.as_deref() == Some(&id);
         self.agents_delete_completed(&id, active);
@@ -375,7 +376,10 @@ impl App {
 
     pub(super) fn close_plan(&mut self) {
         self.plan_panel.close();
-        if matches!(self.viewport.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
+        if matches!(
+            self.viewport.scroll_drag,
+            Some(super::ScrollDrag::Plan(_) | super::ScrollDrag::PlanResize { .. })
+        ) {
             self.viewport.scroll_drag = None;
         }
     }
@@ -383,7 +387,10 @@ impl App {
     pub(super) fn reset_plans(&mut self) {
         self.plans.clear();
         self.plan_panel.reset();
-        if matches!(self.viewport.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
+        if matches!(
+            self.viewport.scroll_drag,
+            Some(super::ScrollDrag::Plan(_) | super::ScrollDrag::PlanResize { .. })
+        ) {
             self.viewport.scroll_drag = None;
         }
     }
@@ -409,11 +416,15 @@ impl App {
         }
     }
 
-    pub(super) fn show_plan(&mut self) {
-        self.plan_panel.open = true;
-        self.plan_panel.focused = true;
-        self.plan_panel.following = false;
-        self.plan_panel.scroll = 0;
+    pub(super) fn toggle_plan(&mut self) {
+        if self.plan_panel.open {
+            self.close_plan();
+        } else {
+            self.plan_panel.open = true;
+            self.plan_panel.focused = true;
+            self.plan_panel.following = false;
+            self.plan_panel.scroll = 0;
+        }
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -576,7 +587,9 @@ impl App {
             != options::selected_model(&self.options).map(|choice| &choice.value);
         let model_config_changed = options::model_config_snapshot(&options)
             != options::model_config_snapshot(&self.options);
-        if model_changed || model_config_changed {
+        // Only clear context usage on live option changes; during session load,
+        // `Options` arrives right after replayed `UsageUpdate` and before `Ready`.
+        if self.ready && (model_changed || model_config_changed) {
             self.usage.context = None;
             if model_changed {
                 self.usage.last_tokens = None;

@@ -159,7 +159,7 @@ impl App {
             }
             "/plan" => {
                 self.draft.submit();
-                self.show_plan();
+                self.toggle_plan();
             }
             "/providers" | "/provider" => {
                 self.draft.submit();
@@ -259,6 +259,9 @@ impl App {
                 self.draft.submit();
                 if self.set_approval_mode(ApprovalMode::All) {
                     self.transcript.show_details(false);
+                    if let Some(session) = &self.session {
+                        self.session_details.insert(session.clone(), false);
+                    }
                 }
             }
             "/details" => {
@@ -561,6 +564,11 @@ impl App {
         if save {
             self.preferences.show_details = show;
             self.save_preferences();
+            if let Some(session) = &self.session {
+                self.session_details.remove(session);
+            }
+        } else if let Some(session) = &self.session {
+            self.session_details.insert(session.clone(), show);
         }
         let scope = if save {
             "saved default"

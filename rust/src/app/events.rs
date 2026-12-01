@@ -79,7 +79,12 @@ impl App {
                 self.client_io = client_io;
                 let session_changed = self.session.as_deref() != Some(&session);
                 if !loaded || session_changed {
-                    self.transcript.show_details(self.preferences.show_details);
+                    let show_details = self
+                        .session_details
+                        .get(&session)
+                        .copied()
+                        .unwrap_or(self.preferences.show_details);
+                    self.transcript.show_details(show_details);
                 }
                 if session_changed {
                     self.close_btw();
@@ -296,6 +301,13 @@ impl App {
                 self.child_sessions.clear();
                 self.selected_provider = None;
                 self.loaded = true;
+                if let Some(show) = self
+                    .session
+                    .as_deref()
+                    .and_then(|previous| self.session_details.get(previous).copied())
+                {
+                    self.session_details.insert(session.clone(), show);
+                }
                 self.session = Some(session.clone());
                 self.execution = None;
                 self.status = "Connected";
@@ -451,6 +463,7 @@ impl App {
                 self.forking = false;
                 self.approval_scope = None;
                 self.session_inputs.clear();
+                self.session_details.clear();
                 self.auth_methods.clear();
                 self.providers = None;
                 self.btw = None;

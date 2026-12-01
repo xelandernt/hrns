@@ -81,6 +81,9 @@ pub(super) struct PlanPanel {
     pub(super) scroll: usize,
     pub(super) max_scroll: usize,
     pub(super) area: Rect,
+    pub(super) resize_area: Option<Rect>,
+    pub(super) resize_hover: bool,
+    pub(super) frame_width: u16,
     pub(super) scroll_bar: Option<ScrollBar>,
     pub(super) bar_hover: bool,
     pub(super) cache: Option<PlanRenderCache>,
@@ -96,6 +99,9 @@ impl Default for PlanPanel {
             scroll: 0,
             max_scroll: 0,
             area: Rect::default(),
+            resize_area: None,
+            resize_hover: false,
+            frame_width: 0,
             scroll_bar: None,
             bar_hover: false,
             cache: None,
@@ -116,6 +122,9 @@ impl PlanPanel {
 
     pub(super) fn clear_geometry(&mut self) {
         self.area = Rect::default();
+        self.resize_area = None;
+        self.resize_hover = false;
+        self.frame_width = 0;
         self.scroll_bar = None;
         self.bar_hover = false;
     }

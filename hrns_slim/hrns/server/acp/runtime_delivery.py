@@ -46,6 +46,7 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
         self._mcp_channel: AcpChannel | None = None
         self._delivery: asyncio.Task[None] | None = None
         self._outbox: asyncio.Queue[tuple[str, SessionUpdate] | dict[str, object]] | None = None
+        self._post_attach_task: asyncio.Task[None] | None = None
         self._attachment_lock = asyncio.Lock()
         self._attachment_generation = 0
         self.attachment_toolsets: Sequence[AbstractToolset[AgentDepsT]] = ()
@@ -262,20 +263,36 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
                     )
                 if runtime.title is not None:
                     post_replay.append(schema.SessionInfoUpdate(title=runtime.title))
+                usage_update = runtime.events.current_usage_update(runtime.state)
+                if usage_update is not None:
+                    post_replay.append(usage_update)
                 if replay_history:
                     for update in post_replay:
                         await conn.session_update(
                             session_id=runtime.state.session_id, update=update
                         )
+                        if isinstance(update, schema.UsageUpdate):
+                            runtime.events.record_usage_sent(update)
                 if self._conn is not conn:
                     raise ConnectionError("attachment ended during replay")
                 self.attachment_toolsets = prepared_toolsets
                 ready.set_result(None)
                 if reconnect:
                     runtime.interactions.attach(conn)
-                if not replay_history:
-                    for update in post_replay:
-                        self.enqueue((runtime.state.session_id, update))
+                if not replay_history and post_replay:
+                    generation = self._attachment_generation
+
+                    async def deliver_post_attach() -> None:
+                        # Yield so the enclosing ``session/new`` or ``session/fork`` response is
+                        # written before post-attach notifications for the new session id go out.
+                        await asyncio.sleep(0)
+                        if self._conn is conn and self._attachment_generation == generation:
+                            for update in post_replay:
+                                if isinstance(update, schema.UsageUpdate):
+                                    runtime.events.record_usage_sent(update)
+                                self.enqueue((runtime.state.session_id, update))
+
+                    self._post_attach_task = asyncio.create_task(deliver_post_attach())
                 runtime.on_state()
                 while True:
                     item = await outbox.get()
@@ -305,6 +322,9 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
         self._client_capabilities = None
         self._outbox = None
         self.attachment_toolsets = ()
+        post_attach, self._post_attach_task = self._post_attach_task, None
+        if post_attach is not None and not post_attach.done():
+            post_attach.cancel()
         delivery, self._delivery = self._delivery, None
         if delivery is not None and delivery is not asyncio.current_task():
             delivery.cancel()

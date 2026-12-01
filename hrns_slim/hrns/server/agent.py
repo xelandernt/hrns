@@ -51,8 +51,8 @@ def build_agent(
     delegation.
 
     Large tool results are saved to the workspace for bounded retrieval. Context is
-    managed by :class:`~hrns.server.capabilities.Compaction` (automatic tiered compaction
-    plus the ``/compact`` ACP slash command).
+    managed by :class:`~hrns.server.capabilities.Compaction` (automatic and manual
+    ``/compact`` summarizing compaction).
 
     Approval is a capability. ACP turns tools marked ``unapproved`` into
     permission requests. Pass ``approval=False`` to disable that policy.

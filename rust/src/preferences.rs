@@ -118,13 +118,19 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn clamp_sidebar_width(desired: u16, available: u16) -> u16 {
+        let min_width = 24.min(available);
+        let max_width = available.saturating_sub(36).max(min_width);
+        desired.clamp(min_width, max_width)
+    }
+
     pub fn sidebar_width(&self, available: u16) -> u16 {
         let width = if self.sidebar_width == 0 {
             40
         } else {
             self.sidebar_width
         };
-        width.clamp(24, 76).min(available / 2)
+        Self::clamp_sidebar_width(width, available)
     }
 }
 
