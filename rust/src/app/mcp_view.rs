@@ -234,18 +234,18 @@ impl App {
         #[cfg(target_family = "wasm")]
         let authentication_idle = false;
         let sign_in = if authentication_idle && status == Some(SIGN_IN_REQUIRED) {
-            "   Space sign in"
+            " · Space sign in"
         } else {
             ""
         };
         let sign_out = if authentication_idle && detail.is_some_and(|(item, _)| item.can_sign_out) {
-            "   L sign out"
+            " · L sign out"
         } else {
             ""
         };
         let hint = if let Some((item, detail)) = detail {
             frame.render_widget(
-                Line::from(format!(" {} · {}", item.name, self.mcp_status(item))).bold(),
+                Line::from(format!("{} · {}", item.name, self.mcp_status(item))).bold(),
                 heading,
             );
             let mut text = format!("{} · {}", item.transport, item.target);
@@ -289,14 +289,14 @@ impl App {
                 ),
                 body,
             );
-            " ↑/↓ scroll   Esc back"
+            "↑/↓ scroll · Esc back"
         } else {
-            let search = if picker.query.is_empty() {
-                " Search…".into()
+            let search_line = if picker.query.is_empty() {
+                Line::from("Search…").fg(palette.muted)
             } else {
-                format!(" Search  {}", picker.query)
+                Line::from(format!("Search  {}", picker.query)).fg(palette.accent)
             };
-            frame.render_widget(Line::from(search).fg(palette.muted), heading);
+            frame.render_widget(search_line, heading);
             if rows.is_empty() {
                 frame.render_widget(Line::from(picker.status(true)).fg(palette.muted), body);
             } else {
@@ -304,7 +304,7 @@ impl App {
                     rows.iter()
                         .map(|row| format!("{}  ·  {}", row.label, row.detail)),
                 )
-                .highlight_symbol(" › ")
+                .highlight_symbol("› ")
                 .highlight_style(Style::default().fg(palette.accent).bg(palette.panel).bold());
                 let mut state =
                     ListState::default().with_selected(Some(picker.selected.min(rows.len() - 1)));

@@ -16,7 +16,7 @@ mod sessions;
 mod subagent_sessions;
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use render::draw_choice_list;
+pub(crate) use render::{draw_choice_list, draw_modal_frame};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -258,7 +258,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/load", "Load a session by id"),
     ("/rename", "Rename the current session"),
     ("/close", "Close a session"),
-    ("/delete", "Delete a saved session"),
+    ("/delete", "Delete the current or a saved session"),
     ("/models", "Search and select a model"),
     ("/model", "Select a model"),
     ("/effort", "Select reasoning effort"),
@@ -401,6 +401,7 @@ pub struct App {
     providers: Option<providers::Dialog>,
     selected_provider: Option<providers::Selected>,
     model_change_pending: bool,
+    open_agents_after_delete: Option<String>,
     picker: Option<picker::Picker>,
     btw: Option<btw::BtwModal>,
     btw_request: u64,
@@ -480,6 +481,7 @@ impl App {
             providers: None,
             selected_provider: None,
             model_change_pending: false,
+            open_agents_after_delete: None,
             picker: None,
             btw: None,
             btw_request: 0,
@@ -492,6 +494,18 @@ impl App {
             activity: VecDeque::new(),
             actions,
         }
+    }
+
+    pub(super) fn has_modal_elicitation(&self) -> bool {
+        self.elicitations
+            .front()
+            .is_some_and(|pending| !pending.session_scoped)
+    }
+
+    pub(super) fn has_docked_elicitation(&self) -> bool {
+        self.elicitations
+            .front()
+            .is_some_and(|pending| pending.session_scoped)
     }
 
     pub fn palette(&self) -> Palette {

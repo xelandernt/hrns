@@ -358,6 +358,10 @@ impl App {
     }
 
     pub(super) fn session_delete_result(&mut self, id: String, result: Result<(), String>) {
+        let open_agents = self.open_agents_after_delete.as_deref() == Some(id.as_str());
+        if open_agents {
+            self.open_agents_after_delete = None;
+        }
         if let Err(error) = result {
             if !self.agents_delete_failed(&id, &error) {
                 self.transcript.push(Role::Error, error);
@@ -371,6 +375,9 @@ impl App {
         self.agents_delete_completed(&id, active);
         if active {
             self.new_session();
+            if open_agents {
+                self.show_sessions();
+            }
         }
     }
 

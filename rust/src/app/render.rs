@@ -19,7 +19,10 @@ use crate::transcript::{wrap, wrap_up_to};
 pub(in crate::app) use overlays::approval_preview_lines;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use overlays::draw_choice_list;
-use overlays::{draw_approval, draw_mcp_consent, elicitation_lines, question_hint};
+pub(crate) use overlays::draw_modal_frame;
+use overlays::{
+    draw_approval, draw_mcp_consent, draw_modal_elicitation, elicitation_lines, question_hint,
+};
 
 const PROMPT_MARKER_WIDTH: u16 = 2;
 const TRANSCRIPT_AND_STATUS_ROWS: u16 = 2;
@@ -45,6 +48,8 @@ impl App {
             return;
         }
         let consent_active = !self.mcp_consent.is_empty();
+        let modal_elicitation = !consent_active && self.has_modal_elicitation();
+        let docked_elicitation = !consent_active && self.has_docked_elicitation();
         let approval_active =
             !self.approvals.is_empty() && !consent_active && self.elicitations.is_empty();
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
@@ -118,7 +123,7 @@ impl App {
         let question = self
             .elicitations
             .front()
-            .filter(|_| !consent_active)
+            .filter(|_| docked_elicitation)
             .map(|pending| {
                 elicitation_lines(
                     pending,
@@ -422,7 +427,7 @@ impl App {
         }
         let status_hint = if self.mcp_consent.front().is_some() {
             "↑/↓ move · Enter choose · Esc deny"
-        } else if let Some(pending) = self.elicitations.front() {
+        } else if docked_elicitation && let Some(pending) = self.elicitations.front() {
             question_hint(&pending.state)
         } else if self.approvals.front().is_some() {
             "PgUp/PgDn approval details"
@@ -495,6 +500,9 @@ impl App {
         let awaiting_input = !self.approvals.is_empty()
             || !self.elicitations.is_empty()
             || !self.mcp_consent.is_empty();
+        if modal_elicitation && let Some(pending) = self.elicitations.front() {
+            draw_modal_elicitation(frame, area, pending, &palette);
+        }
         if !awaiting_input && let Some(popup) = &self.providers {
             popup.draw(frame, area, self.selected_provider.as_ref(), &palette);
         }

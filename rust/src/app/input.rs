@@ -45,7 +45,7 @@ impl App {
 
     pub(super) fn paste_into_picker(&mut self, text: &str) {
         if let Some(picker) = &mut self.picker
-            && !matches!(picker.source, picker::Source::Details)
+            && picker.searchable()
         {
             picker
                 .query
@@ -75,7 +75,7 @@ impl App {
             }
             return false;
         }
-        if self.picker.is_some() || self.providers.is_some() {
+        if self.picker.is_some() || self.providers.is_some() || self.has_modal_elicitation() {
             return false;
         }
         if self.plan_panel.open && self.plan_panel.area.contains(position) {
@@ -95,7 +95,10 @@ impl App {
 
     /// Tracks what the pointer is over so the scrollbar thumb and follow control highlight.
     pub fn pointer_move(&mut self, position: Position) -> bool {
-        let modal_active = self.picker.is_some() || self.providers.is_some() || self.btw.is_some();
+        let modal_active = self.picker.is_some()
+            || self.providers.is_some()
+            || self.btw.is_some()
+            || self.has_modal_elicitation();
         let in_subagent = self.child_sessions.active_view_id().is_some();
         let over_bar = !modal_active
             && self
@@ -163,7 +166,11 @@ impl App {
             }
             return false;
         }
-        if self.picker.is_some() || self.providers.is_some() || self.btw.is_some() {
+        if self.picker.is_some()
+            || self.providers.is_some()
+            || self.btw.is_some()
+            || self.has_modal_elicitation()
+        {
             return false;
         }
         if let Some(bar) = self

@@ -4,8 +4,9 @@ use agent_client_protocol::v1::schema::{
 };
 
 use super::{Picker, Row, Source};
-use crate::app::App;
-use crate::{options, transcript::Role};
+use crate::app::{App, DETAILS_CHOICES};
+use crate::preferences::ApprovalMode;
+use crate::{options, theme, transcript::Role};
 
 pub(super) fn config_option_rows(
     option: &SessionConfigOption,
@@ -155,5 +156,179 @@ impl App {
         picker.selected = rows.iter().position(|row| row.active).unwrap_or(0);
         self.picker = Some(picker);
         true
+    }
+
+    pub(super) fn permissions_picker_rows(&self) -> Vec<Row> {
+        if let Some(option) = options::permissions_option(&self.options) {
+            return config_option_rows(option, None);
+        }
+        [
+            (
+                "ask",
+                "Ask",
+                "Ask before approving tools",
+                ApprovalMode::Ask,
+            ),
+            (
+                "reads",
+                "Reads",
+                "Approve read-only tools",
+                ApprovalMode::Reads,
+            ),
+            ("all", "All", "Approve all tools", ApprovalMode::All),
+        ]
+        .into_iter()
+        .map(|(value, label, detail, mode)| Row {
+            value: value.into(),
+            label: label.into(),
+            detail: detail.into(),
+            active: self.approval_mode == mode,
+            session: None,
+        })
+        .collect()
+    }
+
+    pub(super) fn theme_picker_rows(&self) -> Vec<Row> {
+        theme::NAMES
+            .into_iter()
+            .map(|name| Row {
+                value: name.into(),
+                label: name.into(),
+                detail: String::new(),
+                active: self.theme == name,
+                session: None,
+            })
+            .collect()
+    }
+
+    pub(super) fn details_picker_rows(&self) -> Vec<Row> {
+        let shown = self.transcript.details_shown();
+        let session_override = self
+            .session
+            .as_deref()
+            .and_then(|id| self.session_details.get(id))
+            .is_some();
+        DETAILS_CHOICES
+            .into_iter()
+            .map(|(value, label)| {
+                let active = match value {
+                    "on" => session_override && shown,
+                    "off" => session_override && !shown,
+                    "always-on" => !session_override && self.preferences.show_details,
+                    "always-off" => !session_override && !self.preferences.show_details,
+                    _ => false,
+                };
+                Row {
+                    value: value.into(),
+                    label: label.into(),
+                    detail: String::new(),
+                    active,
+                    session: None,
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn settings_picker_rows(&self) -> Vec<Row> {
+        let on_off = |value: bool| if value { "on" } else { "off" };
+        let details_state = on_off(self.transcript.details_shown());
+        let details_scope = if self
+            .session
+            .as_deref()
+            .and_then(|id| self.session_details.get(id))
+            .is_some()
+        {
+            "this session"
+        } else {
+            "saved default"
+        };
+        vec![
+            Row {
+                value: "theme".into(),
+                label: format!("Theme · {}", self.theme),
+                detail: "Cycle terminal color theme".into(),
+                active: false,
+                session: None,
+            },
+            Row {
+                value: "permissions".into(),
+                label: format!("Permissions · {}", self.approval_mode.label()),
+                detail: "Cycle session tool approval mode".into(),
+                active: false,
+                session: None,
+            },
+            Row {
+                value: "sidebar".into(),
+                label: format!("Sidebar · {}", on_off(self.preferences.sidebar)),
+                detail: "Toggle the activity sidebar".into(),
+                active: false,
+                session: None,
+            },
+            Row {
+                value: "thoughts".into(),
+                label: format!("Reasoning · {}", on_off(self.preferences.show_thoughts)),
+                detail: "Show or collapse reasoning blocks".into(),
+                active: false,
+                session: None,
+            },
+            Row {
+                value: "details".into(),
+                label: format!("Agent actions · {details_state} ({details_scope})"),
+                detail: "Toggle agent action visibility for this session".into(),
+                active: false,
+                session: None,
+            },
+            Row {
+                value: "tools".into(),
+                label: format!("Tool output · {}", on_off(self.transcript.tools_expanded())),
+                detail: "Expand or collapse tool output in the transcript".into(),
+                active: false,
+                session: None,
+            },
+        ]
+    }
+
+    pub(super) fn cycle_setting(&mut self, setting: &str) {
+        match setting {
+            "theme" => {
+                let current = theme::NAMES
+                    .iter()
+                    .position(|name| *name == self.theme)
+                    .unwrap_or(0);
+                let next = theme::NAMES[(current + 1) % theme::NAMES.len()];
+                self.set_theme(next.to_owned());
+            }
+            "permissions" => {
+                let available: Vec<ApprovalMode> = options::permissions_option(&self.options)
+                    .map(|option| {
+                        options::choices(option)
+                            .into_iter()
+                            .filter_map(|choice| ApprovalMode::parse(choice.value.0.as_ref()))
+                            .collect()
+                    })
+                    .filter(|modes: &Vec<ApprovalMode>| !modes.is_empty())
+                    .unwrap_or_else(|| {
+                        vec![ApprovalMode::Ask, ApprovalMode::Reads, ApprovalMode::All]
+                    });
+                let current = available
+                    .iter()
+                    .position(|mode| *mode == self.approval_mode)
+                    .unwrap_or(0);
+                let next = available[(current + 1) % available.len()];
+                self.set_approval_mode(next);
+            }
+            "sidebar" => self.toggle_sidebar(),
+            "thoughts" => self.toggle_thoughts(),
+            "details" => {
+                let next = if self.transcript.details_shown() {
+                    "off"
+                } else {
+                    "on"
+                };
+                self.apply_details(next);
+            }
+            "tools" => self.transcript.toggle_tools(),
+            _ => {}
+        }
     }
 }

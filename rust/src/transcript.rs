@@ -365,11 +365,20 @@ impl Transcript {
     }
 
     pub fn toggle_tools(&mut self) {
-        self.set_tools_expanded(
-            self.entries
-                .iter()
-                .any(|entry| entry.has_detail() && !entry.expanded),
-        );
+        self.set_tools_expanded(!self.tools_expanded());
+    }
+
+    pub fn tools_expanded(&self) -> bool {
+        let mut any = false;
+        for entry in &self.entries {
+            if entry.role == Role::Tool && entry.has_detail() {
+                any = true;
+                if !entry.expanded {
+                    return false;
+                }
+            }
+        }
+        any
     }
 
     pub fn set_tools_expanded(&mut self, expanded: bool) {

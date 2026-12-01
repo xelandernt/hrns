@@ -408,6 +408,7 @@ impl App {
                 self.preparing_switch = false;
                 self.forking = false;
                 self.model_change_pending = false;
+                self.open_agents_after_delete = None;
                 self.agents_delete_interrupted();
                 self.agents_rename_interrupted();
                 self.sessions_received(
@@ -483,6 +484,7 @@ impl App {
                 self.approval_preference = None;
                 self.forking = false;
                 self.model_change_pending = false;
+                self.open_agents_after_delete = None;
                 self.ready = false;
                 self.prompted = false;
                 self.turns = 0;

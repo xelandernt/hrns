@@ -32,7 +32,7 @@ impl App {
             "/help" => {
                 self.draft.submit();
                 let mut commands = vec![
-                    "Sessions  /agents · /new [path] · /fork · /load <id> · /rename <title> · /close · /delete <id>"
+                    "Sessions  /agents · /new [path] · /fork · /load <id> · /rename <title> · /close · /delete [id]"
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
@@ -146,8 +146,7 @@ impl App {
             }
             "/delete" => {
                 self.draft.submit();
-                self.transcript
-                    .push(Role::Warning, "Use /delete <session id>".into());
+                self.show_delete_current_session();
             }
             text if text.starts_with("/delete ") => {
                 self.draft.submit();
@@ -238,22 +237,7 @@ impl App {
             }
             "/permissions" => {
                 self.draft.submit();
-                let choices = options::permissions_option(&self.options)
-                    .map(|option| {
-                        options::choices(option)
-                            .into_iter()
-                            .map(|choice| choice.value.0.as_ref())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    })
-                    .unwrap_or_else(|| "ask · reads · all".into());
-                self.transcript.push(
-                    Role::Note,
-                    format!(
-                        "Session approval mode · {}\n/permissions {choices}",
-                        self.approval_mode.label()
-                    ),
-                );
+                self.show_permissions_picker();
             }
             "/yolo" => {
                 self.draft.submit();
@@ -285,10 +269,7 @@ impl App {
             }
             "/theme" => {
                 self.draft.submit();
-                self.transcript.push(
-                    Role::Note,
-                    format!("Theme · {}\n{}", self.theme, theme::NAMES.join(" · ")),
-                );
+                self.show_theme_picker();
             }
             text if text.starts_with("/theme ") => {
                 self.draft.submit();
@@ -304,7 +285,7 @@ impl App {
             }
             "/settings" => {
                 self.draft.submit();
-                self.print_settings();
+                self.show_settings_picker();
             }
             text if text.starts_with("/settings ") => {
                 self.draft.submit();
@@ -312,57 +293,11 @@ impl App {
             }
             "/agent" => {
                 self.draft.submit();
-                if self.commands.is_empty() {
-                    self.transcript.push(
-                        Role::Command("/agent".into()),
-                        "The agent has not advertised any commands".into(),
-                    );
-                } else {
-                    let lines: Vec<String> = self
-                        .commands
-                        .iter()
-                        .map(|command| {
-                            let slash = format!("/{}", command.name);
-                            let hint = command.hint_suffix();
-                            let overlap = if is_local_command(&slash) {
-                                " (overlaps local command)"
-                            } else {
-                                ""
-                            };
-                            format!(
-                                "agent:/agent {}{hint}  {}{overlap}",
-                                command.name, command.description
-                            )
-                        })
-                        .collect();
-                    self.transcript
-                        .push(Role::Command("/agent".into()), lines.join("\n"));
-                }
+                self.show_agent_commands_picker();
             }
             command if command.starts_with("/agent ") => {
-                let command = command["/agent ".len()..].trim();
-                let name = command.split_whitespace().next();
-                if self
-                    .commands
-                    .iter()
-                    .any(|advertised| name == Some(advertised.name.as_str()))
-                {
-                    if name.is_some_and(|name| is_local_command(&format!("/{name}"))) {
-                        self.transcript.push(
-                            Role::Note,
-                            format!(
-                                "{} also names a local command; this is the agent's",
-                                name.unwrap_or_default()
-                            ),
-                        );
-                    }
-                    self.send_message(format!("/{command}"));
-                } else {
-                    self.transcript.push(
-                        Role::Error,
-                        "The agent did not advertise that command".into(),
-                    );
-                }
+                self.draft.submit();
+                self.run_agent_command(command["/agent ".len()..].trim());
             }
             "/model" | "/models" => {
                 self.draft.submit();
@@ -475,6 +410,10 @@ impl App {
                     );
                 }
             }
+            "/detach" => {
+                self.draft.submit();
+                self.show_detach_picker();
+            }
             command if command.starts_with("/detach ") => {
                 self.draft.submit();
                 let name = command["/detach ".len()..].trim();
@@ -525,6 +464,31 @@ impl App {
         } else if let Some(prompt) = self.queue.pop_back() {
             self.draft.set_text(&format!("/queue {}", prompt.text));
             self.attachments = prompt.attachments;
+        }
+    }
+
+    pub(super) fn run_agent_command(&mut self, command: &str) {
+        let name = command.split_whitespace().next();
+        if self
+            .commands
+            .iter()
+            .any(|advertised| name == Some(advertised.name.as_str()))
+        {
+            if name.is_some_and(|name| is_local_command(&format!("/{name}"))) {
+                self.transcript.push(
+                    Role::Note,
+                    format!(
+                        "{} also names a local command; this is the agent's",
+                        name.unwrap_or_default()
+                    ),
+                );
+            }
+            self.send_message(format!("/{command}"));
+        } else {
+            self.transcript.push(
+                Role::Error,
+                "The agent did not advertise that command".into(),
+            );
         }
     }
 

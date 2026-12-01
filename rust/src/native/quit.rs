@@ -1,12 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Style, Stylize};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::Stylize;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::acp::Event;
-use crate::app::{App, draw_choice_list};
+use crate::app::{App, draw_choice_list, draw_modal_frame};
 use crate::theme::Palette;
 
 #[derive(Clone, Copy)]
@@ -120,20 +120,7 @@ impl Quit {
         let area = frame.area();
         let width = area.width.saturating_sub(2).min(70);
         let height = area.height.min(8);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(palette.accent))
-            .style(Style::default().fg(palette.foreground).bg(palette.surface))
-            .title(" Quit Harness ");
-        frame.render_widget(Clear, popup);
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
+        let inner = draw_modal_frame(frame, area, width, height, " Quit Harness ", palette);
         match self {
             Self::Choose { error, selected } => {
                 let hint_height = u16::from(inner.height > 1);

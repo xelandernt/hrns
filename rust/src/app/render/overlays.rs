@@ -2,14 +2,43 @@ use agent_client_protocol::v1::schema::ToolKind;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, List, ListState, Paragraph};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListState, Paragraph, Wrap};
 
 use super::super::{MCP_CONSENT_CHOICES, PendingApproval, PendingElicitation, PendingMcpConsent};
 use crate::elicitation::{ElicitationState, FieldKind, FormState, UrlState};
 use crate::highlight;
 use crate::theme::Palette;
 use crate::transcript::wrap;
+
+pub(crate) fn draw_modal_frame(
+    frame: &mut Frame,
+    area: Rect,
+    width: u16,
+    height: u16,
+    title: &str,
+    palette: &Palette,
+) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.accent))
+        .style(Style::default().fg(palette.foreground).bg(palette.surface))
+        .title(title)
+        .title_style(Style::default().fg(palette.accent).bold())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    inner
+}
 
 pub(crate) fn draw_choice_list<'a>(
     frame: &mut Frame,
@@ -197,7 +226,7 @@ pub(super) fn question_hint(state: &ElicitationState) -> &'static str {
 
 fn form_hint(state: &FormState) -> &'static str {
     if state.current().is_none() {
-        "Enter submit · Shift+Tab previous · d decline · Esc cancel"
+        "Enter submit · Shift+Tab/← back · d decline · Esc cancel"
     } else if state.editing_custom {
         "Type your answer · Enter save · Esc cancel"
     } else if state
@@ -210,10 +239,66 @@ fn form_hint(state: &FormState) -> &'static str {
         .is_some_and(|field| matches!(field.kind, FieldKind::Choice { multiple: true, .. }))
     {
         "↑/↓ choose · Space toggle · Enter continue · d decline · Esc cancel"
-    } else if state.form.fields.len() > 1 {
+    } else if state.has_review() {
         "↑/↓ choose · Tab/Shift+Tab switch · Enter next · d decline · Esc cancel"
     } else {
         "↑/↓ choose · Enter send · d decline · Esc cancel"
+    }
+}
+
+pub(super) fn draw_modal_elicitation(
+    frame: &mut Frame,
+    area: Rect,
+    pending: &PendingElicitation,
+    palette: &Palette,
+) {
+    let width = area.width.saturating_sub(2).min(84);
+    let inner_width = width.saturating_sub(4).max(1);
+    let footer_height = u16::from(area.height >= 6) * 2;
+    let max_body_lines = usize::from(area.height.saturating_sub(2 + footer_height)).clamp(1, 18);
+    let lines = elicitation_lines(pending, max_body_lines, inner_width, palette);
+    let wrapped_lines: usize = lines
+        .iter()
+        .map(|line| {
+            let w = line.width();
+            if w == 0 {
+                1
+            } else {
+                w.div_ceil(usize::from(inner_width))
+            }
+        })
+        .sum();
+    let body_height = u16::try_from(wrapped_lines.clamp(1, max_body_lines)).unwrap_or(1);
+    let height = (body_height + 2 + footer_height).min(area.height);
+    let title = match &pending.state {
+        ElicitationState::Url(_) => " Authenticate · Open URL ",
+        ElicitationState::Form(_) => " Authenticate ",
+    };
+    let inner = draw_modal_frame(frame, area, width, height, title, palette);
+    if inner.is_empty() {
+        return;
+    }
+    let hint_height = if inner.height >= 3 {
+        2
+    } else {
+        u16::from(inner.height >= 2)
+    };
+    let [body, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(hint_height)]).areas(inner);
+    let scroll = wrapped_lines.saturating_sub(usize::from(body.height));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        body,
+    );
+    if hint_height > 0 {
+        frame.render_widget(
+            Paragraph::new(question_hint(&pending.state))
+                .wrap(Wrap { trim: true })
+                .fg(palette.muted),
+            footer,
+        );
     }
 }
 
@@ -256,7 +341,7 @@ fn form_lines(
     palette: &Palette,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let tabs = state.form.fields.len() > 1;
+    let tabs = state.has_review();
     let current = state.current();
     if !state.form.message.is_empty()
         && (tabs
@@ -355,17 +440,34 @@ fn form_lines(
                         .take(slots)
                         .map(|(index, (label, selected))| {
                             let focused = state.choice == index;
-                            let pointer = if focused { "›" } else { " " };
-                            let mark = match (*multiple, selected) {
-                                (true, true) => "☑",
-                                (true, false) => "☐",
-                                (false, true) => "●",
-                                (false, false) => "○",
+                            let pointer = if focused { "› " } else { "  " };
+                            let pointer_style = if focused {
+                                Style::default().fg(palette.accent).bold()
+                            } else {
+                                Style::default()
                             };
-                            let line =
-                                Line::from(format!("{pointer} {mark} {}. {label}", index + 1));
+                            let (icon, icon_style) = match (*multiple, selected) {
+                                (true, true) => ("◉", Style::default().fg(palette.success).bold()),
+                                (true, false) => ("○", Style::default().fg(palette.muted)),
+                                (false, true) => ("●", Style::default().fg(palette.accent).bold()),
+                                (false, false) => ("○", Style::default().fg(palette.muted)),
+                            };
+                            let text_style = if focused {
+                                Style::default().fg(palette.accent).bold()
+                            } else if *multiple && selected {
+                                Style::default().fg(palette.foreground).bold()
+                            } else if *multiple {
+                                Style::default().fg(palette.muted)
+                            } else {
+                                Style::default().fg(palette.foreground)
+                            };
+                            let line = Line::from(vec![
+                                Span::styled(pointer, pointer_style),
+                                Span::styled(icon, icon_style),
+                                Span::styled(format!(" {}. {label}", index + 1), text_style),
+                            ]);
                             if focused {
-                                line.fg(palette.accent).bold()
+                                line.bg(palette.panel)
                             } else {
                                 line
                             }
@@ -375,7 +477,10 @@ fn form_lines(
             FieldKind::Boolean => {
                 lines.extend(["Yes", "No"].into_iter().enumerate().map(|(index, label)| {
                     if state.choice == index {
-                        Line::from(format!("› {label}")).fg(palette.accent).bold()
+                        Line::from(format!("› {label}"))
+                            .fg(palette.accent)
+                            .bg(palette.panel)
+                            .bold()
                     } else {
                         Line::from(format!("  {label}"))
                     }

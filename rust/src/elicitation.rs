@@ -76,6 +76,15 @@ impl FormState {
         self.form.fields.get(self.index)
     }
 
+    pub fn has_review(&self) -> bool {
+        self.form.fields.len() > 1
+            || self
+                .form
+                .fields
+                .first()
+                .is_some_and(|field| matches!(field.kind, FieldKind::Choice { multiple: true, .. }))
+    }
+
     pub fn enter(&mut self) -> Option<BTreeMap<String, ElicitationContentValue>> {
         let Some(field) = self.current() else {
             return self.submit();
@@ -120,7 +129,7 @@ impl FormState {
             self.error = Some(format!("Answer {} before continuing.", field.title));
             return None;
         }
-        if self.form.fields.len() <= 1 {
+        if !self.has_review() {
             self.submit()
         } else {
             self.open(self.index + 1);
@@ -149,7 +158,7 @@ impl FormState {
         if !self.commit_text() {
             return;
         }
-        if forward && self.form.fields.len() <= 1 {
+        if forward && !self.has_review() {
             return;
         }
         let index = if forward {

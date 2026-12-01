@@ -4,15 +4,17 @@ use agent_client_protocol::v1::schema::{
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListState, Paragraph, Tabs, Wrap};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap,
+};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::picker::{Picker, Row, Source};
 use super::super::plan::PlanRenderCache;
-use super::super::{App, DETAILS_CHOICES, ScrollDrag};
+use super::super::{App, ScrollDrag};
 use super::draw_scrollbar;
-use super::overlays::draw_choice_list;
+use super::overlays::{draw_choice_list, draw_modal_frame};
 use crate::acp::PlanContent;
 use crate::options;
 use crate::theme::Palette;
@@ -26,52 +28,79 @@ impl App {
         picker: &Picker,
         palette: &Palette,
     ) {
-        let details = matches!(picker.source, Source::Details);
-        let width = area
-            .width
-            .saturating_sub(2)
-            .min(if details { 48 } else { 88 });
-        let height = area
-            .height
-            .saturating_sub(2)
-            .min(if details { 7 } else { 26 });
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        let panel = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(palette.accent))
-            .style(Style::default().fg(palette.foreground).bg(palette.surface))
-            .title(format!(" {} ", picker.title()));
-        let inner = panel.inner(popup);
-        frame.render_widget(Clear, popup);
-        frame.render_widget(panel, popup);
-        if details {
-            let [choices, keys] =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-            draw_choice_list(
-                frame,
-                choices,
-                DETAILS_CHOICES.map(|(_, label)| Line::from(label)),
-                Some(picker.selected),
-                palette,
-            );
-            frame.render_widget(Paragraph::new(picker.hint(false)).fg(palette.muted), keys);
-            return;
-        }
-        if matches!(picker.source, Source::Mcp(_)) {
-            self.draw_mcp_picker(frame, inner, picker, palette);
-            return;
-        }
         let rows = self.picker_rows(picker);
         let tabs = self.model_provider_tabs(picker);
         let show_tabs = tabs.len() > 1;
+        let searchable = picker.searchable();
+        let mcp = matches!(picker.source, Source::Mcp(_));
         let skills = matches!(picker.source, Source::Skills);
         let subagents = matches!(picker.source, Source::SubAgents);
         let catalog_view = skills || subagents;
+        let has_details = rows.iter().any(|row| !row.detail.trim().is_empty());
+        let compact = !searchable && !mcp && !catalog_view && !show_tabs;
+
+        let width = area
+            .width
+            .saturating_sub(2)
+            .min(if compact && !has_details {
+                52
+            } else if compact {
+                68
+            } else {
+                88
+            });
+        let height = if compact {
+            let row_lines = if has_details {
+                rows.len().max(1) * 2
+            } else {
+                rows.len().max(1)
+            };
+            // borders (2) + list + footer hint (1)
+            u16::try_from(row_lines + 3)
+                .unwrap_or(u16::MAX)
+                .min(area.height.saturating_sub(2))
+                .min(22)
+        } else {
+            area.height.saturating_sub(2).min(26)
+        };
+        let title = format!(" {} ", picker.title());
+        let inner = draw_modal_frame(frame, area, width, height, &title, palette);
+        if inner.is_empty() {
+            return;
+        }
+        if mcp {
+            self.draw_mcp_picker(frame, inner, picker, palette);
+            return;
+        }
+        if compact {
+            let [list, keys] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            if rows.is_empty() {
+                frame.render_widget(Paragraph::new(picker.status(true)).fg(palette.muted), list);
+            } else if has_details {
+                draw_two_line_rows(frame, list, &rows, picker.selected, palette);
+            } else {
+                let items = rows.iter().map(|row| {
+                    if row.active {
+                        Line::from(vec![
+                            Span::raw(row.label.as_str()),
+                            Span::styled("  ✓ current", Style::default().fg(palette.success)),
+                        ])
+                    } else {
+                        Line::from(row.label.as_str())
+                    }
+                });
+                draw_choice_list(
+                    frame,
+                    list,
+                    items,
+                    Some(picker.selected.min(rows.len() - 1)),
+                    palette,
+                );
+            }
+            frame.render_widget(Paragraph::new(picker.hint(false)).fg(palette.muted), keys);
+            return;
+        }
         let detail_height = if catalog_view && !rows.is_empty() {
             (inner.height / 2)
                 .clamp(4, 10)
@@ -81,7 +110,9 @@ impl App {
         };
         let [provider_tabs, search, list, status, keys] = Layout::vertical([
             Constraint::Length(u16::from(show_tabs)),
-            Constraint::Length(if catalog_view {
+            Constraint::Length(if !searchable {
+                0
+            } else if catalog_view {
                 u16::from(inner.height >= 4)
             } else {
                 2
@@ -117,12 +148,14 @@ impl App {
                 provider_tabs,
             );
         }
-        let search_text = if picker.query.is_empty() {
-            Line::from("  Search…").fg(palette.muted)
-        } else {
-            Line::from(format!("  Search  {}", picker.query)).fg(palette.accent)
-        };
-        frame.render_widget(Paragraph::new(search_text), search);
+        if searchable {
+            let search_text = if picker.query.is_empty() {
+                Line::from("Search…").fg(palette.muted)
+            } else {
+                Line::from(format!("Search  {}", picker.query)).fg(palette.accent)
+            };
+            frame.render_widget(Paragraph::new(search_text), search);
+        }
         frame.render_widget(
             Paragraph::new(picker.hint(show_tabs)).fg(palette.muted),
             keys,
@@ -135,7 +168,7 @@ impl App {
                 palette.skill_reference
             };
             let entries = List::new(rows.iter().map(|row| row.label.as_str()))
-                .highlight_symbol("  › ")
+                .highlight_symbol("› ")
                 .highlight_style(Style::default().fg(highlight).bg(palette.panel).bold());
             let mut state = ListState::default().with_selected(Some(picker.selected));
             frame.render_stateful_widget(entries, list, &mut state);
@@ -147,30 +180,7 @@ impl App {
             return;
         }
 
-        let page = usize::from(list.height / 2).max(1);
-        let start = picker.selected.saturating_sub(page.saturating_sub(1));
-        let lines: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(page)
-            .flat_map(|(index, row)| {
-                let selected = index == picker.selected;
-                let marker = if selected { "›" } else { " " };
-                let active = if row.active { "  ✓ current" } else { "" };
-                let title = Line::from(format!(" {marker}  {}{active}", row.label));
-                let detail = Line::from(format!("    {}", row.detail.trim())).fg(palette.muted);
-                if selected {
-                    [
-                        title.fg(palette.accent).bold().bg(palette.panel),
-                        detail.bg(palette.panel),
-                    ]
-                } else {
-                    [title, detail]
-                }
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), list);
+        draw_two_line_rows(frame, list, &rows, picker.selected, palette);
         frame.render_widget(
             Paragraph::new(picker.status(rows.is_empty())).fg(palette.muted),
             status,
@@ -847,6 +857,44 @@ fn plan_rows(
             (summary, rows, None)
         }
     }
+}
+
+fn draw_two_line_rows(
+    frame: &mut Frame,
+    area: Rect,
+    rows: &[Row],
+    selected: usize,
+    palette: &Palette,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let selected = selected.min(rows.len() - 1);
+    let items = rows.iter().enumerate().map(|(index, row)| {
+        let focused = index == selected;
+        let marker = if focused { "› " } else { "  " };
+        let title_style = if focused {
+            Style::default().fg(palette.accent).bold()
+        } else {
+            Style::default().fg(palette.foreground)
+        };
+        let mut title_spans = vec![
+            Span::styled(marker, title_style),
+            Span::styled(row.label.as_str(), title_style),
+        ];
+        if row.active {
+            title_spans.push(Span::styled(
+                "  ✓ current",
+                Style::default().fg(palette.success),
+            ));
+        }
+        let title = Line::from(title_spans);
+        let detail = Line::from(format!("  {}", row.detail.trim())).fg(palette.muted);
+        ListItem::new(Text::from(vec![title, detail]))
+    });
+    let list = List::new(items).highlight_style(Style::default().bg(palette.panel));
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn append_status_field<'a>(line: &mut Line<'a>, field: Line<'a>, limit: usize) -> bool {

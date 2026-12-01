@@ -1,13 +1,10 @@
+mod render;
+
 use agent_client_protocol::v1::schema::{
     AuthMethod, AuthMethodAgent, AuthMethodTerminal, ProviderInfo as Route,
     SessionConfigOptionCategory,
 };
 use futures::channel::oneshot;
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Style, Stylize};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::{App, Key, LocalEffect};
 use crate::acp::{
@@ -15,7 +12,6 @@ use crate::acp::{
 };
 use crate::composer::Composer;
 use crate::options;
-use crate::theme::Palette;
 use crate::transcript::Role;
 
 const TYPES: [&str; 5] = [
@@ -82,21 +78,72 @@ pub(super) struct Dialog {
     saving: bool,
 }
 
+#[derive(Default)]
+struct ListFilter {
+    query: String,
+    searching: bool,
+}
+
+impl ListFilter {
+    fn is_active(&self) -> bool {
+        self.searching || !self.query.is_empty()
+    }
+
+    fn clear(&mut self, index: &mut usize) {
+        self.query.clear();
+        self.searching = false;
+        *index = 0;
+    }
+
+    fn handle_key(&mut self, key: Key, index: &mut usize) -> bool {
+        match key {
+            Key::Text('/') if !self.searching => {
+                self.searching = true;
+                true
+            }
+            Key::Backspace if self.searching => {
+                if self.query.pop().is_none() {
+                    self.searching = false;
+                }
+                *index = 0;
+                true
+            }
+            Key::Text(ch) if self.searching && !ch.is_control() => {
+                self.query.push(ch);
+                *index = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn paste(&mut self, text: &str, index: &mut usize) {
+        if self.searching {
+            self.query
+                .extend(text.chars().filter(|ch| !ch.is_control()));
+            *index = 0;
+        }
+    }
+}
+
 enum Screen {
     Loading,
     List {
         items: Vec<ProviderInfo>,
         index: usize,
+        filter: ListFilter,
     },
     Routes {
         items: Vec<Route>,
         index: usize,
+        filter: ListFilter,
     },
     Edit(Box<ProviderForm>),
     Remove(String),
     AuthMethods {
         methods: Vec<AuthMethod>,
         index: usize,
+        query: String,
         required: Option<oneshot::Sender<AuthChoice>>,
     },
     Authenticating {
@@ -247,11 +294,23 @@ impl Dialog {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if !self.saving
-            && let Screen::Edit(form) = &mut self.screen
-            && let Some(input) = form.focused_input()
-        {
-            insert(input, text);
+        if self.saving {
+            return;
+        }
+        match &mut self.screen {
+            Screen::Edit(form) => {
+                if let Some(input) = form.focused_input() {
+                    insert(input, text);
+                }
+            }
+            Screen::AuthMethods { query, index, .. } => {
+                query.extend(text.chars().filter(|ch| !ch.is_control()));
+                *index = 0;
+            }
+            Screen::List { filter, index, .. } | Screen::Routes { filter, index, .. } => {
+                filter.paste(text, index);
+            }
+            _ => {}
         }
     }
 }
@@ -407,6 +466,7 @@ impl App {
                     dialog.screen = Screen::List {
                         items,
                         index: index.unwrap_or_default(),
+                        filter: ListFilter::default(),
                     };
                 }
             }
@@ -455,7 +515,13 @@ impl App {
         };
         if matches!(dialog.screen, Screen::Loading) {
             match result {
-                Ok(items) => dialog.screen = Screen::Routes { items, index: 0 },
+                Ok(items) => {
+                    dialog.screen = Screen::Routes {
+                        items,
+                        index: 0,
+                        filter: ListFilter::default(),
+                    }
+                }
                 Err(error) => dialog.error = Some(error),
             }
         }
@@ -483,6 +549,7 @@ impl App {
         self.providers = Some(Dialog::new(Screen::AuthMethods {
             methods,
             index: 0,
+            query: String::new(),
             required: Some(respond),
         }));
     }
@@ -516,6 +583,7 @@ impl App {
         self.providers = Some(Dialog::new(Screen::AuthMethods {
             methods,
             index: default_index,
+            query: String::new(),
             required: None,
         }));
     }
@@ -603,6 +671,20 @@ impl App {
             return;
         }
         if matches!(key, Key::Escape) {
+            match &mut dialog.screen {
+                Screen::List { filter, index, .. } | Screen::Routes { filter, index, .. }
+                    if filter.is_active() =>
+                {
+                    filter.clear(index);
+                    return;
+                }
+                Screen::AuthMethods { query, index, .. } if !query.is_empty() => {
+                    query.clear();
+                    *index = 0;
+                    return;
+                }
+                _ => {}
+            }
             let taken = self.providers.take();
             if let Some(dialog) = taken {
                 match dialog.screen {
@@ -623,42 +705,71 @@ impl App {
         }
         match &mut dialog.screen {
             Screen::Loading | Screen::Authenticating { .. } => {}
-            Screen::List { items, index } => match key {
-                Key::Text('a') => self.show_provider_form(),
-                Key::HistoryUp | Key::HistoryDown | Key::Home | Key::End => {
-                    move_index(key, index, items.len());
+            Screen::List {
+                items,
+                index,
+                filter,
+            } => {
+                if filter.handle_key(key, index) {
+                    return;
                 }
-                _ => {
-                    let Some(item) = items.get(*index) else {
+                let filtered = filtered_providers(items, &filter.query);
+                match key {
+                    Key::Text('a') if !filter.searching => {
+                        self.show_provider_form();
                         return;
-                    };
-                    match key {
-                        Key::Enter => {
-                            if self.model_change_pending {
-                                dialog.error = Some("Wait for the model switch to finish.".into());
-                                return;
-                            }
-                            self.selected_provider = Some(Selected::from(item));
-                            self.providers = None;
-                            self.activate_provider_model();
-                            if let Some(message) = self.provider_setup_message().or_else(|| {
-                                self.prompt_setup_message()
-                                    .filter(|_| !self.model_change_pending)
-                            }) {
-                                self.transcript.push(Role::Warning, message.to_owned());
-                            }
-                        }
-                        Key::Text('e') => {
-                            dialog.screen = Screen::Edit(Box::new(ProviderForm::new(Some(item))));
-                        }
-                        Key::Text('d') => dialog.screen = Screen::Remove(item.id.clone()),
-                        _ => {}
                     }
+                    Key::HistoryUp | Key::HistoryDown | Key::Home | Key::End => {
+                        move_index(key, index, filtered.len());
+                        return;
+                    }
+                    _ => {}
                 }
-            },
-            Screen::Routes { items, index } => {
-                move_index(key, index, items.len());
-                let Some(route) = items.get(*index) else {
+                let Some(item) = filtered.get(*index).copied() else {
+                    return;
+                };
+                match key {
+                    Key::Enter => {
+                        if self.model_change_pending {
+                            dialog.error = Some("Wait for the model switch to finish.".into());
+                            return;
+                        }
+                        self.selected_provider = Some(Selected::from(item));
+                        self.providers = None;
+                        self.activate_provider_model();
+                        if let Some(message) = self.provider_setup_message().or_else(|| {
+                            self.prompt_setup_message()
+                                .filter(|_| !self.model_change_pending)
+                        }) {
+                            self.transcript.push(Role::Warning, message.to_owned());
+                        }
+                    }
+                    Key::Text('e') if !filter.searching => {
+                        dialog.screen = Screen::Edit(Box::new(ProviderForm::new(Some(item))));
+                    }
+                    Key::Text('d') if !filter.searching => {
+                        dialog.screen = Screen::Remove(item.id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Screen::Routes {
+                items,
+                index,
+                filter,
+            } => {
+                if filter.handle_key(key, index) {
+                    return;
+                }
+                let filtered = filtered_routes(items, &filter.query);
+                if matches!(
+                    key,
+                    Key::HistoryUp | Key::HistoryDown | Key::Home | Key::End
+                ) {
+                    move_index(key, index, filtered.len());
+                    return;
+                }
+                let Some(route) = filtered.get(*index).copied() else {
                     return;
                 };
                 let command = match key {
@@ -677,7 +788,7 @@ impl App {
                             .map_or("", |active| active.base_url.as_str());
                         format!("/provider set {} {protocol} {url}", route.provider_id)
                     }
-                    Key::Text('d') if !route.required => {
+                    Key::Text('d') if !filter.searching && !route.required => {
                         format!("/provider disable {}", route.provider_id)
                     }
                     _ => return,
@@ -699,25 +810,45 @@ impl App {
                 self.edit_local_provider(Action::RemoveProvider(id));
             }
             Screen::Remove(_) => {}
-            Screen::AuthMethods { methods, index, .. } => {
-                if matches!(key, Key::Enter) {
-                    let chosen_index = *index;
-                    if let Some(Dialog {
-                        screen:
-                            Screen::AuthMethods {
-                                mut methods,
-                                required,
-                                ..
-                            },
-                        ..
-                    }) = self.providers.take()
-                        && chosen_index < methods.len()
-                    {
-                        let method = methods.remove(chosen_index);
-                        self.start_auth_method(method, required);
+            Screen::AuthMethods {
+                methods,
+                index,
+                query,
+                ..
+            } => {
+                let filtered = filtered_auth_indices(methods, query);
+                match key {
+                    Key::Enter => {
+                        let Some(&chosen_index) = filtered.get(*index) else {
+                            return;
+                        };
+                        if let Some(Dialog {
+                            screen:
+                                Screen::AuthMethods {
+                                    mut methods,
+                                    required,
+                                    ..
+                                },
+                            ..
+                        }) = self.providers.take()
+                            && chosen_index < methods.len()
+                        {
+                            let method = methods.remove(chosen_index);
+                            self.start_auth_method(method, required);
+                        }
                     }
-                } else {
-                    move_index(key, index, methods.len());
+                    Key::HistoryUp | Key::HistoryDown | Key::Home | Key::End => {
+                        move_index(key, index, filtered.len());
+                    }
+                    Key::Text(ch) if !ch.is_control() => {
+                        query.push(ch);
+                        *index = 0;
+                    }
+                    Key::Backspace => {
+                        query.pop();
+                        *index = 0;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -762,227 +893,50 @@ fn move_index(key: Key, index: &mut usize, len: usize) {
     }
 }
 
-impl Dialog {
-    pub(super) fn draw(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        selected: Option<&Selected>,
-        palette: &Palette,
-    ) {
-        let title = match &self.screen {
-            Screen::Edit(form) if form.create => " Add provider ",
-            Screen::Edit(_) => " Edit provider ",
-            Screen::Remove(_) => " Delete provider ",
-            Screen::AuthMethods {
-                required: Some(_), ..
-            } => " Authentication required ",
-            Screen::AuthMethods { .. } | Screen::Authenticating { .. } => " Authenticate ",
-            _ => " Providers ",
-        };
-        let width = area.width.saturating_sub(2).min(84);
-        let height = match &self.screen {
-            Screen::List { items, .. } => (items.len().clamp(1, 10) as u16) + 6,
-            Screen::Routes { items, .. } => (items.len().clamp(1, 10) as u16) + 6,
-            Screen::AuthMethods { methods, .. } => (methods.len().clamp(1, 10) as u16) + 7,
-            Screen::Edit(form) => form.visible().len() as u16 + 9,
-            _ => 8,
-        }
-        .min(area.height);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(palette.accent))
-            .style(Style::default().fg(palette.foreground).bg(palette.surface))
-            .title(title)
-            .title_style(Style::default().fg(palette.accent).bold());
-        let inner = block.inner(popup);
-        frame.render_widget(Clear, popup);
-        frame.render_widget(block, popup);
-        let [body, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
-        let (mut lines, hint) = self.contents(body, selected, palette);
-        if let Some(error) = &self.error {
-            lines.push(Line::from(error.as_str()).fg(palette.error));
-        }
-        let hint = if self.saving {
-            "Saving provider configuration…"
-        } else {
-            hint
-        };
-        let paragraph = Paragraph::new(lines);
-        let paragraph = if matches!(
-            &self.screen,
-            Screen::List { .. } | Screen::Routes { .. } | Screen::AuthMethods { .. }
-        ) {
-            paragraph
-        } else {
-            paragraph.wrap(Wrap { trim: false })
-        };
-        frame.render_widget(paragraph, body);
-        frame.render_widget(
-            Paragraph::new(hint)
-                .wrap(Wrap { trim: true })
-                .fg(palette.muted),
-            footer,
-        );
+fn filtered_providers<'a>(items: &'a [ProviderInfo], query: &str) -> Vec<&'a ProviderInfo> {
+    if query.is_empty() {
+        return items.iter().collect();
     }
-
-    fn contents<'a>(
-        &'a self,
-        area: Rect,
-        selected: Option<&'a Selected>,
-        palette: &Palette,
-    ) -> (Vec<Line<'a>>, &'static str) {
-        match &self.screen {
-            Screen::Loading => {
-                let lines = self
-                    .error
-                    .is_none()
-                    .then(|| Line::from("Loading providers…"))
-                    .into_iter()
-                    .collect();
-                (lines, "Esc close")
-            }
-            Screen::List { items, index } => {
-                if items.is_empty() {
-                    return (
-                        vec![Line::from("No providers configured")],
-                        "a add · Esc close",
-                    );
-                }
-                let rows = usize::from(area.height.saturating_sub(1)).clamp(1, 10);
-                let lines = items
-                    .iter()
-                    .enumerate()
-                    .skip(index.saturating_sub(rows - 1))
-                    .take(rows)
-                    .map(|(row, item)| {
-                        let active = selected.is_some_and(|selected| selected.id == item.id);
-                        option_line(
-                            format!(
-                                "{}  ·  {}{}",
-                                item.id,
-                                item.api_type,
-                                if active { "  ·  selected" } else { "" }
-                            ),
-                            row == *index,
-                            palette,
-                        )
-                    })
-                    .collect();
-                (
-                    lines,
-                    "↑/↓ browse · Enter select · a add · e edit · d delete · Esc close",
-                )
-            }
-            Screen::Routes { items, index } => {
-                let rows = usize::from(area.height.saturating_sub(1)).clamp(1, 10);
-                let mut lines: Vec<_> = items
-                    .iter()
-                    .enumerate()
-                    .skip(index.saturating_sub(rows - 1))
-                    .take(rows)
-                    .map(|(row, route)| {
-                        let url = route
-                            .current
-                            .as_ref()
-                            .map_or("disabled", |config| config.base_url.as_str());
-                        option_line(
-                            format!("{}  ·  {url}", route.provider_id),
-                            row == *index,
-                            palette,
-                        )
-                    })
-                    .collect();
-                if lines.is_empty() {
-                    lines.push(Line::from("No provider routes advertised"));
-                }
-                let hint = match items.get(*index) {
-                    Some(route) if !route.required => {
-                        "↑/↓ browse · Enter edit route · d disable · Esc close"
-                    }
-                    Some(_) => "↑/↓ browse · Enter edit route · Esc close",
-                    None => "Esc close",
-                };
-                (lines, hint)
-            }
-            Screen::Edit(form) => {
-                let mut lines: Vec<_> = form
-                    .visible()
-                    .iter()
-                    .map(|&kind| {
-                        let focused = kind == form.focused;
-                        let field = form.field(kind);
-                        let value = if kind == ProviderField::ApiType && focused {
-                            format!("◀ {} ▶", field.text())
-                        } else {
-                            field_value(field, focused)
-                        };
-                        option_line(format!("{}  {value}", kind.label()), focused, palette)
-                    })
-                    .collect();
-                if form.focused == ProviderField::ApiType {
-                    lines.push(Line::from("←/→ change provider type").fg(palette.muted));
-                }
-                (lines, "Tab / Shift+Tab field · Enter save · Esc back")
-            }
-            Screen::Remove(id) => (
-                vec![Line::from(format!("Delete provider {id}?"))],
-                "Enter delete · Esc back",
-            ),
-            Screen::AuthMethods { methods, index, .. } => {
-                let rows = usize::from(area.height.saturating_sub(2)).clamp(1, 10);
-                let mut lines: Vec<_> = methods
-                    .iter()
-                    .enumerate()
-                    .skip(index.saturating_sub(rows - 1))
-                    .take(rows)
-                    .map(|(row, method)| {
-                        let suffix = match method {
-                            AuthMethod::Terminal(_) => "  [terminal]",
-                            _ => "",
-                        };
-                        option_line(
-                            format!("{}{suffix}", auth_method_name(method)),
-                            row == *index,
-                            palette,
-                        )
-                    })
-                    .collect();
-                if let Some(description) = methods.get(*index).and_then(auth_method_description) {
-                    lines.push(Line::from(description).fg(palette.muted));
-                }
-                (
-                    lines,
-                    "↑/↓ choose an authentication method · Enter continue · Esc cancel",
-                )
-            }
-            Screen::Authenticating { method_name } => (
-                vec![Line::from(format!("Authenticating ({method_name})…"))],
-                "Esc cancel",
-            ),
-        }
-    }
+    let query = query.to_lowercase();
+    items
+        .iter()
+        .filter(|item| {
+            item.id.to_lowercase().contains(&query) || item.api_type.to_lowercase().contains(&query)
+        })
+        .collect()
 }
 
-fn option_line(text: String, focused: bool, palette: &Palette) -> Line<'static> {
-    if focused {
-        Line::from(format!("› {text}")).fg(palette.accent).bold()
-    } else {
-        Line::from(format!("  {text}"))
+fn filtered_routes<'a>(items: &'a [Route], query: &str) -> Vec<&'a Route> {
+    if query.is_empty() {
+        return items.iter().collect();
     }
+    let query = query.to_lowercase();
+    items
+        .iter()
+        .filter(|route| {
+            route.provider_id.0.to_lowercase().contains(&query)
+                || route
+                    .current
+                    .as_ref()
+                    .is_some_and(|config| config.base_url.to_lowercase().contains(&query))
+        })
+        .collect()
 }
 
-fn field_value(field: &Composer, focused: bool) -> String {
-    let mut value = field.text().to_owned();
-    if focused {
-        value.insert(field.cursor(), '▏');
+fn filtered_auth_indices(methods: &[AuthMethod], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return (0..methods.len()).collect();
     }
-    value
+    let query = query.to_lowercase();
+    methods
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, method)| {
+            let matches = auth_method_name(method).to_lowercase().contains(&query)
+                || method.id().0.to_lowercase().contains(&query)
+                || auth_method_description(method)
+                    .is_some_and(|desc| desc.to_lowercase().contains(&query));
+            matches.then_some(idx)
+        })
+        .collect()
 }

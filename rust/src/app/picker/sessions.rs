@@ -71,13 +71,8 @@ impl App {
             return;
         };
         self.session_request = self.session_request.wrapping_add(1);
-        if !self.ready && matches!(self.status, "Connecting" | "Reconnecting") {
-            *loading = true;
-            *error = None;
-            return;
-        }
-        *loading = self.ready
-            && self
+        if self.ready && !self.preparing_switch {
+            *loading = self
                 .actions
                 .unbounded_send(Action::ListSessions {
                     request_id: self.session_request,
@@ -89,7 +84,14 @@ impl App {
                     },
                 })
                 .is_ok();
-        *error = (!*loading).then(|| "Connect to an agent to list sessions".into());
+            *error = (!*loading).then(|| "Connect to an agent to list sessions".into());
+        } else if self.preparing_switch || matches!(self.status, "Connecting" | "Reconnecting") {
+            *loading = true;
+            *error = None;
+        } else {
+            *loading = false;
+            *error = Some("Connect to an agent to list sessions".into());
+        }
     }
 
     pub(in crate::app) fn sessions_received(
