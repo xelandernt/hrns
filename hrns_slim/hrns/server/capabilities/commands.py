@@ -22,9 +22,11 @@ __all__ = [
     "CommandContext",
     "CommandHandled",
     "CommandHandler",
+    "CommandNotice",
     "CommandPrompt",
     "CommandResult",
     "CommandStopReason",
+    "NoticeSeverity",
     "SlashCommand",
     "SlashCommands",
     "SupportsSlashCommands",
@@ -36,17 +38,35 @@ CommandStopReason: TypeAlias = Literal[
     "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"
 ]
 
+NoticeSeverity: TypeAlias = Literal["info", "warning", "error"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommandNotice:
+    """Live-only operational notice emitted by a slash command without polluting history."""
+
+    title: str
+    severity: NoticeSeverity | str = "info"
+    description: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.title.strip():
+            raise ValueError("Notice title must be non-empty.")
+
 
 @dataclass(frozen=True, kw_only=True)
 class CommandHandled:
     """Returned by a slash command that completed the turn without calling the agent.
 
-    ``message`` is optional plain text emitted as an agent message if the command did not
-    already emit its own structured events. ``usage`` and ``cost`` let commands that
-    invoke a model (such as ``/compact``) account for their token usage and spend.
+    ``message`` is optional plain text emitted as a persisted agent message if the command did
+    not already emit its own structured events. ``notice`` emits a live-only operational notice
+    (using ACP ``notice`` when supported, falling back to an agent message otherwise).
+    ``usage`` and ``cost`` let commands that invoke a model (such as ``/compact``) account for
+    their token usage and spend.
     """
 
     message: str | None = None
+    notice: CommandNotice | None = None
     usage: RunUsage | None = None
     cost: Decimal | None = None
     stop_reason: CommandStopReason = "end_turn"
@@ -76,6 +96,7 @@ class CommandContext(Generic[AgentDepsT]):
     model_settings: ModelSettings | None
     emit: Callable[[CapabilityEvent], Awaitable[None]]
     emit_text: Callable[[str], Awaitable[None]]
+    emit_notice: Callable[[CommandNotice], Awaitable[None]]
     replace_history: Callable[[list[ModelMessage]], None]
 
 

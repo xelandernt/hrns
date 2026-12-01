@@ -31,6 +31,7 @@ from .events import (
     CompactionEvent,
     CompactionSummaryChunk,
     ConfigOptionsUpdated,
+    NoticeReceived,
     PlanChanged,
     SessionMessageChunkReceived,
     SessionMessageReceived,
@@ -62,6 +63,7 @@ class RunOutcome:
     attachments: list[dict[str, Any]] = field(default_factory=list)
     compactions: list[dict[str, Any]] = field(default_factory=list)
     subagents: list[dict[str, Any]] = field(default_factory=list)
+    notices: list[dict[str, Any]] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -88,6 +90,8 @@ class RunOutcome:
             payload["compactions"] = self.compactions
         if self.subagents:
             payload["subagents"] = self.subagents
+        if self.notices:
+            payload["notices"] = self.notices
         return payload
 
 
@@ -115,6 +119,7 @@ class HeadlessRun:
         self._compactions: dict[str, dict[str, Any]] = {}
         self._subagents: dict[str, dict[str, Any]] = {}
         self._subagent_tools: dict[str, dict[str, dict[str, Any]]] = {}
+        self._notices: list[dict[str, Any]] = []
         self._started = time.monotonic()
         self._subscribers: list[Callable[[], None]] = []
         self._interaction_detected = False
@@ -316,6 +321,28 @@ class HeadlessRun:
             )
             entry["summary"] = str(entry.get("summary") or "") + event.text
             return
+        if isinstance(event, NoticeReceived):
+            record: dict[str, Any] = {
+                "severity": event.severity,
+                "title": event.title,
+            }
+            if event.description:
+                record["description"] = event.description
+            if event.meta:
+                record["meta"] = event.meta
+            if self._is_child_session(event.session_id):
+                record["sessionId"] = event.session_id
+            self._notices.append(record)
+            if self.stream:
+                detail = f" — {event.description}" if event.description else ""
+                if self._is_child_session(event.session_id):
+                    child = self._subagent_entry(event.session_id)
+                    self._status(
+                        f"subagent [{child['title']}] notice ({event.severity}): {event.title}{detail}"
+                    )
+                else:
+                    self._status(f"notice ({event.severity}): {event.title}{detail}")
+            return
         if isinstance(event, (ConfigOptionsUpdated, CommandsUpdated)):
             return
 
@@ -339,6 +366,7 @@ class HeadlessRun:
         self.outcome.thoughts = "".join(self._thought_parts)
         self.outcome.tools = list(self._tools.values())
         self.outcome.compactions = list(self._compactions.values())
+        self.outcome.notices = list(self._notices)
         subagents: list[dict[str, Any]] = []
         for child_id, entry in self._subagents.items():
             record = dict(entry)

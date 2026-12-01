@@ -207,3 +207,14 @@ class SessionMessageChunkReceived:
     message_id: str
     text: str
     meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class NoticeReceived:
+    """A live-only operational notice from the agent (``notice``)."""
+
+    session_id: str
+    severity: str
+    title: str
+    description: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)

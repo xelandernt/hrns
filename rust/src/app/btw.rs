@@ -4,7 +4,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
-use crate::acp::Action;
+use crate::acp::{Action, NoticeEvent};
 use crate::theme::Palette;
 use crate::transcript::{Role, Transcript, wrap};
 
@@ -16,6 +16,7 @@ pub(super) struct BtwModal {
     pub(super) request_id: u64,
     pub(super) question: String,
     pub(super) answer: String,
+    pub(super) has_output: bool,
     pub(super) transcript: Transcript,
     pub(super) streaming: bool,
     pub(super) error: Option<String>,
@@ -29,6 +30,7 @@ impl BtwModal {
             request_id,
             question,
             answer: String::new(),
+            has_output: false,
             transcript: Transcript::headless(),
             streaming: true,
             error: None,
@@ -39,12 +41,18 @@ impl BtwModal {
 
     fn append_chunk(&mut self, text: String) {
         self.answer.push_str(&text);
+        self.has_output = true;
         self.transcript.append(Role::Agent, text);
+    }
+
+    fn push_notice(&mut self, notice: NoticeEvent) {
+        self.has_output = true;
+        self.transcript.push_notice(notice);
     }
 
     fn finish(&mut self, cancelled: bool) {
         self.streaming = false;
-        if cancelled && self.answer.is_empty() && self.error.is_none() {
+        if cancelled && !self.has_output && self.error.is_none() {
             self.error = Some("Cancelled".into());
         }
     }
@@ -124,13 +132,13 @@ impl BtwModal {
             .collect();
         frame.render_widget(Paragraph::new(question_lines), question_area);
 
-        if self.answer.is_empty() && self.streaming {
+        if !self.has_output && self.streaming {
             let spinner = SPINNER[(animation_tick % SPINNER.len() as u128) as usize];
             frame.render_widget(
                 Paragraph::new(Line::from(format!("{spinner} Thinking…")).fg(palette.muted)),
                 body_area,
             );
-        } else if self.answer.is_empty()
+        } else if !self.has_output
             && let Some(error) = &self.error
         {
             let error_lines: Vec<Line<'_>> = wrap(error, usize::from(body_area.width.max(1)))
@@ -165,6 +173,16 @@ impl BtwModal {
                     .style(Style::default().fg(palette.foreground).bg(palette.surface)),
                 answer_area,
             );
+            if answer_area.x > popup.x + 1 {
+                for (row, color) in visible.notice_borders {
+                    frame.buffer_mut().set_string(
+                        answer_area.x - 1,
+                        answer_area.y + row,
+                        "│",
+                        Style::default().fg(color).bg(palette.surface),
+                    );
+                }
+            }
             if error_height > 0 {
                 frame.render_widget(Paragraph::new(error_lines), error_area);
             }
@@ -233,6 +251,14 @@ impl App {
             && modal.request_id == request_id
         {
             modal.append_chunk(text);
+        }
+    }
+
+    pub(super) fn btw_notice(&mut self, request_id: u64, notice: NoticeEvent) {
+        if let Some(modal) = &mut self.btw
+            && modal.request_id == request_id
+        {
+            modal.push_notice(notice);
         }
     }
 

@@ -10,7 +10,9 @@ use agent_client_protocol::v1::schema::ToolCallStatus;
 
 pub(crate) use self::actions::ACTION_FRAME_MILLIS;
 use self::actions::ActionBlocks;
-use crate::acp::{CompactionEvent, CompactionPhase, PermissionRequest, ToolDisplay};
+use crate::acp::{
+    CompactionEvent, CompactionPhase, NoticeEvent, NoticeLevel, PermissionRequest, ToolDisplay,
+};
 use entry::{CompactionMeta, Entry};
 pub use entry::{ManualApproval, Role};
 pub(crate) use entry::{inline as inline_markdown, markdown_heading};
@@ -53,10 +55,30 @@ impl Transcript {
     }
 
     pub fn push(&mut self, role: Role, text: String) {
-        self.push_entry(role, text, false, false);
+        self.push_entry(role, text, false, false, false);
     }
 
-    fn push_entry(&mut self, role: Role, mut text: String, expanded: bool, live: bool) {
+    pub fn push_notice(&mut self, notice: NoticeEvent) {
+        let role = match notice.severity {
+            NoticeLevel::Info => Role::Note,
+            NoticeLevel::Warning => Role::Warning,
+            NoticeLevel::Error => Role::Error,
+        };
+        let (text, has_title) = match notice.description {
+            Some(description) => (format!("{}\n{description}", notice.title), true),
+            None => (notice.title, false),
+        };
+        self.push_entry(role, text, false, false, has_title);
+    }
+
+    fn push_entry(
+        &mut self,
+        role: Role,
+        mut text: String,
+        expanded: bool,
+        live: bool,
+        notice_title: bool,
+    ) {
         self.output_pending |= !self.following;
         text.retain(|ch| ch == '\n' || !ch.is_control());
         if matches!(role, Role::User | Role::Agent) {
@@ -83,6 +105,7 @@ impl Transcript {
             tool_status: None,
             compaction: None,
             approval: None,
+            notice_title,
             action_heading: false,
             action_visible: true,
             action_preview: false,
@@ -157,6 +180,7 @@ impl Transcript {
             tool_status: Some(status),
             compaction: None,
             approval: None,
+            notice_title: false,
             action_heading: false,
             action_visible: true,
             action_preview: false,
@@ -276,6 +300,7 @@ impl Transcript {
             tool_status: None,
             compaction: Some(meta),
             approval: None,
+            notice_title: false,
             action_heading: false,
             action_visible: true,
             action_preview: false,
@@ -484,7 +509,7 @@ impl Transcript {
                 self.register_action(index, live);
             }
         } else {
-            self.push_entry(role, text, expand_new, live);
+            self.push_entry(role, text, expand_new, live, false);
         }
     }
 }

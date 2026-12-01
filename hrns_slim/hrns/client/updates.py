@@ -17,6 +17,7 @@ from acp.schema import (
     SessionInfoUpdate,
     SessionUpdateCompactionSummaryChunk,
     SessionUpdateCompactionUpdate,
+    SessionUpdateNotice,
     SessionUpdateSessionMessage,
     SessionUpdateSessionMessageChunk,
     SessionUpdateSubagentUpdate,
@@ -34,6 +35,7 @@ from .events import (
     CompactionSummaryChunk,
     ConfigOptionsUpdated,
     ModesUpdated,
+    NoticeReceived,
     PlanChanged,
     SessionInfoChanged,
     SessionMessageChunkReceived,
@@ -252,6 +254,17 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
                     meta=raw_meta,
                 )
             )
+        return
+    if isinstance(update, SessionUpdateNotice):
+        bus.publish(
+            NoticeReceived(
+                session_id=session_id,
+                severity=str(update.severity),
+                title=update.title,
+                description=update.description,
+                meta=raw_meta,
+            )
+        )
         return
     if isinstance(update, SessionInfoUpdate):
         bus.publish(SessionInfoChanged(session_id=session_id, title=update.title))

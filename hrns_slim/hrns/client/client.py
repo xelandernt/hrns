@@ -26,6 +26,7 @@ from acp.schema import (
     DeniedOutcome,
     ElicitationCapabilities,
     FileSystemCapabilities,
+    NoticeCapabilities,
     PermissionOption,
     PlanCapabilities,
     RequestPermissionResponse,
@@ -129,6 +130,7 @@ class HrnsAcpClient:
             terminal=TERMINAL in offered,
             session=ClientSessionCapabilities(
                 compaction=CompactionCapabilities(),
+                notices=NoticeCapabilities(),
                 config_options=SessionConfigOptionsCapabilities(
                     boolean=BooleanConfigOptionCapabilities(),
                 ),

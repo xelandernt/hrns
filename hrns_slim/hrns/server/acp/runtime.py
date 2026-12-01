@@ -231,6 +231,10 @@ class SessionRuntime(
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.compaction is not None
 
+    def _supports_notices(self) -> bool:
+        caps = self._client_capabilities
+        return caps is not None and caps.session is not None and caps.session.notices is not None
+
     def _supports_plan_updates(self) -> bool:
         caps = self._client_capabilities
         return caps is not None and caps.plan is not None
@@ -264,6 +268,9 @@ class SessionRuntime(
 
     def _replayable_update(self, update: SessionUpdate) -> SessionUpdate | None:
         """Translate or gate persisted updates for the attached client's capabilities."""
+        if isinstance(update, schema.SessionUpdateNotice):
+            # Per ACP session-notices RFD, notices are live-only and never replayed.
+            return None
         if isinstance(
             update,
             (
@@ -704,12 +711,12 @@ class SessionRuntime(
             matched_command = self.match_handled_command(prompt)
             if matched_command is not None:
                 command, arguments = matched_command
-                await self._record_user_blocks(turn, prompt)
                 handled_response, rewritten_text = await self._dispatch_slash_command(
-                    state, turn, command, arguments
+                    state, turn, prompt, command, arguments
                 )
                 if handled_response is not None:
                     return handled_response
+                await self._record_user_blocks(turn, prompt)
                 if rewritten_text is not None:
                     user_content = [rewritten_text]
                 # A command that declared ``requires_model=False`` skipped model validation at

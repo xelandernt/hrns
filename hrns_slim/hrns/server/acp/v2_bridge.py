@@ -8,7 +8,7 @@ keys and no custom notification.
 
 What the v2 schema has no place for, this bridge does not invent. Client filesystem and
 terminal capabilities are v1-only, so the v2 leg serves tools from the workspace.
-Plan, compaction and available-command updates are baseline in v2, so they keep
+Plan, compaction, notices and available-command updates are baseline in v2, so they keep
 flowing. A v2 client may still receive the ``hrns/skills`` metadata, which is prompt
 plumbing rather than usage or execution state.
 """
@@ -182,11 +182,15 @@ def _client_capabilities(capabilities: _V2.ClientCapabilities | None) -> v1.Clie
     """Translate v2 client capabilities into the v1 shape the runtime reads.
 
     A v2 client has no filesystem or terminal methods, so those stay unset and the
-    runtime serves both from the workspace. Plans, compaction, and subagent sessions are
-    baseline in v2 and elicitation is advertised by the client, so all keep flowing to the
-    v1 runtime.
+    runtime serves both from the workspace. Plans, compaction, notices, and subagent
+    sessions are baseline in v2 and elicitation is advertised by the client, so all keep
+    flowing to the v1 runtime.
     """
-    payload: dict[str, Any] = {"plan": {}, "session": {"compaction": {}}, "subagents": {}}
+    payload: dict[str, Any] = {
+        "plan": {},
+        "session": {"compaction": {}, "notices": {}},
+        "subagents": {},
+    }
     if capabilities is None:
         return v1.ClientCapabilities.model_validate(payload)
     if capabilities.elicitation is not None:

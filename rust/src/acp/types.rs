@@ -227,12 +227,27 @@ pub struct SubagentEvent {
     pub effort: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeEvent {
+    pub severity: NoticeLevel,
+    pub title: String,
+    pub description: Option<String>,
+}
+
 pub enum SubagentStreamEvent {
     Tool { id: String, display: ToolDisplay },
     UserChunk(String),
     Chunk(String),
     Thought(String),
     SessionMessage { incoming: bool, text: String },
+    Notice(NoticeEvent),
 }
 
 #[derive(Deserialize)]
@@ -443,6 +458,10 @@ pub enum Event {
         request_id: u64,
         text: String,
     },
+    BtwNotice {
+        request_id: u64,
+        notice: NoticeEvent,
+    },
     BtwFinished {
         request_id: u64,
         cancelled: bool,
@@ -464,6 +483,7 @@ pub enum Event {
     Chunk(String),
     Thought(String),
     CommandStatus(String),
+    Notice(NoticeEvent),
     Warning(String),
     End {
         interrupted: bool,

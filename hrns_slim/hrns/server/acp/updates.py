@@ -12,7 +12,7 @@ from typing import Literal
 from acp import schema
 from pydantic_ai.tools import AgentDepsT
 
-from hrns.server.capabilities.commands import SlashCommand
+from hrns.server.capabilities.commands import NoticeSeverity, SlashCommand
 
 CompactionStatus = Literal["in_progress", "completed", "failed", "cancelled"]
 CompactionMode = Literal["auto", "manual"]
@@ -49,6 +49,30 @@ def update_agent_message_text(text: str) -> schema.AgentMessageChunk:
 
 def update_agent_thought_text(text: str) -> schema.AgentThoughtChunk:
     return schema.AgentThoughtChunk(session_update="agent_thought_chunk", content=text_block(text))
+
+
+def update_notice(
+    title: str,
+    *,
+    severity: NoticeSeverity | str = "info",
+    description: str | None = None,
+    meta: dict[str, object] | None = None,
+) -> schema.SessionUpdateNotice:
+    if not title.strip():
+        raise ValueError("Notice title must be non-empty.")
+    return schema.SessionUpdateNotice(
+        session_update="notice",
+        severity=severity,
+        title=title,
+        description=description,
+        field_meta=meta,
+    )
+
+
+def notice_fallback_text(title: str, description: str | None = None) -> str:
+    if description:
+        return f"{title}: {description}"
+    return title
 
 
 def start_tool_call(

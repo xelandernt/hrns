@@ -338,6 +338,9 @@ impl SubagentSessions {
                 }
                 child.transcript.tool(id, display, live);
             }
+            SubagentStreamEvent::Notice(notice) => {
+                child.transcript.push_notice(notice);
+            }
         }
         child.parent_tool_call_id.clone()
     }

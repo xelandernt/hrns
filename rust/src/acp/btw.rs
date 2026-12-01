@@ -16,7 +16,7 @@ use futures::stream::FuturesUnordered;
 use crate::elicitation;
 
 use super::rpc::{delete_session, request_error};
-use super::tools::content_text;
+use super::tools::{content_text, parse_notice};
 use super::{Event, Events, NonChildSessions, SessionFeatures, SessionHandle, send_fork_request};
 
 pub(super) type BtwCleanupFuture = LocalBoxFuture<'static, ()>;
@@ -214,13 +214,21 @@ async fn dispatch_btw_message(
 ) -> Result<(), Error> {
     MatchDispatch::new(dispatch)
         .if_notification(async |notification: SessionNotification| {
-            if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
-                && let Some(text) = content_text(&chunk.content)
-            {
-                let _ = events.unbounded_send(Event::BtwChunk {
-                    request_id,
-                    text: text.into_owned(),
-                });
+            match notification.update {
+                SessionUpdate::AgentMessageChunk(chunk) => {
+                    if let Some(text) = content_text(&chunk.content) {
+                        let _ = events.unbounded_send(Event::BtwChunk {
+                            request_id,
+                            text: text.into_owned(),
+                        });
+                    }
+                }
+                SessionUpdate::Notice(notice) => {
+                    if let Some(notice) = parse_notice(notice) {
+                        let _ = events.unbounded_send(Event::BtwNotice { request_id, notice });
+                    }
+                }
+                _ => {}
             }
             Ok(())
         })

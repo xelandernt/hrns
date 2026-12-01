@@ -177,6 +177,7 @@ pub(super) struct Entry {
     pub(super) tool_status: Option<ToolCallStatus>,
     pub(super) compaction: Option<CompactionMeta>,
     pub(super) approval: Option<ManualApproval>,
+    pub(super) notice_title: bool,
     pub(super) action_heading: bool,
     pub(super) action_visible: bool,
     pub(super) action_preview: bool,
@@ -254,7 +255,12 @@ impl Entry {
         if let Some(range) = self.rows.get(row) {
             let text = &self.text[range.clone()];
             if let Some(color) = self.role.notice_color(palette) {
-                return notice_line(&self.text, range.clone(), color, is_command);
+                let title_end = self
+                    .notice_title
+                    .then(|| self.text.find('\n').unwrap_or(self.text.len()));
+                let in_title = title_end.is_some_and(|end| range.end <= end);
+                let line = notice_line(&self.text, range.clone(), color, is_command);
+                return if in_title { line.bold() } else { line };
             }
             if let Some(meta) = &self.compaction {
                 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];

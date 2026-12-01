@@ -33,7 +33,9 @@ from pydantic_ai.usage import UsageLimits
 from hrns.server.capabilities import (
     CommandContext,
     CommandHandled,
+    CommandNotice,
     CommandPrompt,
+    NoticeSeverity,
     PlanStore,
     SlashCommand,
     bind_invoked_skills,
@@ -84,6 +86,12 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
     ) -> Callable[[RunContext[AgentDepsT]], ModelSettings]: ...
 
     async def _save(self, state: SessionState[AgentDepsT]) -> None: ...
+
+    def _supports_notices(self) -> bool: ...
+
+    async def _record_user_blocks(
+        self, turn: _TurnState, prompt: Sequence[PromptContentBlock]
+    ) -> None: ...
 
     async def _deliver_update(self, update: SessionUpdate) -> None: ...
 
@@ -189,6 +197,22 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         for chunk in chunk_text(text):
             await self._deliver_update(updates.update_agent_message_text(chunk))
 
+    async def _deliver_notice(
+        self,
+        title: str,
+        *,
+        severity: NoticeSeverity | str = "info",
+        description: str | None = None,
+        meta: dict[str, object] | None = None,
+    ) -> None:
+        """Deliver a live-only notice, falling back to an agent message when unsupported."""
+        if self._supports_notices():
+            await self._deliver_update(
+                updates.update_notice(title, severity=severity, description=description, meta=meta)
+            )
+            return
+        await self._deliver_text(updates.notice_fallback_text(title, description))
+
     async def _handle_btw_command(
         self,
         state: SessionState[AgentDepsT],
@@ -200,7 +224,10 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
                 await self._deliver_update(updates.update_user_message(block))
         question = arguments.strip()
         if not question:
-            await self._deliver_text("Use /btw <question> to ask a side question.")
+            await self._deliver_notice(
+                "Use /btw <question> to ask a side question.",
+                severity="warning",
+            )
             return schema.PromptResponse(stop_reason="end_turn")
 
         await self._ensure_model_ready(state.model)
@@ -284,8 +311,10 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             # tool call anyway, block_tool_execute prevented execution and request_limit=1
             # stopped the loop before a second request.
             if not streamed_any:
-                await self._deliver_text(
-                    "Could not answer without calling tools. Ask in the main session instead."
+                await self._deliver_notice(
+                    "Could not answer without calling tools",
+                    severity="warning",
+                    description="Ask in the main session instead.",
                 )
             return schema.PromptResponse(stop_reason="end_turn")
 
@@ -325,6 +354,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         self,
         state: SessionState[AgentDepsT],
         turn: _TurnState,
+        prompt: Sequence[PromptContentBlock],
         command: SlashCommand[AgentDepsT],
         arguments: str,
     ) -> tuple[schema.PromptResponse | None, str | None]:
@@ -340,16 +370,42 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         )
 
         new_history: list[ModelMessage] | None = None
+        recorded_user = False
+
+        async def ensure_user_recorded() -> None:
+            nonlocal recorded_user
+            if not recorded_user:
+                recorded_user = True
+                await self._record_user_blocks(turn, prompt)
 
         def replace_history(messages: list[ModelMessage]) -> None:
             nonlocal new_history
             new_history = list(messages)
 
         async def emit(event: CapabilityEvent) -> None:
+            await ensure_user_recorded()
             await self._emit_event(turn, event)
 
         async def emit_text(text: str) -> None:
+            await ensure_user_recorded()
             await self._emit_text(turn, text, thought=False)
+
+        async def emit_notice(notice: CommandNotice) -> None:
+            if self._supports_notices():
+                await self._deliver_notice(
+                    notice.title,
+                    severity=notice.severity,
+                    description=notice.description,
+                )
+                return
+            # Per ACP session-notices RFD, falling back to an agent message uses normal
+            # message-history semantics so older v1 clients still see it.
+            await ensure_user_recorded()
+            await self._emit_text(
+                turn,
+                updates.notice_fallback_text(notice.title, notice.description),
+                thought=False,
+            )
 
         command_ctx = CommandContext[AgentDepsT](
             session_id=state.session_id,
@@ -362,6 +418,7 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             model_settings=effective_settings,
             emit=emit,
             emit_text=emit_text,
+            emit_notice=emit_notice,
             replace_history=replace_history,
         )
         try:
@@ -369,19 +426,24 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         except asyncio.CancelledError:
             with anyio.CancelScope(shield=True):
                 await self._finish_outstanding_compactions(turn, status="cancelled", record=True)
-                await self._commit_turn(state, turn)
+                if turn.updates or new_history is not None:
+                    await self._commit_turn(state, turn)
             return schema.PromptResponse(stop_reason="cancelled"), None
         if isinstance(result, CommandHandled):
+            if result.notice is not None:
+                await emit_notice(result.notice)
             if result.message:
+                await ensure_user_recorded()
                 await self._emit_text(turn, result.message, thought=False)
             if new_history is not None:
                 state.history = new_history
             if result.cost is not None:
                 state.cost = (state.cost or Decimal(0)) + result.cost
-            try:
-                await self._commit_turn(state, turn)
-            except asyncio.CancelledError:
-                return schema.PromptResponse(stop_reason="cancelled"), None
+            if turn.updates or new_history is not None or result.cost is not None:
+                try:
+                    await self._commit_turn(state, turn)
+                except asyncio.CancelledError:
+                    return schema.PromptResponse(stop_reason="cancelled"), None
             return (
                 schema.PromptResponse(
                     stop_reason=result.stop_reason,

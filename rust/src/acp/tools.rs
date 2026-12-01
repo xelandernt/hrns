@@ -3,16 +3,17 @@ use std::collections::HashMap;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    AvailableCommandInput, CompactionStatus, ContentBlock, IdleStopReason, PlanUpdateContent,
-    SessionUpdate, StateUpdate, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolKind,
+    AvailableCommandInput, CompactionStatus, ContentBlock, IdleStopReason, Notice, NoticeSeverity,
+    PlanUpdateContent, SessionUpdate, StateUpdate, ToolCallContent, ToolCallLocation,
+    ToolCallStatus, ToolKind,
 };
 
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use crate::tool_input;
 
 use super::{
-    AgentCommand, CompactionEvent, CompactionPhase, Event, PlanContent, PlanUpdateEvent,
-    SubagentEvent, SubagentPhase, SubagentStreamEvent,
+    AgentCommand, CompactionEvent, CompactionPhase, Event, NoticeEvent, NoticeLevel, PlanContent,
+    PlanUpdateEvent, SubagentEvent, SubagentPhase, SubagentStreamEvent,
 };
 
 fn sanitize_single_line(mut text: String) -> String {
@@ -23,6 +24,29 @@ fn sanitize_single_line(mut text: String) -> String {
 fn sanitize_multiline(mut text: String) -> String {
     text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
     text.replace('\t', "    ")
+}
+
+pub(super) fn parse_notice(notice: Notice) -> Option<NoticeEvent> {
+    let title = sanitize_single_line(notice.title);
+    if title.trim().is_empty() {
+        return None;
+    }
+    let description = notice
+        .description
+        .map(sanitize_multiline)
+        .filter(|text| !text.trim().is_empty());
+    let severity = match notice.severity {
+        NoticeSeverity::Warning => NoticeLevel::Warning,
+        NoticeSeverity::Error => NoticeLevel::Error,
+        // Per ACP session-notices RFD, unknown severities render generically as info.
+        NoticeSeverity::Info | NoticeSeverity::Other(_) => NoticeLevel::Info,
+        _ => NoticeLevel::Info,
+    };
+    Some(NoticeEvent {
+        severity,
+        title,
+        description,
+    })
 }
 
 pub(super) fn text_update(
@@ -192,6 +216,7 @@ pub(super) fn text_update(
                 text: text.into_owned(),
             })
         }
+        SessionUpdate::Notice(notice) => parse_notice(notice).map(Event::Notice),
         SessionUpdate::SubagentUpdate(update) => {
             let title = match update.title {
                 MaybeUndefined::Value(value) if !value.trim().is_empty() => {
@@ -323,6 +348,7 @@ pub(super) fn subagent_stream_update(
                 display: state.display(),
             }
         }
+        SessionUpdate::Notice(notice) => SubagentStreamEvent::Notice(parse_notice(notice)?),
         _ => return None,
     };
     Some(Event::SubagentStream {

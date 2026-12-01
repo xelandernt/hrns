@@ -47,7 +47,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 from pydantic_ai_harness.compaction._summary import is_summary_part
 
-from .commands import CommandContext, CommandHandled, SlashCommand
+from .commands import CommandContext, CommandHandled, CommandNotice, SlashCommand
 
 __all__ = [
     "Compaction",
@@ -367,12 +367,22 @@ class Compaction(AbstractCapability[AgentDepsT]):
         focus = ctx.arguments.strip() or None
         messages = list(ctx.history)
         if not messages:
-            return CommandHandled(message="Nothing to compact yet — conversation history is empty.")
+            return CommandHandled(
+                notice=CommandNotice(
+                    severity="info",
+                    title="Nothing to compact yet",
+                    description="Conversation history is empty.",
+                )
+            )
 
         model = self.summarizer_model if self.summarizer_model is not None else ctx.model
         if model is None:
             return CommandHandled(
-                message="Cannot compact: no model is configured for this session."
+                notice=CommandNotice(
+                    severity="warning",
+                    title="Cannot compact",
+                    description="No model is configured for this session.",
+                )
             )
 
         compaction_id = f"cmp_{uuid4().hex[:12]}"

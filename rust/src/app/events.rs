@@ -1,6 +1,6 @@
 use agent_client_protocol::v1::schema::ToolKind;
 
-use crate::acp::{Event, PermissionRequest, PlanUpdateEvent};
+use crate::acp::{Event, PermissionRequest, PlanUpdateEvent, SubagentStreamEvent};
 use crate::attachments::MAX_PROMPT_BYTES;
 use crate::elicitation::FormState;
 use crate::mcp_types::ConsentDecision;
@@ -310,6 +310,7 @@ impl App {
                     .push(Role::Error, format!("Could not fork session: {error}"));
             }
             Event::BtwChunk { request_id, text } => self.btw_chunk(request_id, text),
+            Event::BtwNotice { request_id, notice } => self.btw_notice(request_id, notice),
             Event::BtwFinished {
                 request_id,
                 cancelled,
@@ -335,12 +336,20 @@ impl App {
             }
             Event::SubagentUpdated(event) => self.handle_subagent_updated(event),
             Event::SubagentStream { session_id, event } => {
-                self.handle_subagent_stream(session_id, event);
+                if !self.transcript.replaying() || !matches!(event, SubagentStreamEvent::Notice(_))
+                {
+                    self.handle_subagent_stream(session_id, event);
+                }
             }
             Event::UserChunk(text) => self.transcript.append(Role::User, text),
             Event::Chunk(text) => self.transcript.append(Role::Agent, text),
             Event::Thought(text) => self.transcript.append_thought(text, self.turns > 0),
             Event::CommandStatus(text) => self.command_status = Some(text),
+            Event::Notice(notice) => {
+                if !self.transcript.replaying() {
+                    self.transcript.push_notice(notice);
+                }
+            }
             Event::Warning(text) => self.transcript.push(Role::Warning, text),
             Event::Error(text) => {
                 if !self.ready {
