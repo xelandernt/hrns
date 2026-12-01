@@ -9,7 +9,7 @@ use crate::mcp_types::ConsentDecision;
 use crate::transcript::{ManualApproval, Role};
 
 use super::picker;
-use super::{App, Key, LocalEffect, MCP_CONSENT_CHOICES, ScrollBar};
+use super::{App, Key, LocalEffect, MCP_CONSENT_CHOICES, ScrollBar, ScrollDrag};
 
 impl App {
     pub fn paste(&mut self, text: &str) {
@@ -75,12 +75,16 @@ impl App {
             }
             return false;
         }
-        if self.picker.is_some()
-            || self.providers.is_some()
-            || !(self.transcript_area.contains(position)
-                || self
-                    .scroll_bar
-                    .is_some_and(|bar| bar.area.contains(position)))
+        if self.picker.is_some() || self.providers.is_some() {
+            return false;
+        }
+        if self.plan_panel.open && self.plan_panel.area.contains(position) {
+            return self.plan_panel.scroll_by(rows);
+        }
+        if !(self.transcript_area.contains(position)
+            || self
+                .scroll_bar
+                .is_some_and(|bar| bar.area.contains(position)))
         {
             return false;
         }
@@ -90,14 +94,28 @@ impl App {
 
     /// Tracks what the pointer is over so the scrollbar thumb and follow control highlight.
     pub fn pointer_move(&mut self, position: Position) -> bool {
-        let over_bar = self
-            .scroll_bar
-            .is_some_and(|bar| bar.area.contains(position));
-        let over_follow = self.follow_area.is_some_and(|area| area.contains(position));
-        if (over_bar, over_follow) == (self.bar_hover, self.follow_hover) {
+        let modal_active = self.picker.is_some() || self.providers.is_some() || self.btw.is_some();
+        let in_subagent = self.child_sessions.active_view_id().is_some();
+        let over_bar = !modal_active
+            && self
+                .scroll_bar
+                .is_some_and(|bar| bar.area.contains(position));
+        let over_plan_bar = !modal_active
+            && !in_subagent
+            && self
+                .plan_panel
+                .scroll_bar
+                .is_some_and(|bar| bar.area.contains(position));
+        let over_follow = !modal_active
+            && !in_subagent
+            && self.follow_area.is_some_and(|area| area.contains(position));
+        if (over_bar, over_plan_bar, over_follow)
+            == (self.bar_hover, self.plan_panel.bar_hover, self.follow_hover)
+        {
             return false;
         }
         self.bar_hover = over_bar;
+        self.plan_panel.bar_hover = over_plan_bar;
         self.follow_hover = over_follow;
         true
     }
@@ -105,20 +123,14 @@ impl App {
     pub fn pointer_down(&mut self, position: Position) -> bool {
         if self.child_sessions.active_view_id().is_some() {
             if let Some(bar) = self.scroll_bar.filter(|bar| bar.area.contains(position)) {
-                let row = position.y.saturating_sub(bar.area.y);
-                let start = self.thumb_start(bar);
-                if row >= start && row < start.saturating_add(bar.thumb) {
-                    self.scroll_drag = Some(row - start);
-                } else {
-                    let grab = bar.thumb / 2;
-                    let top = self.scroll_top_at(bar, row, grab);
-                    if let Some(child) = self.child_sessions.active_view_mut() {
-                        child.transcript.scroll_to(top);
-                    }
-                    let start = self.thumb_start(bar);
-                    self.scroll_drag =
-                        Some(row.saturating_sub(start).min(bar.thumb.saturating_sub(1)));
+                let (new_top, grab) =
+                    Self::begin_bar_drag(bar, position.y, self.transcript_scroll_top());
+                if let Some(top) = new_top
+                    && let Some(child) = self.child_sessions.active_view_mut()
+                {
+                    child.transcript.scroll_to(top);
                 }
+                self.scroll_drag = Some(ScrollDrag::Transcript(grab));
                 return true;
             }
             if let Some(child) = self.child_sessions.active_view_mut() {
@@ -131,6 +143,18 @@ impl App {
         }
         if self.picker.is_some() || self.providers.is_some() || self.btw.is_some() {
             return false;
+        }
+        if let Some(bar) = self
+            .plan_panel
+            .scroll_bar
+            .filter(|bar| bar.area.contains(position))
+        {
+            let (new_top, grab) = Self::begin_bar_drag(bar, position.y, self.plan_panel.scroll);
+            if let Some(top) = new_top {
+                self.plan_panel.scroll_to(top);
+            }
+            self.scroll_drag = Some(ScrollDrag::Plan(grab));
+            return true;
         }
         if self.follow_area.is_some_and(|area| area.contains(position)) {
             self.follow_pressed = true;
@@ -153,33 +177,42 @@ impl App {
             }
             return self.transcript.toggle_disclosure_at(relative_row);
         };
-        let row = position.y.saturating_sub(bar.area.y);
-        let start = self.thumb_start(bar);
-        if row >= start && row < start.saturating_add(bar.thumb) {
-            self.scroll_drag = Some(row - start);
-        } else {
-            // A press on the track centres the thumb on the pointer, then drags from there.
-            let grab = bar.thumb / 2;
-            self.transcript
-                .scroll_to(self.scroll_top_at(bar, row, grab));
-            let start = self.thumb_start(bar);
-            self.scroll_drag = Some(row.saturating_sub(start).min(bar.thumb.saturating_sub(1)));
+        let (new_top, grab) = Self::begin_bar_drag(bar, position.y, self.transcript_scroll_top());
+        if let Some(top) = new_top {
+            self.transcript.scroll_to(top);
         }
+        self.scroll_drag = Some(ScrollDrag::Transcript(grab));
         true
     }
 
     pub fn pointer_drag(&mut self, position: Position) -> bool {
-        let (Some(bar), Some(grab)) = (self.scroll_bar, self.scroll_drag) else {
+        let Some(drag) = self.scroll_drag else {
             return false;
         };
-        let row = position.y.saturating_sub(bar.area.y);
-        let top = self.scroll_top_at(bar, row, grab);
-        if let Some(child) = self.child_sessions.active_view_mut() {
-            child.transcript.scroll_to(top);
-        } else {
-            self.transcript.scroll_to(top);
+        match drag {
+            ScrollDrag::Transcript(grab) => {
+                let Some(bar) = self.scroll_bar else {
+                    return false;
+                };
+                let row = position.y.saturating_sub(bar.area.y);
+                let top = Self::scroll_top_at(bar, row, grab);
+                if let Some(child) = self.child_sessions.active_view_mut() {
+                    child.transcript.scroll_to(top);
+                } else {
+                    self.transcript.scroll_to(top);
+                }
+                true
+            }
+            ScrollDrag::Plan(grab) => {
+                let Some(bar) = self.plan_panel.scroll_bar else {
+                    return false;
+                };
+                let row = position.y.saturating_sub(bar.area.y);
+                let top = Self::scroll_top_at(bar, row, grab);
+                self.plan_panel.scroll_to(top);
+                true
+            }
         }
-        true
     }
 
     pub fn pointer_up(&mut self, position: Position) -> bool {
@@ -197,15 +230,31 @@ impl App {
         changed
     }
 
-    fn thumb_start(&self, bar: ScrollBar) -> u16 {
+    fn transcript_scroll_top(&self) -> usize {
+        self.child_sessions
+            .active_view()
+            .map_or_else(|| self.transcript.top(), |child| child.transcript.top())
+    }
+
+    /// Starts a scrollbar drag, returning `(new_top, grab_offset)` when clicking the track jumps.
+    fn begin_bar_drag(bar: ScrollBar, y: u16, current_top: usize) -> (Option<usize>, u16) {
+        let row = y.saturating_sub(bar.area.y);
+        let start = Self::thumb_start(bar, current_top);
+        if row >= start && row < start.saturating_add(bar.thumb) {
+            return (None, row - start);
+        }
+        // A press on the track centres the thumb on the pointer, then drags from there.
+        let top = Self::scroll_top_at(bar, row, bar.thumb / 2);
+        let start = Self::thumb_start(bar, top);
+        let grab = row.saturating_sub(start).min(bar.thumb.saturating_sub(1));
+        (Some(top), grab)
+    }
+
+    fn thumb_start(bar: ScrollBar, top: usize) -> u16 {
         let travel = bar.area.height.saturating_sub(bar.thumb);
         if travel == 0 || bar.max_top == 0 {
             return 0;
         }
-        let top = self
-            .child_sessions
-            .active_view()
-            .map_or_else(|| self.transcript.top(), |child| child.transcript.top());
         let offset = top
             .saturating_mul(usize::from(travel))
             .saturating_add(bar.max_top / 2)
@@ -213,7 +262,7 @@ impl App {
         u16::try_from(offset).unwrap_or(travel).min(travel)
     }
 
-    fn scroll_top_at(&self, bar: ScrollBar, row: u16, grab: u16) -> usize {
+    fn scroll_top_at(bar: ScrollBar, row: u16, grab: u16) -> usize {
         let travel = bar.area.height.saturating_sub(bar.thumb);
         if travel == 0 {
             return 0;
@@ -313,15 +362,14 @@ impl App {
             Key::End => self.draft.end(),
             Key::HistoryUp => self.draft.recall(true),
             Key::HistoryDown => self.draft.recall(false),
-            Key::ScrollUp if let Some(scroll) = &mut self.plan_scroll => {
-                *scroll = scroll.saturating_sub(3);
+            Key::ScrollUp if self.plan_panel.focused => {
+                self.plan_panel.scroll_by(-3);
             }
-            Key::ScrollDown if let Some(scroll) = &mut self.plan_scroll => {
-                *scroll = scroll.saturating_add(3);
+            Key::ScrollDown if self.plan_panel.focused => {
+                self.plan_panel.scroll_by(3);
             }
-            Key::Escape if self.plan_scroll.is_some() => {
-                self.plan_open = false;
-                self.plan_scroll = None;
+            Key::Escape if self.plan_panel.focused => {
+                self.close_plan();
             }
             Key::Escape
                 if !self.transcript.following() && self.turns == 0 && !self.remote_busy() =>

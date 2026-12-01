@@ -10,7 +10,10 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::{App, MCP_CONSENT_CHOICES, ScrollBar, SuggestionKind, is_local_command, slash_command};
+use super::{
+    App, MCP_CONSENT_CHOICES, ScrollBar, ScrollDrag, SuggestionKind, is_local_command,
+    slash_command,
+};
 use crate::theme::Palette;
 use crate::transcript::{wrap, wrap_up_to};
 pub(in crate::app) use overlays::approval_preview_lines;
@@ -41,6 +44,7 @@ impl App {
             self.scroll_drag = None;
             self.follow_area = None;
             self.follow_pressed = false;
+            self.plan_panel.clear_geometry();
             self.draw_agents(frame, area, picker, &palette);
             return;
         }
@@ -49,6 +53,34 @@ impl App {
             !self.approvals.is_empty() && !consent_active && self.elicitations.is_empty();
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
         let in_subagent_view = self.child_sessions.active_view_id().is_some();
+
+        let [body, status] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+        let docked_sidebar_width = if !in_subagent_view
+            && (self.preferences.sidebar || self.plan_panel.open)
+            && area.width >= 96
+        {
+            self.preferences.sidebar_width(area.width)
+        } else {
+            0
+        };
+        let [main_area, mut sidebar] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(docked_sidebar_width)])
+                .areas(body);
+        let floating_plan = !in_subagent_view && self.plan_panel.open && sidebar.width == 0;
+        if floating_plan {
+            let width = (main_area.width / 2).max(36).min(main_area.width);
+            sidebar = Rect::new(
+                main_area.right() - width,
+                main_area.y,
+                width.saturating_sub(gutter.horizontal),
+                main_area.height,
+            );
+        } else if sidebar.width > 0 {
+            // Pull the docked panel's right edge in to match the status bar's gutter.
+            sidebar.width = sidebar.width.saturating_sub(gutter.horizontal);
+        }
+
         let prompt_height = if approval_active || consent_active || in_subagent_view {
             0
         } else if area.height >= 12 {
@@ -56,12 +88,13 @@ impl App {
         } else {
             area.height / 2
         };
+        let main_inner_width = main_area.inner(gutter).width;
         let mcp_details = self
             .mcp_consent
             .front()
             .map(|pending| format!("{} · {}", pending.transport, pending.target));
         let mcp_height = mcp_details.as_ref().map_or(0, |details| {
-            let width = usize::from(area.inner(gutter).width.saturating_sub(4).max(1));
+            let width = usize::from(main_inner_width.saturating_sub(4).max(1));
             let available = usize::from(area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS));
             (2 + MCP_CONSENT_CHOICES.len() + wrap(details, width).len()).min(available) as u16
         });
@@ -70,7 +103,7 @@ impl App {
             .front_mut()
             .filter(|_| approval_active)
             .map_or(0, |pending| {
-                let width = usize::from(area.inner(gutter).width.saturating_sub(4).max(1));
+                let width = usize::from(main_inner_width.saturating_sub(4).max(1));
                 let details = pending.preview_lines(width, &palette).len();
                 let options = pending.request.options.len().min(9);
                 (3 + details.min(8) + options).min(usize::from(
@@ -90,7 +123,7 @@ impl App {
                 elicitation_lines(
                     pending,
                     usize::from(question_limit.saturating_sub(2)),
-                    area.width,
+                    main_area.width,
                     &palette,
                 )
             });
@@ -129,8 +162,7 @@ impl App {
             .height
             .saturating_sub(reserved_height)
             .min((area.height / 4).clamp(2, 7));
-        let queue_lines =
-            self.queued_prompt_lines(area.inner(gutter).width, queue_height, &palette);
+        let queue_lines = self.queued_prompt_lines(main_inner_width, queue_height, &palette);
         let [
             transcript,
             mcp,
@@ -140,7 +172,6 @@ impl App {
             suggestions,
             follow,
             composer,
-            status,
         ] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(mcp_height),
@@ -150,9 +181,8 @@ impl App {
             Constraint::Length(completion_height),
             Constraint::Length(follow_height),
             Constraint::Length(prompt_height),
-            Constraint::Length(1),
         ])
-        .areas(area);
+        .areas(main_area);
         if !queue_lines.is_empty() {
             frame.render_widget(Text::from(queue_lines), queue.inner(gutter));
         }
@@ -162,30 +192,9 @@ impl App {
             composer.width >= 6 && (composer.height >= 3 || (approval_active && area.height >= 6));
 
         if in_subagent_view {
+            self.plan_panel.clear_geometry();
             self.draw_subagent_view(frame, transcript, &palette, animation_tick);
         } else {
-            let sidebar_width = if (self.preferences.sidebar || self.plan_open) && area.width >= 96
-            {
-                self.preferences.sidebar_width(area.width)
-            } else {
-                0
-            };
-            let [transcript, mut sidebar] =
-                Layout::horizontal([Constraint::Min(0), Constraint::Length(sidebar_width)])
-                    .areas(transcript);
-            if self.plan_open && sidebar.width == 0 {
-                let width = (transcript.width / 2).max(36).min(transcript.width);
-                sidebar = Rect::new(
-                    transcript.right() - width,
-                    transcript.y,
-                    width,
-                    transcript.height,
-                );
-            }
-            if sidebar.width > 0 {
-                // Pull the panel's right edge in to match the composer's framed edge.
-                sidebar.width = sidebar.width.saturating_sub(gutter.horizontal);
-            }
             let mut transcript = transcript.inner(gutter);
             if composer.width > PROMPT_MARKER_WIDTH {
                 let inset =
@@ -198,7 +207,7 @@ impl App {
                 transcript.width -= 1;
             }
             self.transcript_area = transcript;
-            if sidebar.width > 0 {
+            if floating_plan && sidebar.width > 0 {
                 self.transcript_area.width = self
                     .transcript_area
                     .width
@@ -235,58 +244,26 @@ impl App {
             if total > viewport
                 && transcript.width > 0
                 && transcript.height > 0
-                && (sidebar.width == 0 || transcript.right() < sidebar.x)
+                && (!floating_plan || sidebar.width == 0 || transcript.right() < sidebar.x)
             {
-                let track = transcript.height;
-                let thumb = (viewport * usize::from(track))
-                    .div_ceil(total)
-                    .clamp(1, usize::from(track)) as u16;
-                let max_top = total - viewport;
-                let travel = track.saturating_sub(thumb);
-                let top = self.transcript.top();
-                let start = if travel == 0 {
-                    0
-                } else {
-                    u16::try_from((top * usize::from(travel) + max_top / 2) / max_top)
-                        .unwrap_or(travel)
-                        .min(travel)
-                };
-                let thumb_color = if self.bar_hover || self.scroll_drag.is_some() {
-                    palette.foreground
-                } else {
-                    palette.muted
-                };
-                let lines = (0..track)
-                    .map(|row| {
-                        let on_thumb = row >= start && row < start + thumb;
-                        let (symbol, color) = if on_thumb {
-                            ("█", thumb_color)
-                        } else {
-                            ("│", palette.border)
-                        };
-                        Line::from(symbol).fg(color)
-                    })
-                    .collect::<Vec<_>>();
-                let bar = Rect::new(transcript.right(), transcript.y, 1, track);
-                frame.render_widget(Paragraph::new(lines), bar);
+                let bar = Rect::new(transcript.right(), transcript.y, 1, transcript.height);
                 // The gutter beside the bar joins its hit area, so the thumb is easier to catch.
                 let mut hit_width = gutter.horizontal + 1;
                 if sidebar.width > 0 {
                     hit_width = hit_width.min(sidebar.x.saturating_sub(bar.x));
                 }
-                let hit = Rect::new(bar.x, bar.y, hit_width.max(1), track);
-                self.scroll_bar = Some(ScrollBar {
-                    area: hit,
-                    thumb,
-                    max_top,
-                });
-            }
-            if sidebar.width > 0 {
-                if self.plan_open {
-                    self.draw_plan(frame, sidebar, &palette);
-                } else {
-                    self.draw_sidebar(frame, sidebar, &palette);
-                }
+                let highlighted =
+                    self.bar_hover || matches!(self.scroll_drag, Some(ScrollDrag::Transcript(_)));
+                self.scroll_bar = draw_scrollbar(
+                    frame,
+                    bar,
+                    hit_width.max(1),
+                    total,
+                    viewport,
+                    self.transcript.top(),
+                    highlighted,
+                    &palette,
+                );
             }
         }
 
@@ -492,6 +469,21 @@ impl App {
             command_status,
             &palette,
         );
+        if !in_subagent_view && sidebar.width > 0 {
+            if self.plan_panel.open {
+                let plan_area = if floating_plan {
+                    Rect::new(sidebar.x, transcript.y, sidebar.width, transcript.height)
+                } else {
+                    sidebar
+                };
+                self.draw_plan(frame, plan_area, &palette);
+            } else {
+                self.plan_panel.clear_geometry();
+                self.draw_sidebar(frame, sidebar, &palette);
+            }
+        } else {
+            self.plan_panel.clear_geometry();
+        }
         let awaiting_input = !self.approvals.is_empty()
             || !self.elicitations.is_empty()
             || !self.mcp_consent.is_empty();
@@ -650,4 +642,55 @@ impl App {
         let right = target.right().saturating_add(1).min(area.right());
         self.follow_area = Some(Rect::new(left, target.y, right.saturating_sub(left), 1));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_scrollbar(
+    frame: &mut Frame,
+    bar: Rect,
+    hit_width: u16,
+    total: usize,
+    viewport: usize,
+    top: usize,
+    highlighted: bool,
+    palette: &Palette,
+) -> Option<ScrollBar> {
+    if total <= viewport || bar.width == 0 || bar.height == 0 {
+        return None;
+    }
+    let track = bar.height;
+    let thumb = (viewport * usize::from(track))
+        .div_ceil(total)
+        .clamp(1, usize::from(track)) as u16;
+    let max_top = total - viewport;
+    let travel = track.saturating_sub(thumb);
+    let start = if travel == 0 {
+        0
+    } else {
+        u16::try_from((top * usize::from(travel) + max_top / 2) / max_top)
+            .unwrap_or(travel)
+            .min(travel)
+    };
+    let thumb_color = if highlighted {
+        palette.foreground
+    } else {
+        palette.muted
+    };
+    let lines = (0..track)
+        .map(|row| {
+            let on_thumb = row >= start && row < start + thumb;
+            let (symbol, color) = if on_thumb {
+                ("█", thumb_color)
+            } else {
+                ("│", palette.border)
+            };
+            Line::from(symbol).fg(color)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), bar);
+    Some(ScrollBar {
+        area: Rect::new(bar.x, bar.y, hit_width.max(1), track),
+        thumb,
+        max_top,
+    })
 }

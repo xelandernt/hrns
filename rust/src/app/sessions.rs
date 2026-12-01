@@ -373,36 +373,52 @@ impl App {
         }
     }
 
+    pub(super) fn close_plan(&mut self) {
+        self.plan_panel.close();
+        if matches!(self.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
+            self.scroll_drag = None;
+        }
+    }
+
     pub(super) fn reset_plans(&mut self) {
         self.plans.clear();
-        self.plan_open = false;
-        self.plan_auto_opened = false;
-        self.plan_scroll = None;
+        self.plan_panel.reset();
+        if matches!(self.scroll_drag, Some(super::ScrollDrag::Plan(_))) {
+            self.scroll_drag = None;
+        }
     }
 
     pub(super) fn update_plan(&mut self, update: PlanUpdateEvent) {
+        let prev_active = self.plans.active().map(|(id, _)| id.to_owned());
         let non_empty = self.plans.apply(update);
-        if non_empty && !self.plan_auto_opened {
-            self.plan_auto_opened = true;
-            self.plan_open = true;
+        let new_active = self.plans.active().map(|(id, _)| id);
+        if prev_active.as_deref() != new_active {
+            self.plan_panel.scroll = 0;
+            self.plan_panel.following = true;
+        }
+        if non_empty && !self.plan_panel.auto_opened {
+            self.plan_panel.auto_opened = true;
+            self.plan_panel.open = true;
+            self.plan_panel.following = true;
         }
         if self.plans.is_empty() {
-            self.plan_auto_opened = false;
-            if self.plan_scroll.is_none() {
-                self.plan_open = false;
+            self.plan_panel.auto_opened = false;
+            if !self.plan_panel.focused {
+                self.close_plan();
             }
         }
     }
 
     pub(super) fn show_plan(&mut self) {
-        self.plan_open = true;
-        self.plan_scroll = Some(0);
+        self.plan_panel.open = true;
+        self.plan_panel.focused = true;
+        self.plan_panel.following = false;
+        self.plan_panel.scroll = 0;
     }
 
     pub fn toggle_sidebar(&mut self) {
-        if self.plan_open {
-            self.plan_open = false;
-            self.plan_scroll = None;
+        if self.plan_panel.open {
+            self.close_plan();
             self.preferences.sidebar = false;
             self.save_preferences();
             return;

@@ -13,7 +13,8 @@ use crate::theme::Palette;
 use crate::transcript::{ManualApproval, Role, Transcript};
 
 use super::completion::is_local_command;
-use super::{App, Key, ScrollBar, picker};
+use super::render::draw_scrollbar;
+use super::{App, Key, ScrollDrag, picker};
 
 const MAX_INLINE_STEPS: usize = 12;
 
@@ -658,44 +659,19 @@ impl App {
             let total = child.transcript.total();
             let viewport = child.transcript.viewport_height();
             if total > viewport && body.width > 0 && body.height > 0 {
-                let track = body.height;
-                let thumb = (viewport * usize::from(track))
-                    .div_ceil(total)
-                    .clamp(1, usize::from(track)) as u16;
-                let max_top = total - viewport;
-                let travel = track.saturating_sub(thumb);
-                let top = child.transcript.top();
-                let start = if travel == 0 {
-                    0
-                } else {
-                    u16::try_from((top * usize::from(travel) + max_top / 2) / max_top)
-                        .unwrap_or(travel)
-                        .min(travel)
-                };
-                let thumb_color = if self.bar_hover || self.scroll_drag.is_some() {
-                    palette.foreground
-                } else {
-                    palette.muted
-                };
-                let lines = (0..track)
-                    .map(|row| {
-                        let on_thumb = row >= start && row < start + thumb;
-                        let (symbol, color) = if on_thumb {
-                            ("█", thumb_color)
-                        } else {
-                            ("│", palette.border)
-                        };
-                        Line::from(symbol).fg(color)
-                    })
-                    .collect::<Vec<_>>();
-                let bar = Rect::new(body.right(), body.y, 1, track);
-                frame.render_widget(Paragraph::new(lines), bar);
-                let hit = Rect::new(bar.x, bar.y, (gutter.horizontal + 1).max(1), track);
-                self.scroll_bar = Some(ScrollBar {
-                    area: hit,
-                    thumb,
-                    max_top,
-                });
+                let bar = Rect::new(body.right(), body.y, 1, body.height);
+                let highlighted =
+                    self.bar_hover || matches!(self.scroll_drag, Some(ScrollDrag::Transcript(_)));
+                self.scroll_bar = draw_scrollbar(
+                    frame,
+                    bar,
+                    gutter.horizontal + 1,
+                    total,
+                    viewport,
+                    child.transcript.top(),
+                    highlighted,
+                    palette,
+                );
             }
         }
 

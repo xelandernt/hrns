@@ -9,12 +9,14 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListState, Parag
 use unicode_width::UnicodeWidthStr;
 
 use super::super::picker::{Picker, Row, Source};
-use super::super::{App, DETAILS_CHOICES};
+use super::super::plan::PlanRenderCache;
+use super::super::{App, DETAILS_CHOICES, ScrollDrag};
+use super::draw_scrollbar;
 use super::overlays::draw_choice_list;
 use crate::acp::PlanContent;
 use crate::options;
 use crate::theme::Palette;
-use crate::transcript::{inline_markdown, markdown_heading, wrap_up_to};
+use crate::transcript::{inline_markdown, markdown_heading, wrap, wrap_up_to};
 
 impl App {
     pub(super) fn draw_picker(
@@ -417,7 +419,9 @@ impl App {
     }
 
     pub(super) fn draw_plan(&mut self, frame: &mut Frame, area: Rect, palette: &Palette) {
-        let focused = self.plan_scroll.is_some();
+        self.plan_panel.area = area;
+        self.plan_panel.scroll_bar = None;
+        let focused = self.plan_panel.focused;
         let active_count = self.plans.non_empty_count();
         let title = if active_count > 1 {
             format!(" Plan ({active_count}) ")
@@ -433,75 +437,109 @@ impl App {
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(block, area);
+        if inner.is_empty() {
+            self.plan_panel.max_scroll = 0;
+            return;
+        }
         let [summary, entries, hint] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(u16::from(focused)),
         ])
         .areas(inner);
-        let (summary_text, all_lines): (String, Vec<Line<'_>>) = match self.plans.active() {
-            None => ("No plan yet.".into(), Vec::new()),
-            Some((_, PlanContent::Items(items))) => {
-                let done = items
-                    .iter()
-                    .filter(|item| item.status == PlanEntryStatus::Completed)
-                    .count();
-                let lines = items
-                    .iter()
-                    .map(|item| {
-                        let (marker, content) = match item.status {
-                            PlanEntryStatus::Completed => {
-                                ("●", item.content.as_str().fg(palette.muted))
-                            }
-                            PlanEntryStatus::InProgress => ("◐", item.content.as_str().bold()),
-                            _ => ("○", item.content.as_str().fg(palette.foreground)),
-                        };
-                        let mut line =
-                            Line::from(vec![marker.fg(palette.muted), " ".into(), content]);
-                        if item.priority == PlanEntryPriority::High {
-                            line.push_span("  high".fg(palette.warning).bold());
-                        }
-                        line
-                    })
-                    .collect();
-                (format!("{done} of {} done", items.len()), lines)
+
+        let revision = self.plans.revision();
+        let stale = self.plan_panel.cache.as_ref().is_none_or(|cache| {
+            cache.revision != revision
+                || cache.width != entries.width
+                || cache.height != entries.height
+                || cache.is_light != palette.is_light
+        });
+        if stale {
+            let viewport = usize::from(entries.height);
+            let (summary_text, mut rows, mut active_span) = if entries.width > 0 {
+                plan_rows(self.plans.active(), usize::from(entries.width), palette)
+            } else {
+                (plan_summary(self.plans.active()), Vec::new(), None)
+            };
+            let needs_bar = rows.len() > viewport && entries.width >= 3 && entries.height > 0;
+            if needs_bar {
+                let (_, narrowed_rows, narrowed_active) =
+                    plan_rows(self.plans.active(), usize::from(entries.width - 1), palette);
+                rows = narrowed_rows;
+                active_span = narrowed_active;
             }
-            Some((id, PlanContent::Markdown { content, path })) => {
-                let summary_label = path.as_deref().map_or_else(
-                    || id.chars().filter(|ch| !ch.is_control()).collect(),
-                    str::to_owned,
-                );
-                let mut in_code_fence = false;
-                let lines = content
-                    .lines()
-                    .map(|raw| {
-                        let trimmed = raw.trim_start();
-                        if trimmed.starts_with("```") {
-                            in_code_fence = !in_code_fence;
-                            return Line::from(raw.fg(palette.muted));
-                        }
-                        if in_code_fence {
-                            return Line::from(raw.fg(palette.foreground)).bg(palette.surface);
-                        }
-                        if let Some(heading) = markdown_heading(raw) {
-                            return Line::from(heading.fg(palette.accent).bold());
-                        }
-                        Line::from(inline_markdown(raw))
-                    })
-                    .collect();
-                (summary_label, lines)
-            }
-        };
-        frame.render_widget(Paragraph::new(summary_text).fg(palette.muted), summary);
-        let max_scroll = u16::try_from(all_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
-        if let Some(offset) = &mut self.plan_scroll {
-            *offset = (*offset).min(max_scroll);
+            self.plan_panel.cache = Some(PlanRenderCache {
+                revision,
+                width: entries.width,
+                height: entries.height,
+                is_light: palette.is_light,
+                needs_bar,
+                summary: summary_text,
+                rows,
+                active_span,
+            });
         }
-        let visible: Vec<Line<'_>> = all_lines
-            .into_iter()
-            .skip(usize::from(self.plan_scroll.unwrap_or(0)))
+
+        let Some(cache) = self.plan_panel.cache.as_ref() else {
+            return;
+        };
+        frame.render_widget(
+            Paragraph::new(cache.summary.as_str()).fg(palette.muted),
+            summary,
+        );
+
+        let viewport = usize::from(entries.height);
+        let total = cache.rows.len();
+        let max_scroll = total.saturating_sub(viewport);
+        self.plan_panel.max_scroll = max_scroll;
+        if self.plan_panel.following
+            && let Some((active_start, active_end)) = cache.active_span
+            && viewport > 0
+        {
+            if active_start < self.plan_panel.scroll {
+                self.plan_panel.scroll = active_start;
+            } else if active_end > self.plan_panel.scroll + viewport {
+                let target = if active_end - active_start >= viewport {
+                    active_start
+                } else {
+                    active_end.saturating_sub(viewport)
+                };
+                self.plan_panel.scroll = target;
+            }
+        }
+        self.plan_panel.scroll = self.plan_panel.scroll.min(max_scroll);
+
+        let text_area = if cache.needs_bar {
+            Rect::new(entries.x, entries.y, entries.width - 1, entries.height)
+        } else {
+            entries
+        };
+        let end = self.plan_panel.scroll.saturating_add(viewport).min(total);
+        let visible: Vec<Line<'_>> = cache.rows[self.plan_panel.scroll..end]
+            .iter()
+            .map(borrow_line)
             .collect();
-        frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), entries);
+        frame.render_widget(Paragraph::new(visible), text_area);
+
+        if cache.needs_bar && total > viewport {
+            let bar = Rect::new(text_area.right(), entries.y, 1, entries.height);
+            // Include the right border column in the hit target so the thumb is easy to grab.
+            let hit_width = area.right().saturating_sub(bar.x).clamp(1, 2);
+            let highlighted =
+                self.plan_panel.bar_hover || matches!(self.scroll_drag, Some(ScrollDrag::Plan(_)));
+            self.plan_panel.scroll_bar = draw_scrollbar(
+                frame,
+                bar,
+                hit_width,
+                total,
+                viewport,
+                self.plan_panel.scroll,
+                highlighted,
+                palette,
+            );
+        }
+
         if focused {
             frame.render_widget(
                 Paragraph::new("PgUp/PgDn scroll · Esc close").fg(palette.muted),
@@ -642,6 +680,155 @@ impl App {
                 .wrap(Wrap { trim: false }),
             area,
         );
+    }
+}
+
+fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
+    let spans: Vec<Span<'a>> = line
+        .spans
+        .iter()
+        .map(|span| Span::styled(span.content.as_ref(), span.style))
+        .collect();
+    Line::from(spans).style(line.style)
+}
+
+fn own_line(line: Line<'_>) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|span| Span::styled(span.content.into_owned(), span.style))
+        .collect();
+    Line::from(spans).style(line.style)
+}
+
+fn plan_summary(plan: Option<(&str, &PlanContent)>) -> String {
+    match plan {
+        None => "No plan yet.".into(),
+        Some((_, PlanContent::Items(items))) => {
+            let done = items
+                .iter()
+                .filter(|item| item.status == PlanEntryStatus::Completed)
+                .count();
+            format!("{done} of {} done", items.len())
+        }
+        Some((id, PlanContent::Markdown { path, .. })) => path.as_deref().map_or_else(
+            || id.chars().filter(|ch| !ch.is_control()).collect(),
+            str::to_owned,
+        ),
+    }
+}
+
+fn push_wrapped<'a>(
+    rows: &mut Vec<Line<'static>>,
+    text: &'a str,
+    width: usize,
+    empty: impl FnOnce() -> Line<'static>,
+    mut render: impl FnMut(&'a str) -> Line<'a>,
+) {
+    let wrapped = wrap(text, width);
+    if wrapped.is_empty() {
+        rows.push(empty());
+    } else {
+        for range in wrapped {
+            rows.push(own_line(render(&text[range])));
+        }
+    }
+}
+
+fn plan_rows(
+    plan: Option<(&str, &PlanContent)>,
+    width: usize,
+    palette: &Palette,
+) -> (String, Vec<Line<'static>>, Option<(usize, usize)>) {
+    let width = width.max(1);
+    let summary = plan_summary(plan);
+    match plan {
+        None => (summary, Vec::new(), None),
+        Some((_, PlanContent::Items(items))) => {
+            let prefix_width = 2;
+            let text_width = width.saturating_sub(prefix_width).max(1);
+            let mut rows = Vec::with_capacity(items.len());
+            let mut active_span = None;
+            for item in items {
+                let start_row = rows.len();
+                let (marker, style) = match item.status {
+                    PlanEntryStatus::Completed => ("●", Style::default().fg(palette.muted)),
+                    PlanEntryStatus::InProgress => ("◐", Style::default().bold()),
+                    _ => ("○", Style::default().fg(palette.foreground)),
+                };
+                let wrapped = wrap(&item.content, text_width);
+                if wrapped.is_empty() {
+                    let mut line = Line::from(vec![marker.fg(palette.muted), " ".into()]);
+                    if item.priority == PlanEntryPriority::High {
+                        line.push_span("high".fg(palette.warning).bold());
+                    }
+                    rows.push(line);
+                } else {
+                    let last = wrapped.len() - 1;
+                    for (idx, range) in wrapped.into_iter().enumerate() {
+                        let chunk = &item.content[range];
+                        let mut spans = if idx == 0 {
+                            vec![
+                                marker.fg(palette.muted),
+                                " ".into(),
+                                Span::styled(chunk.to_owned(), style),
+                            ]
+                        } else {
+                            vec!["  ".into(), Span::styled(chunk.to_owned(), style)]
+                        };
+                        if idx == last && item.priority == PlanEntryPriority::High {
+                            let badge = "  high";
+                            let used = prefix_width + chunk.width();
+                            if used + badge.width() <= width {
+                                spans.push(badge.fg(palette.warning).bold());
+                                rows.push(Line::from(spans));
+                            } else {
+                                rows.push(Line::from(spans));
+                                rows.push(Line::from(vec![
+                                    "  ".into(),
+                                    "high".fg(palette.warning).bold(),
+                                ]));
+                            }
+                        } else {
+                            rows.push(Line::from(spans));
+                        }
+                    }
+                }
+                if item.status == PlanEntryStatus::InProgress && active_span.is_none() {
+                    active_span = Some((start_row, rows.len()));
+                }
+            }
+            (summary, rows, active_span)
+        }
+        Some((_, PlanContent::Markdown { content, .. })) => {
+            let mut in_code_fence = false;
+            let mut rows = Vec::new();
+            for raw in content.lines() {
+                if raw.trim_start().starts_with("```") {
+                    in_code_fence = !in_code_fence;
+                    push_wrapped(&mut rows, raw, width, Line::default, |chunk| {
+                        Line::from(chunk.fg(palette.muted))
+                    });
+                } else if in_code_fence {
+                    push_wrapped(
+                        &mut rows,
+                        raw,
+                        width,
+                        || Line::from("").bg(palette.surface),
+                        |chunk| Line::from(chunk.fg(palette.foreground)).bg(palette.surface),
+                    );
+                } else if let Some(heading) = markdown_heading(raw) {
+                    push_wrapped(&mut rows, heading, width, Line::default, |chunk| {
+                        Line::from(chunk.fg(palette.accent).bold())
+                    });
+                } else {
+                    push_wrapped(&mut rows, raw, width, Line::default, |chunk| {
+                        Line::from(inline_markdown(chunk))
+                    });
+                }
+            }
+            (summary, rows, None)
+        }
     }
 }
 

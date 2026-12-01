@@ -96,9 +96,9 @@ impl App {
                 for update in replay_plans {
                     self.update_plan(update);
                 }
-                if loaded && self.plans.is_empty() && self.plan_scroll.is_none() {
-                    self.plan_open = false;
-                    self.plan_auto_opened = false;
+                if loaded && self.plans.is_empty() && !self.plan_panel.focused {
+                    self.close_plan();
+                    self.plan_panel.auto_opened = false;
                 }
                 self.session = Some(session);
                 if let Some(state) = execution {

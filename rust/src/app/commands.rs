@@ -622,8 +622,7 @@ impl App {
             ("sidebar", Some(value)) => {
                 if let Some(value) = parse_on_off(value) {
                     self.preferences.sidebar = value;
-                    self.plan_open = false;
-                    self.plan_scroll = None;
+                    self.close_plan();
                     self.save_preferences();
                 }
             }

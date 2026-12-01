@@ -25,7 +25,7 @@ use agent_client_protocol::v1::schema::{AuthMethod, SessionConfigOption};
 use futures::channel::{mpsc, oneshot};
 use ratatui::layout::Rect;
 
-use self::plan::PlanState;
+use self::plan::{PlanPanel, PlanState};
 use crate::acp::{
     Action, AgentCommand, AuthChoice, ClientIoMode, ConnectTarget, ExecutionState,
     PermissionRequest, PlanUpdateEvent, SessionTarget, TerminalAuthRequest,
@@ -162,13 +162,19 @@ struct FileCompletion {
     status: Option<&'static str>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ScrollBar {
     area: Rect,
     /// The thumb's length in cells.
     thumb: u16,
-    /// The furthest the transcript can scroll, in rows.
+    /// The furthest the view can scroll, in rows.
     max_top: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ScrollDrag {
+    Transcript(u16),
+    Plan(u16),
 }
 
 pub struct PendingElicitation {
@@ -327,7 +333,7 @@ pub struct App {
     transcript: Transcript,
     transcript_area: Rect,
     scroll_bar: Option<ScrollBar>,
-    scroll_drag: Option<u16>,
+    scroll_drag: Option<ScrollDrag>,
     bar_hover: bool,
     follow_area: Option<Rect>,
     follow_hover: bool,
@@ -350,9 +356,7 @@ pub struct App {
     file_search: file_completion::Search,
     plans: PlanState,
     replay_plans: Vec<PlanUpdateEvent>,
-    plan_open: bool,
-    plan_auto_opened: bool,
-    plan_scroll: Option<u16>,
+    plan_panel: PlanPanel,
     usage: Option<(u64, u64)>,
     usage_cost: Option<String>,
     last_usage_tokens: Option<u64>,
@@ -447,9 +451,7 @@ impl App {
             file_search: file_completion::Search::default(),
             plans: PlanState::default(),
             replay_plans: Vec::new(),
-            plan_open: false,
-            plan_auto_opened: false,
-            plan_scroll: None,
+            plan_panel: PlanPanel::default(),
             usage: None,
             usage_cost: None,
             last_usage_tokens: None,
