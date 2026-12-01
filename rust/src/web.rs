@@ -32,6 +32,7 @@ use crate::transcript::ACTION_FRAME_MILLIS;
 pub struct WebTerminal {
     display: Option<Display>,
     root: HtmlElement,
+    input: HtmlInputElement,
     app: Rc<RefCell<App>>,
     events: mpsc::UnboundedReceiver<Event>,
     requests: mpsc::UnboundedSender<Connection>,
@@ -83,16 +84,17 @@ impl WebTerminal {
             .map(|size| Display::new(&root, size, Rc::clone(&app)))
             .transpose()
             .map_err(js_error)?;
-        let input =
-            bind_input(&root, input, Rc::clone(&app), requests.clone()).map_err(js_error)?;
+        let bindings = bind_input(&root, input.clone(), Rc::clone(&app), requests.clone())
+            .map_err(js_error)?;
         run_connection(config, action_rx, event_tx, requests_rx);
         Ok(Self {
             display,
             root,
+            input,
             app,
             events,
             requests,
-            _input: input,
+            _input: bindings,
         })
     }
 
@@ -113,17 +115,21 @@ impl WebTerminal {
     }
 
     pub fn draw(&mut self) -> Result<(), JsValue> {
-        let mut app = self.app.borrow_mut();
-        for _ in 0..256 {
-            let Ok(update) = self.events.try_recv() else {
-                break;
-            };
-            app.event(update);
-        }
-        if let Some(effect) = app.take_local_effect() {
-            apply_effect(&mut app, &self.requests, effect);
+        let effect = {
+            let mut app = self.app.borrow_mut();
+            for _ in 0..256 {
+                let Ok(update) = self.events.try_recv() else {
+                    break;
+                };
+                app.event(update);
+            }
+            app.take_local_effect()
+        };
+        if let Some(effect) = effect {
+            apply_effect(&self.app, &self.input, &self.requests, effect);
         }
         if let Some(display) = self.display.as_mut() {
+            let mut app = self.app.borrow_mut();
             let animation_tick = js_sys::Date::now() as u128 / ACTION_FRAME_MILLIS;
             display
                 .terminal
@@ -195,17 +201,23 @@ fn js_error(error: impl std::fmt::Display) -> JsValue {
     js_sys::Error::new(&error.to_string()).into()
 }
 
-fn apply_effect(app: &mut App, requests: &mpsc::UnboundedSender<Connection>, effect: LocalEffect) {
+fn apply_effect(
+    app: &Rc<RefCell<App>>,
+    input: &HtmlInputElement,
+    requests: &mpsc::UnboundedSender<Connection>,
+    effect: LocalEffect,
+) {
     match effect {
         LocalEffect::Reconnect => {
             let _ = requests.unbounded_send(Connection::Reconnect);
         }
-        LocalEffect::Connect(target) => send_connect(app, requests, target),
+        LocalEffect::Connect(target) => send_connect(&mut app.borrow_mut(), requests, target),
         LocalEffect::Switch(target) => {
             let _ = requests.unbounded_send(Connection::Switch(target));
         }
         LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
         LocalEffect::OpenUrl(url) => {
+            let mut app = app.borrow_mut();
             if !crate::elicitation::is_safe_http_url(&url) {
                 app.event(Event::Warning(
                     "Refused to open URL with an unsupported scheme.".into(),
@@ -223,18 +235,26 @@ fn apply_effect(app: &mut App, requests: &mpsc::UnboundedSender<Connection>, eff
             if let Some(sender) = respond {
                 let _ = sender.send(acp::AuthChoice::TerminalFinished(Err(message.clone())));
             }
-            app.event(Event::Authenticated {
+            app.borrow_mut().event(Event::Authenticated {
                 method_id: request.method_id,
                 result: Err(message),
             });
         }
-        LocalEffect::Copy(text) => {
-            if let Some(win) = window() {
-                let clipboard = win.navigator().clipboard();
-                let _ = clipboard.write_text(&text);
-            }
-        }
-        LocalEffect::Export { .. } | LocalEffect::Attach(_) => {}
+        LocalEffect::Copy(text) => copy(app, &text),
+        LocalEffect::Export {
+            path,
+            default_name,
+            content,
+        } => download_export(
+            &mut app.borrow_mut(),
+            path.as_deref(),
+            &default_name,
+            &content,
+        ),
+        LocalEffect::Attach(path) if path.is_empty() => input.click(),
+        LocalEffect::Attach(_) => app.borrow_mut().event(Event::Warning(
+            "Use /attach to open the browser file chooser".into(),
+        )),
     }
 }
 
@@ -499,24 +519,8 @@ fn bind_input(
                     app.key(key);
                     app.take_local_effect()
                 };
-                match effect {
-                    Some(LocalEffect::Copy(text)) => copy(&app, &text),
-                    Some(LocalEffect::Export {
-                        path,
-                        default_name,
-                        content,
-                    }) => download_export(
-                        &mut app.borrow_mut(),
-                        path.as_deref(),
-                        &default_name,
-                        &content,
-                    ),
-                    Some(LocalEffect::Attach(path)) if path.is_empty() => input.click(),
-                    Some(LocalEffect::Attach(_)) => app.borrow_mut().event(Event::Warning(
-                        "Use /attach to open the browser file chooser".into(),
-                    )),
-                    Some(effect) => apply_effect(&mut app.borrow_mut(), &requests, effect),
-                    None => {}
+                if let Some(effect) = effect {
+                    apply_effect(&app, &input, &requests, effect);
                 }
             }
         })?

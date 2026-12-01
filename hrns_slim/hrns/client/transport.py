@@ -105,11 +105,13 @@ class ConnectionBundle:
 
 
 class AgentTransport(Protocol):
-    """Structural protocol implemented by the stdio transport."""
+    """Structural protocol implemented by client transports."""
 
     name: str
 
     def describe(self) -> str: ...
+
+    def stderr_diagnostic(self) -> str: ...
 
     async def open(
         self, client: Any, *, on_loss: LossHandler | None = None
@@ -198,7 +200,7 @@ class StdioAgentTransport(AgentTransport):
             if self._closing:
                 return
             detail = f"agent process exited with status {code}"
-            tail = self._stderr_diagnostic()
+            tail = self.stderr_diagnostic()
             if tail:
                 detail += f": {tail}"
             if on_loss is not None:
@@ -234,7 +236,7 @@ class StdioAgentTransport(AgentTransport):
             with contextlib.suppress(Exception):
                 self.stderr_handler(text)
 
-    def _stderr_diagnostic(self) -> str:
+    def stderr_diagnostic(self) -> str:
         if not self._stderr_tail:
             return ""
         return " | ".join(self._stderr_tail[-3:])
@@ -286,6 +288,9 @@ class WebSocketAgentTransport(AgentTransport):
 
     def describe(self) -> str:
         return f"remote · {self.url}"
+
+    def stderr_diagnostic(self) -> str:
+        return ""
 
     def _auth_headers(self) -> dict[str, str]:
         headers = dict(self.headers)

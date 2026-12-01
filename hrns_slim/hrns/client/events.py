@@ -12,9 +12,6 @@ from typing import Any
 
 from .constants import CLIENT_NAME
 
-#: Rendered on the header, like ``{"kind": "local", "label": "/work/dir"}``.
-LocationInfo = dict[str, str]
-
 
 @dataclass(frozen=True, slots=True)
 class ConnectionEvent:
@@ -22,7 +19,6 @@ class ConnectionEvent:
 
     state: str
     detail: str = ""
-    location: LocationInfo = field(default_factory=dict)
     agent_name: str = CLIENT_NAME
     exception: BaseException | None = None
 
