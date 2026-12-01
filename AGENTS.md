@@ -20,11 +20,11 @@ To the best of the ability:
 
 ## Backwards Compatibility
 
-!Important! No Backwards Compatability needs to be supported unless explicitly requested.
+!Important! No Backwards Compatibility needs to be supported unless explicitly requested.
 
 ## Test
 
-Do not write any tests unless explicity asked to do so.
+Do not write any tests unless explicitly asked to do so.
 
 ## Documentation
 
