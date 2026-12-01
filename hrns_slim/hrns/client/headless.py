@@ -47,6 +47,8 @@ __all__ = ["RunOutcome", "HeadlessRun", "run_headless"]
 
 @dataclass
 class RunOutcome:
+    """Structured result returned by ``run_headless`` for one non-interactive turn."""
+
     ok: bool
     session_id: str | None
     text: str = ""

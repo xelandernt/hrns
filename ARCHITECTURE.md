@@ -144,7 +144,7 @@ ACP and MCP stack for `hrns run`, and the `server` extra owns the Python runtime
 The publish workflow sets the pin in the slim metadata after `just check` and
 verifies the resulting wheels and source
 distributions. The development workspace resolves the local Rust crate.
-See [the release guide](docs/release.md#version-matched-native-dependency).
+See [the release guide](docs/tui/browser-and-releases.md#artifacts--install-extras).
 
 The release also ships `@xelandernt/hrns-tui` as compiled ES modules with
 generated TypeScript declarations and prebuilt browser Wasm.
@@ -702,7 +702,7 @@ Failed HTTP authentication returns 401; failed WebSocket authentication closes w
 1008 before ACP starts. Denial responses omit exception details. Permissions are checked
 when each operation is accepted; accepted prompts and open observation streams continue
 if permissions later change. Unsupported operations stay unsupported, and provider
-routing retains registration scope. See `docs/authentication.md` for the public contract.
+routing retains registration scope. See `docs/runtime/auth-and-stores.md` for the public contract.
 
 Each native run passes through one `AGUIEventStream` converter and encoder, with
 server-assigned conversation/native-run IDs. Its native events also feed ACP.
@@ -795,7 +795,7 @@ allow once. The headless client (`hrns run`) uses only servers configured with
 
 
 Binding internals and subscription requirements are documented in
-`docs/mcp-over-acp-analysis.md`; remaining work is tracked in `TODO.md`.
+`docs/runtime/mcp-internals.md`; remaining work is tracked in `TODO.md`.
 
 ## ACP models and provider configuration
 
@@ -1357,7 +1357,7 @@ plain string telling the model to proceed and state its assumption. None of them
 a tool error. `ask_user_question` is in `READ_ONLY_TOOLS`: the question is the
 interaction, not a side effect, so it is never wrapped in a permission prompt.
 
-## Documentation branding
+## Documentation architecture & branding
 
 `docs/assets/hrns.svg` is the shared logo for the documentation and both package
 READMEs. The READMEs use its raw GitHub URL so the image also renders on package
@@ -1368,7 +1368,49 @@ follow the system preference by default and offer a system/light/dark toggle.
 to theme variables, with darker links on light surfaces and lighter links on dark
 surfaces.
 
-Zensical's native `llmstxt` support generates `llms.txt`, Markdown copies of the
-public documentation pages, and `llms-full.txt` during the normal docs build.
-The section lists in `zensical.toml` select the public pages and their ordering;
-links use the configured documentation site URL.
+### Information architecture
+
+Documentation is structured into three top-level sections in `zensical.toml` and `docs/`,
+mirroring the two primary user personas plus the generated Python API surface:
+
+- **`docs/index.md`** — Product-hub landing page (inspired by Stripe's hub layout and
+  Pydantic AI's task-first landing page): separates **Use the TUI & Client** and
+  **Deploy a Custom ACP Backend (Python Runtime)** with scannable `grid cards`, followed
+  by a compact tabbed **Try it right now** block.
+- **`docs/tui/`** — Track for terminal, browser, and headless users, starting at
+  `docs/tui/index.md` (with an audience disambiguation link to `docs/runtime/index.md`
+  and a client capability/availability matrix across Native TUI, Headless/Python, and
+  Browser), followed by `getting-started.md`, `configuration.md`, `mcp.md`,
+  `headless.md`, and `browser-and-releases.md`.
+- **`docs/runtime/`** — Track for Python developers embedding `hrns.server`, starting at
+  `docs/runtime/index.md` (with an audience disambiguation link to `docs/tui/index.md`
+  and a hosting-mode comparison table) and `docs/runtime/quickstart.md` (a numbered
+  end-to-end FastAPI + auth + ACP + AG-UI + verification walkthrough), followed by
+  example-rich topic guides (`servers.md`, `capabilities.md`, `skills.md`, `subagents.md`,
+  `models-and-providers.md`, `auth-and-stores.md`, `ag-ui.md`, `acp-protocol.md`,
+  `mcp-internals.md`).
+- **`docs/reference/`** — Five curated `mkdocstrings` API reference pages (`server.md`,
+  `acp.md`, `capabilities.md`, `models.md`, `client.md`) covering only the public Python
+  API (`hrns.server`, `hrns.server.acp`, `hrns.server.capabilities`, `hrns.server.models`,
+  `hrns.server.providers`, `hrns.server.reasoning`, `hrns.client`, and
+  `hrns.shared.config.settings`). Private/internal modules (such as `v2_bridge`,
+  `runtime_*` internals, and `shared.clean`) are deliberately excluded from the reference.
+- **`README.md`** — Follows `readme-authoring`: skim-friendly setup, copyable commands,
+  install-extras table, and the same two top-level tracks (**TUI & Client** and **Python
+  Runtime**), linking out to `docs/` for deep references.
+
+### Zensical & authoring conventions
+
+- `zensical.toml` enables `mkdocstrings` (`paths = ["hrns_slim"]`, Google docstring style,
+  `merge_init_into_class = true`, `separate_signature = true`, `show_source = false`) and
+  theme features (`content.code.annotate`, `content.code.copy`, `content.tabs.link`,
+  `navigation.tabs`, `navigation.sections`, `navigation.top`, `search.highlight`).
+- Guide pages use YAML `description:` frontmatter, Mermaid architecture/lifecycle diagrams,
+  synced `=== "..."` tabs (e.g. `uv` vs. `pip`, CLI vs. `config.toml`), titled code blocks
+  (`{title="..."}`) with `# (1)!` annotations and `#>` output comments, paired JSON response
+  payloads for CLI/HTTP endpoints, `!!! note` / `warning` / `tip` admonitions, and
+  `autorefs` symbol links (`[`Symbol`][hrns.module.Symbol]`) pointing into `docs/reference/`.
+- Zensical's native `llmstxt` support generates `llms.txt`, Markdown copies of the
+  public documentation pages, and `llms-full.txt` during `just docs-build`. The section
+  lists in `[project.plugins.llmstxt.sections]` mirror the `nav` structure so LLM
+  consumers see the same TUI / Python Runtime / API Reference split.

@@ -19,6 +19,12 @@ if TYPE_CHECKING:
 
 
 class HrnsServer(AcpServer[PrincipalT]):
+    """Agent server with ACP interaction and independent read-only AG-UI observation.
+
+    Extends ``AcpServer`` by attaching an AG-UI ``Observation`` publisher to each live
+    session and exposing ``mount_ag_ui`` for snapshot and SSE streaming routes.
+    """
+
     def _make_observer(self, session_id: str, history: list[ModelMessage]) -> Observation:
         return Observation(session_id, history)
 
@@ -29,6 +35,17 @@ class HrnsServer(AcpServer[PrincipalT]):
         prefix: str = "/ag-ui",
         authenticate: Authenticator[PrincipalT] | None = None,
     ) -> None:
+        """Mount read-only AG-UI snapshot and SSE event routes onto a FastAPI app.
+
+        Registers ``GET {prefix}/{agent_id}/sessions/{session_id}`` for snapshots and
+        ``GET {prefix}/{agent_id}/sessions/{session_id}/events`` for live SSE streams.
+
+        Args:
+            app: The FastAPI application to register routes on.
+            prefix: URL prefix for the observation endpoints.
+            authenticate: Optional async callback resolving an ``HTTPConnection`` to a
+                principal, or ``None`` to allow anonymous access.
+        """
 
         async def observation(
             connection: HTTPConnection, agent_id: str, session_id: str, operation: SessionAccess

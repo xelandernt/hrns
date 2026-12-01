@@ -4,187 +4,254 @@
   <img src="https://raw.githubusercontent.com/xelandernt/hrns/main/docs/assets/hrns.svg" alt="hrns logo" width="128" height="128">
 </p>
 
-[Pydantic AI](https://ai.pydantic.dev/) agents with server-owned conversations, ACP interaction, and read-only AG-UI streams.
+[Pydantic AI](https://ai.pydantic.dev/) agents with server-owned conversations, an [Agent Client Protocol (ACP)](https://agentclientprotocol.com) runtime, read-only [AG-UI](https://pydantic.dev/docs/ai/integrations/ui/ag-ui/) observation, and a native terminal client.
 
-hrns builds a Pydantic AI `Agent` from capabilities and exposes it over **ACP**,
-for terminals and editors.
+Use `hrns` in one of two ways:
+
+1. **[TUI & Client](#tui--client)** — interact with the built-in coding agent, external stdio ACP agents, or remote ACP WebSocket servers from your terminal, browser, or scripts.
+2. **[Python Runtime (Custom ACP Backend)](#python-runtime-custom-acp-backend)** — compose Pydantic AI agents from capabilities and deploy them over FastAPI WebSockets, stdio, and read-only AG-UI streams.
+
+Full documentation: [xelandernt.github.io/hrns](https://xelandernt.github.io/hrns/)
+
+---
+
+## Prerequisites
+
+- **Python 3.11+**
+- Supported native TUI wheel platforms: Linux x64 (glibc), macOS arm64 / x64, Windows x64. (Server-only installs via `hrns-slim[server]` work on any platform with Python 3.11+.)
+- **Local development only:** [uv](https://docs.astral.sh/uv/), [just](https://just.systems/), and Rust 1.90+.
 
 ## Install
+
+Run directly without installing:
 
 ```sh
 uvx --from 'hrns>0.0.28' hrns
 ```
 
-Or install with `pip install 'hrns>0.0.28'`. The full install includes the native
-terminal, headless runner, and server. The native wheel supports Linux x64 with
-glibc, macOS arm64 and x64, and Windows x64. The version floor excludes older
-releases that shipped the Python terminal.
+Or install into an environment:
 
-For a smaller install, use `hrns-slim` with `[client]` for the native terminal,
-`[headless]` for scripted prompts, or `[server]` for the agent and HTTP entry points.
-See the [install commands](docs/release.md#version-matched-native-dependency). Without extras, it provides the shared
-`hrns config`, `profiles`, and `mcp` commands. Python imports and the command remain `hrns`.
+```sh
+pip install 'hrns>0.0.28'
+```
 
-For local development, install Rust 1.90 or newer and run `just install`.
+Install only what you need with `hrns-slim` (Python imports and the `hrns` CLI remain identical):
 
-## Terminal clients
+| Command | Includes |
+| --- | --- |
+| `pip install 'hrns>0.0.28'` | Native TUI, headless runner, and Python server |
+| `pip install 'hrns[ag-ui]>0.0.28'` | Full install plus read-only AG-UI observation |
+| `pip install 'hrns-slim[client]>0.0.28'` | Native TUI and shared CLI (`config`, `profiles`, `mcp`) |
+| `pip install 'hrns-slim[headless]>0.0.28'` | Scripted `hrns run` runner and Python ACP client |
+| `pip install 'hrns-slim[server]'` | Python agent runtime, `AcpServer`, and FastAPI/stdio hosting |
+| `pip install 'hrns-slim[server,ag-ui]'` | Python server plus `HrnsServer` AG-UI mounts |
 
-The interactive client is being replaced by a native [Ratatui](https://ratatui.rs/)
-frontend with a [Ratzilla](https://github.com/ratatui/ratzilla) browser build. Both use
-the official Rust ACP SDK and the same composer, transcript, session and approval
-state. Native supports the built-in agent, external stdio commands and remote
-WebSocket targets; the browser connects only to an authenticated remote ACP mount and
-advertises no client filesystem, terminal or MCP capability.
+---
 
-Press **Ctrl+G** or enter `/agents` to switch between Harness sessions. Use
-`/new` in the current workspace or `/new /path/to/workspace` for another
-directory. Runs keep going when you switch or quit, and the Agents view shows
-which sessions are running, need input, or are open in another TUI.
+## TUI & Client
 
-In a local native session, type `@` to search workspace files. Use **Up** and
-**Down** to browse, **Tab** or **Enter** to insert a highlighted `@path` reference,
-and **Esc** to close the search. The agent can open the path when it needs the file.
+### Quick start
 
-Bare `hrns` and `hrns connect` launch the installed native client. In a source
-checkout, `just install` and `uv sync --frozen --all-extras` build it from the
-local Rust source. Run either command after editing the TUI to refresh the
-executable. Published wheels are available on the platforms listed in the
-[release guide](docs/release.md#version-matched-native-dependency).
+Launch the interactive terminal against the built-in local coding agent:
 
-The launcher passes the connection settings to the native executable. Remote
-client I/O is off unless enabled for that endpoint by a CLI flag or profile.
-See [client I/O configuration](docs/configuration.md#tui) for details.
-To build the browser bundle, run `npm ci --prefix npm` and then
-`trunk build --locked --release` from `rust/`. Serve `rust/dist/` from the ACP origin.
-See [architecture](ARCHITECTURE.md#rust-terminal-preview) and
-[browser deployment](docs/authentication.md#serve-the-ratzilla-client-with-acp-authentication).
+```sh
+hrns
+```
 
-## Define the agent
+First time using local mode:
+
+1. Run `/providers` in the TUI and press **a** to add a provider (Bedrock, GitHub Copilot, OpenAI Codex, DeepSeek, or OpenAI-compatible).
+2. Select the entry and run `/login` (or `hrns login <provider>` from the shell) to store credentials in the OS keyring.
+3. Run `/models` to pick a model and `/effort` to set reasoning effort.
+
+### Connect to remote or stdio agents
+
+```sh
+# Connect the TUI to a remote ACP server (remote hosts require wss://)
+hrns connect --server ws://127.0.0.1:8000/acp/coder --cwd /path/to/repo
+
+# Pass a bearer token from an env var or OS keyring
+hrns connect --server wss://agents.example.com/acp/coder --token env:TEAM_TOKEN
+
+# Launch an external stdio ACP agent
+hrns connect --stdio -- my-agent --acp
+
+# Save a reusable profile and connect by name
+hrns profiles add team --server wss://agents.example.com/acp/coder --token env:TEAM_TOKEN
+hrns connect --profile team
+```
+
+### Headless scripting (`hrns run`)
+
+```sh
+# Run one prompt against the local agent
+hrns run "summarize the architecture of this repo"
+
+# Run against a remote server with JSON output and explicit tool approval policy
+hrns run --server ws://127.0.0.1:8000/acp/coder --allow-all --json "list open TODOs"
+
+# Resume an existing session
+hrns run --resume <session-id> "now apply fix #1"
+```
+
+Headless runs never silently approve tool calls — pass `--allow-all`, `--deny-all`, or `--answer key=value`.
+
+### Everyday TUI shortcuts and commands
+
+| Action | Key / Command |
+| --- | --- |
+| Switch sessions / create new workspace session | `Ctrl+G`, `/agents`, `/new [path]`, `/fork` |
+| Search workspace files, skills, or subagents | `@file`, `$skill`, `#subagent` |
+| Browse models, reasoning effort, providers, MCP | `/models`, `/effort`, `/providers`, `/mcp` |
+| Ask a side question without modifying history | `/btw <question>` |
+| Compact conversation context | `/compact [focus]` |
+| Change approval mode or transcript detail | `/permissions ask\|reads\|all`, `/yolo`, `/details` |
+| Queue follow-ups while a turn is running | `/queue <msg>`, `Shift+Left` / `/edit-queue`, `/clear-queue` |
+| Manage local daemon and config | `hrns config show`, `hrns stop`, `hrns clean` |
+
+See the full **[TUI & Client Overview](docs/tui/index.md)**, **[Getting Started](docs/tui/getting-started.md)**, **[Configuration](docs/tui/configuration.md)**, **[MCP over ACP](docs/tui/mcp.md)**, and **[Browser & Release Artifacts](docs/tui/browser-and-releases.md)**.
+
+---
+
+## Python Runtime (Custom ACP Backend)
+
+Build a Pydantic AI agent from capabilities and host it over ACP (WebSocket or stdio) and optional read-only AG-UI streams.
+
+### 1. Define an agent
+
+Use `build_agent` for the default coding agent (`LocalWorkspace`, `Coder` with `apply_changes`, `ToolOutputLimits`, `Compaction`, `Plan`, `AskUser`, `SubAgents`, `Skills`, and `require_approval`):
 
 ```python
 from hrns.server import build_agent
 
-agent = build_agent("anthropic:claude-sonnet-5-5", cwd=".")
+agent = build_agent("anthropic:claude-sonnet-5-5", cwd="/srv/project")
 ```
 
-The default agent includes coding tools, task tracking, skills, user questions, and
-approval handling. Compose your own agent with the [capabilities](docs/capabilities.md)
-reference.
+Or compose a custom Pydantic AI `Agent` directly from `hrns.server.capabilities`:
 
-## Skills
+```python
+from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai.capabilities import LocalWorkspace
 
-The agent reads [Agent Skills](https://agentskills.io/specification) from
-`<workspace>/.agents/skills` and `~/.agents/skills` by default. A skill is a directory
-with a `SKILL.md`; the model sees its name and description, and loads the instructions
-only when it needs them. A person can list skills with `/skills` and invoke one with
-`$name`; the terminal sends the id, and the server expands the instructions.
+from hrns.server.approvals import READ_ONLY_TOOLS, require_approval
+from hrns.server.capabilities import AskUser, Coder, Compaction, Plan, Skills, SubAgents
 
-```toml
-[skills]
-paths = ["~/shared/skills"]            # libraries read before the defaults
-exclude = ["experimental-release-notes"]
+agent = Agent[None, str | DeferredToolRequests](
+    "anthropic:claude-sonnet-5-5",
+    output_type=[str, DeferredToolRequests],
+    capabilities=[
+        LocalWorkspace("/srv/project"),
+        Coder(sub_agents=False),
+        Compaction(),
+        Plan(),
+        AskUser(),
+        SubAgents(cwd="/srv/project"),
+        Skills((".agents/skills",), cwd="/srv/project"),
+        require_approval(read_only=READ_ONLY_TOOLS | {"apply_changes"}),
+    ],
+)
 ```
 
-`build_agent` discovers skills by default. Applications can supply Python definitions
-with `Skills(skills=...)`; see `examples/fastapi_app.py`. The full reference, including the
-ACP `_meta` payloads and the security notes, is in [docs/skills.md](docs/skills.md).
-
-## Serve agents
+### 2. Host over FastAPI (ACP + AG-UI)
 
 ```python
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from hrns.server import HrnsServer, build_agent
 
-server = HrnsServer()
-coder = server.add_agent("coder", factory=lambda session: build_agent("anthropic:claude-sonnet-5-5", cwd=session.cwd))
+server = HrnsServer[None]()
+coder = server.add_agent(
+    "coder",
+    factory=lambda session: build_agent("anthropic:claude-sonnet-5-5", cwd=session.cwd),
+)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with server:
         yield
 
+
 app = FastAPI(lifespan=lifespan)
-server.mount_acp(app, prefix="/acp")
-server.mount_ag_ui(app, prefix="/ag-ui")
+server.mount_acp(app, prefix="/acp")      # WS /acp/coder
+server.mount_ag_ui(app, prefix="/ag-ui")  # GET /ag-ui/coder/sessions/{id}[/events]
 ```
 
-Install observation support with `pip install 'hrns[ag-ui]>0.0.28'`.
-Use `AcpServer` when only ACP is needed. Register multiple factories under different
-agent IDs. One ACP client may interact with a session while any number of AG-UI clients
-observe it. Execution survives client disconnects.
+Run with `uvicorn app:app --port 8000 --ws-max-size 67108864` (one worker per server). Use
+`AcpServer` instead of `HrnsServer` when you only need ACP (no `ag-ui` extra required). See
+[`examples/fastapi_app.py`](examples/fastapi_app.py) for a full server with authentication,
+custom `SessionStore`, `ProviderModelResolver`, programmatic `Skills`, `SlashCommands`, and
+client filesystem/terminal toolsets.
 
-Inside the server lifecycle, start work directly:
+**Build this →** [Agent servers](docs/runtime/servers.md) · [Capabilities](docs/runtime/capabilities.md) · [Models & providers](docs/runtime/models-and-providers.md) · [Auth & stores](docs/runtime/auth-and-stores.md)
+
+### 3. Drive sessions programmatically from Python
+
+Inside `async with server:`, start, steer, inspect, and cancel turns independently of any connected ACP client:
 
 ```python
 session = await coder.new_session(cwd="/srv/project")
-turn = await session.submit("Investigate the deployment failure")
+turn = await session.submit("Investigate the failing migration")
+
+# Steer the active turn at its next model request, or queue a follow-up:
+await session.steer("Focus on the PostgreSQL schema first")
+
 result = await turn.result()
+print(result.stop_reason, result.output)
+#> end_turn Found a missing concurrent index lock in migration 0042...
+
+await coder.close_session(session.session_id)
 ```
 
-Pending follow-ups run automatically when the active turn ends, including after
-cancellation or an error. Use `pending_prompts()` and `clear_queue()` to inspect or
-clear queued turns from Python.
-Permissions/questions wait for an ACP attachment. See [agent servers](docs/mount-acp.md)
-for configuration, authentication, stores, and model/provider routing, and
-[AG-UI observation](docs/ag_ui.md) for read-only snapshots and SSE replay.
+**Build this →** [Programmatic turns](docs/runtime/servers.md#programmatic-sessions-turns-and-steering) · [AG-UI observation](docs/runtime/ag-ui.md)
 
-```sh
-hrns connect --server ws://127.0.0.1:8000/acp/coder
-hrns run --server ws://127.0.0.1:8000/acp/coder "summarize this repo"
-```
-
-Remote hosts require `wss://`. Pass a bearer token with `--token env:NAME` or
-`--token keyring:service/user`; admitted clients share the agent's server scope.
-The [FastAPI example](examples/fastapi_app.py) shows both mounts with authentication.
-
-For the packaged single-agent server:
-
-```sh
-HRNS_MODEL=provider:model hrns serve --cwd /path/to/projects --port 8000
-# ACP endpoint: ws://127.0.0.1:8000/acp/agent
-hrns connect --server ws://127.0.0.1:8000/acp/agent --cwd /path/to/projects
-```
-
-Sessions can select workspaces under the server's `--cwd` directory. For stdio:
+### 4. Serve over stdio or use the packaged CLI servers
 
 ```python
 from hrns.server import build_agent, run_acp_stdio
 
-run_acp_stdio(lambda: build_agent("anthropic:claude-sonnet-5-5"))
+run_acp_stdio(lambda session: build_agent("anthropic:claude-sonnet-5-5", cwd=session.cwd))
 ```
 
-`hrns acp` starts the default agent over stdio. `hrns agent` uses the configured
-models and provider routing. The native terminal starts or joins a local Harness
-server with that configuration.
+Or run the built-in CLI servers directly:
 
-## Configuration
+```sh
+# Packaged WebSocket server (WS /acp/agent)
+HRNS_MODEL=anthropic:claude-sonnet-5-5 hrns serve --cwd /path/to/projects --port 8000
 
-The client and server read `config.toml` from the platform config directory by
-default. `--config PATH` selects another file. `HRNS_*` environment variables
-override values from that file.
-[Configuration](docs/configuration.md) is the field reference and the location map.
+# Packaged stdio server
+HRNS_MODEL=anthropic:claude-sonnet-5-5 hrns acp
 
-`hrns agent` launches the ACP entrypoint with the configured provider and model. The
-terminal client reuses that entrypoint, so it passes the same document to it.
+# Config-backed stdio server (uses config.toml providers & models)
+hrns agent
+```
 
-In Local mode, open `/providers` to add, edit, delete, or select a provider.
-Save its connection settings, select the entry, then run `/login` and choose a
-sign-in method. Use `/models` to pick a model for the session.
+### Runtime notes
 
-The local sign-in menu supports Bedrock with AWS credentials, GitHub Copilot
-and Codex account login, and API keys for DeepSeek and OpenAI-compatible
-endpoints. `hrns login <provider>` also signs in to a configured local entry.
-[Provider setup](docs/configuration.md#local-provider-setup) lists the required settings.
+- **Single worker per server:** Live sessions, queues, pending approvals/questions, and AG-UI observers live in-process. Use a durable `SessionStore` to restore committed history across restarts.
+- **Tool approvals:** Enabled by default in `build_agent` (`require_approval()`). Pass `approval=False` to delegate approval to your deployment.
+- **Documentation:** Start with the **[Python Runtime Overview](docs/runtime/index.md)** or the step-by-step **[Build a Custom Backend](docs/runtime/quickstart.md)** guide, then explore **[Agent Servers](docs/runtime/servers.md)**, **[Capabilities](docs/runtime/capabilities.md)**, **[Models & Providers](docs/runtime/models-and-providers.md)**, **[Auth & Stores](docs/runtime/auth-and-stores.md)**, **[AG-UI Observation](docs/runtime/ag-ui.md)**, and the **[Python API Reference](docs/reference/server.md)**.
 
-## Runtime behavior
+---
 
-- Run one worker per server. Sessions, queues, pending interactions, and observation live
-  in the process. Durable session stores restore committed state after restart.
-- Provider routing changes apply on the next turn. A running turn keeps its selected
-  endpoint; session setting changes apply before its next model request.
-- MCP exports require client consent at session start. Headless clients export servers
-  configured with `always_allow = true`. `/mcp` and the `Ctrl-B` sidebar show startup and authentication
-  failures. See [MCP over ACP](docs/mcp.md) for the request scope and upstream behavior.
-- Tool approvals are enabled by default. Reads run freely; file writes and shell calls
-  request permission through ACP. `approval=False` delegates approval to the deployment.
+## Local Development
+
+```sh
+just install      # sync Python workspace + build local Rust native TUI + install git hooks
+just lint         # ruff format/lint + pyrefly type check + justfile format check
+just docs         # preview Zensical documentation locally
+just docs-build   # build static docs into site/
+just build        # build sdist and wheel artifacts into dist/
+```
+
+To build the browser (Ratzilla) bundle from `rust/`:
+
+```sh
+cd rust && npm ci --prefix npm && trunk build --locked --release
+```
+
+Architecture decisions live in [ARCHITECTURE.md](ARCHITECTURE.md) and release checks in [MAINTENANCE.md](MAINTENANCE.md).
+
+## License
+
+[MIT](LICENSE)

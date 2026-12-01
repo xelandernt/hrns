@@ -49,6 +49,22 @@ def run_acp_stdio(
     ]
     | None = None,
 ) -> None:
+    """Serve an agent over ACP stdio using the same session runtime as ``AcpServer``.
+
+    Blocks until the ACP stdio connection closes. Accepts the same per-session factory,
+    store, model resolver, config hooks, and permission options as ``AcpServer.add_agent``.
+
+    Args:
+        factory: Sync or async callable taking ``SessionContext`` and returning an agent.
+        principal: Optional host-supplied principal forwarded to ``session_store``.
+        session_store: Persistence backend for sessions. Defaults to ``InMemorySessionStore``.
+        model_resolver: Optional ``ModelResolver``.
+        session_config: Per-session configuration hook returning ``AcpSessionConfig``.
+        attachment_config: Per-attachment hook returning ``AcpAttachmentConfig``.
+        permission_policy: Scope key factory for remembered approval decisions.
+        permission_modes: Allowed ``permissions`` session config option values.
+        mcp_capabilities: Advertised client MCP transports (requires ``attachment_config``).
+    """
     server = AcpServer[PrincipalT]()
     registration = server.add_agent(
         "agent",

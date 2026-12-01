@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class TurnResult(Generic[OutputDataT]):
+    """Outcome of a completed, cancelled, or stopped session turn."""
+
     stop_reason: schema.StopReason
     output: OutputDataT | None = None
     usage: schema.Usage | None = None
@@ -49,12 +51,14 @@ class TurnResult(Generic[OutputDataT]):
 
 @dataclass(frozen=True)
 class TurnHandle(Generic[OutputDataT]):
+    """Handle to a queued, running, or steered turn returned by ``Session.submit`` / ``steer``."""
+
     turn_id: str
     prompt: tuple[PromptContentBlock, ...]
     _future: asyncio.Future[TurnResult[OutputDataT]]
 
     async def result(self) -> TurnResult[OutputDataT]:
-        """Wait without transferring ownership of execution to the waiter."""
+        """Wait for the turn to finish without transferring execution ownership."""
         return await asyncio.shield(self._future)
 
 
@@ -72,6 +76,12 @@ class SessionView:
 
 
 class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
+    """A live, server-owned conversation managed by a ``RegisteredAgent``.
+
+    Execution belongs to the server process: prompts submitted via ``submit`` or
+    ``steer`` continue running even if an ACP client disconnects.
+    """
+
     def __init__(
         self,
         registration: RegisteredAgent[PrincipalT, AgentDepsT, OutputDataT],
@@ -95,6 +105,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         runtime.take_steering = self._take_steering
 
     def status(self) -> dict[str, object]:
+        """Return the revisioned execution state payload (``idle``, ``running``, or ``waiting``)."""
         return {
             "sessionId": self.session_id,
             "revision": self._revision,
@@ -109,6 +120,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         return self._last_usage
 
     def execution_status(self) -> Literal["idle", "running", "waiting"]:
+        """Return ``"waiting"`` for pending user interaction, ``"running"`` while active/queued, or ``"idle"``."""
         if self._active is None:
             return "running" if self._queue else "idle"
         return "waiting" if self._runtime.interactions.waiting else "running"
@@ -118,6 +130,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._runtime.publish_state(self.status())
 
     def history(self) -> list[ModelMessage]:
+        """Return a shallow copy of the session's committed Pydantic AI model history."""
         return list(self._runtime.state.history)
 
     @property
@@ -306,13 +319,16 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             await asyncio.gather(active.result(), return_exceptions=True)
 
     async def pending_prompts(self) -> tuple[TurnHandle[OutputDataT], ...]:
+        """Return handles for turns currently queued behind the active turn."""
         return tuple(queued.handle for queued in self._queue)
 
     async def clear_queue(self) -> None:
+        """Discard all queued follow-up turns and resolve their handles as cancelled."""
         while self._queue:
             self._queue.popleft().handle._future.set_result(TurnResult("cancelled"))
 
     async def close(self) -> None:
+        """Cancel active work, clear the queue, flush persistence, and release the live session."""
         async with self._registration._lock:
             await self._close()
 
@@ -339,6 +355,12 @@ class _RegistrationEntry(Generic[PrincipalT]):
 
 
 class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
+    """A registered agent factory and its live sessions on an ``AcpServer``.
+
+    Obtained from ``AcpServer.add_agent``. Use it to create, retrieve, fork,
+    cancel, close, or delete sessions programmatically from Python.
+    """
+
     def __init__(
         self,
         server: AcpServer[PrincipalT],
@@ -420,6 +442,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def new_session(
         self, *, cwd: str, principal: PrincipalT | None = None
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
+        """Create and persist a new live session in ``cwd``."""
         self._server._require_running()
         context = SessionContext(
             agent_id=self.agent_id, session_id=uuid4().hex, cwd=self.workspace_path(cwd)
@@ -446,6 +469,10 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def get_session(
         self, session_id: str, *, principal: PrincipalT | None = None
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
+        """Return a live session or restore it from the registration's store.
+
+        Raises ``KeyError`` if ``session_id`` does not exist or is hidden from ``principal``.
+        """
         self._server._require_running()
         async with self._lock:
             self._server._require_running()
@@ -466,6 +493,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def fork_session(
         self, session_id: str, *, cwd: str, principal: PrincipalT | None = None
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
+        """Create a new session seeded with a snapshot of ``session_id``'s committed state."""
         self._server._require_running()
         workspace = self.workspace_path(cwd)
         async with self._lock:
@@ -607,6 +635,29 @@ class AcpServer(Generic[PrincipalT]):
         mcp_capabilities: schema.McpCapabilities | None = None,
         workspace_root: Path | None = None,
     ) -> RegisteredAgent[PrincipalT, AgentDepsT, OutputDataT]:
+        """Register an agent factory under ``agent_id`` before starting the server.
+
+        Args:
+            agent_id: Safe URL segment (letters, digits, ``_``, ``-``) identifying the agent.
+            factory: Sync or async callable taking ``SessionContext`` and returning a
+                fresh Pydantic AI agent for each live or restored session.
+            deps: Default agent dependencies when ``session_config`` is not provided.
+            session_store: Dedicated ``SessionStore`` for this agent. Defaults to a
+                separate ``InMemorySessionStore``.
+            model_resolver: Optional ``ModelResolver`` for model switching, session config
+                options, and provider routing.
+            session_config: Per-session callable returning ``AcpSessionConfig``.
+            attachment_config: Per-attachment callable returning ``AcpAttachmentConfig``
+                for client-provided MCP, filesystem, or terminal toolsets.
+            permission_policy: Maps a ``ToolCallPermission`` to the scope key used by
+                "always allow" / "always reject" decisions.
+            permission_modes: Allowed values for the ``permissions`` session config option.
+                Defaults to ``("ask", "reads", "all")``; pass ``()`` to disable the option.
+            usage_limits: Optional Pydantic AI ``UsageLimits`` applied to every run.
+            tool_presenter: Optional ``ToolCallPresenter`` customizing ACP tool-call UI.
+            mcp_capabilities: Advertised client MCP transports (requires ``attachment_config``).
+            workspace_root: Optional directory restricting allowed session ``cwd`` paths.
+        """
         if self._started:
             raise RuntimeError("register agents before starting the server")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", agent_id):
@@ -668,6 +719,16 @@ class AcpServer(Generic[PrincipalT]):
         prefix: str = "/acp",
         authenticate: Authenticator[PrincipalT] | None = None,
     ) -> None:
+        """Mount ACP WebSocket endpoints onto a FastAPI application.
+
+        Exposes ``WS {prefix}/{agent_id}`` for every registered agent.
+
+        Args:
+            app: The FastAPI application to register routes on.
+            prefix: Route prefix for ACP WebSocket endpoints.
+            authenticate: Optional async callback resolving an ``HTTPConnection`` to a
+                principal, or ``None`` to admit anonymous connections.
+        """
         from ..fastapi import mount_acp_routes
 
         mount_acp_routes(self, app, prefix=prefix, authenticate=authenticate)

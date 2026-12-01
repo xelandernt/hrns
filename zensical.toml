@@ -1,7 +1,7 @@
 [project]
 site_name = "hrns"
 site_url = "https://xelandernt.github.io/hrns/"
-site_description = "Pydantic AI agents with an ACP adapter"
+site_description = "Pydantic AI agents with server-owned ACP conversations, read-only AG-UI streams, and a native TUI"
 repo_url = "https://github.com/xelandernt/hrns"
 edit_uri = "edit/main/docs/"
 docs_dir = "docs"
@@ -9,21 +9,48 @@ site_dir = "site"
 extra_css = ["stylesheets/extra.css"]
 nav = [
     { "Home" = "index.md" },
-    { "Configuration" = "configuration.md" },
-    { "Capabilities" = "capabilities.md" },
-    { "Skills" = "skills.md" },
-    { "Subagents" = "subagents.md" },
-    { "ACP support" = "acp.md" },
-    { "MCP over ACP" = "mcp.md" },
-    { "Agent servers" = "mount-acp.md" },
-    { "Authentication" = "authentication.md" },
-    { "Client release" = "release.md" },
-    { "AG-UI observation" = "ag_ui.md" },
+    { "TUI & Client" = [
+        { "Overview" = "tui/index.md" },
+        { "Getting started" = "tui/getting-started.md" },
+        { "Configuration" = "tui/configuration.md" },
+        { "MCP over ACP" = "tui/mcp.md" },
+        { "Headless & Python client" = "tui/headless.md" },
+        { "Browser & releases" = "tui/browser-and-releases.md" },
+    ] },
+    { "Python Runtime" = [
+        { "Overview" = "runtime/index.md" },
+        { "Build a custom backend" = "runtime/quickstart.md" },
+        { "Agent servers" = "runtime/servers.md" },
+        { "Capabilities" = "runtime/capabilities.md" },
+        { "Skills" = "runtime/skills.md" },
+        { "Subagents" = "runtime/subagents.md" },
+        { "Models & providers" = "runtime/models-and-providers.md" },
+        { "Authentication & stores" = "runtime/auth-and-stores.md" },
+        { "AG-UI observation" = "runtime/ag-ui.md" },
+        { "ACP protocol support" = "runtime/acp-protocol.md" },
+        { "MCP binding internals" = "runtime/mcp-internals.md" },
+    ] },
+    { "API Reference" = [
+        { "Server & hosting" = "reference/server.md" },
+        { "ACP adapter & stores" = "reference/acp.md" },
+        { "Capabilities" = "reference/capabilities.md" },
+        { "Models & providers" = "reference/models.md" },
+        { "Client & headless" = "reference/client.md" },
+    ] },
 ]
 
 [project.theme]
 logo = "assets/hrns.svg"
 favicon = "assets/hrns.svg"
+features = [
+    "content.code.annotate",
+    "content.code.copy",
+    "content.tabs.link",
+    "navigation.tabs",
+    "navigation.sections",
+    "navigation.top",
+    "search.highlight",
+]
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme)"
@@ -48,10 +75,53 @@ accent = "custom"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to system preference"
 
+[project.plugins.mkdocstrings]
+default_handler = "python"
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = ["hrns_slim"]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+show_source = false
+show_root_heading = true
+show_symbol_type_heading = true
+show_symbol_type_toc = true
+members_order = "source"
+separate_signature = true
+show_signature_annotations = true
+merge_init_into_class = true
+
 [project.plugins.llmstxt]
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
-"Getting started" = ["index.md", "configuration.md"]
-"Agent capabilities" = ["capabilities.md", "skills.md", "subagents.md"]
-"Servers and protocols" = ["acp.md", "mcp.md", "mount-acp.md", "authentication.md", "ag_ui.md", "release.md"]
+"Overview" = ["index.md"]
+"TUI and client" = [
+    "tui/index.md",
+    "tui/getting-started.md",
+    "tui/configuration.md",
+    "tui/mcp.md",
+    "tui/headless.md",
+    "tui/browser-and-releases.md",
+]
+"Python runtime and custom ACP backends" = [
+    "runtime/index.md",
+    "runtime/quickstart.md",
+    "runtime/servers.md",
+    "runtime/capabilities.md",
+    "runtime/skills.md",
+    "runtime/subagents.md",
+    "runtime/models-and-providers.md",
+    "runtime/auth-and-stores.md",
+    "runtime/ag-ui.md",
+    "runtime/acp-protocol.md",
+    "runtime/mcp-internals.md",
+]
+"Python API reference" = [
+    "reference/server.md",
+    "reference/acp.md",
+    "reference/capabilities.md",
+    "reference/models.md",
+    "reference/client.md",
+]

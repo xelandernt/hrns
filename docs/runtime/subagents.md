@@ -1,0 +1,193 @@
+---
+description: "Configure SubAgents in hrns: Markdown and TOML role files, programmatic SubAgent delegates, per-child model/effort routing, and ACP child sessions."
+---
+
+# Subagents
+
+[`SubAgents`][hrns.server.capabilities.subagents.SubAgents] lets a parent agent delegate
+self-contained tasks to a fresh child run with its own context window, toolset, and optional
+model/reasoning override. Delegations stream over standard ACP child sessions with per-child
+cancellation and child-scoped approvals/questions. Subagents cannot delegate further
+(`max_depth=2`).
+
+```mermaid
+flowchart LR
+    parent["Parent Session"] -->|"delegate_task(agent_name, task, model?, effort?)"| child["Child ACP Session<br/>isolated context window"]
+    child -->|"tool calls & thoughts"| client["ACP Client<br/>inline card + drill-down view"]
+    child -->|"child-scoped permission / elicitation"| client
+    child -->|"final result"| parent
+```
+
+## Discovery & role file formats
+
+[`SubAgents.from_settings`][hrns.server.capabilities.subagents.SubAgents.from_settings] scans
+directories in precedence order (first definition wins):
+
+1. Explicit `paths` from [`SubAgentsSettings`][hrns.shared.config.settings.SubAgentsSettings] / `[subagents]` in `config.toml` (must exist)
+2. Project folders: `<workspace>/.agents/agents`, `<workspace>/.claude/agents`, `<workspace>/.codex/agents`
+3. User folders: `~/.agents/agents`, `~/.claude/agents`, `~/.codex/agents`
+4. Built-in `self` role (a fresh run of the parent agent with all of its tools and capabilities)
+
+=== "Markdown role (.md)"
+
+    ```markdown {title=".agents/agents/explorer.md"}
+    ---
+    name: explorer
+    description: Explore the codebase and summarize findings without editing files
+    tools: Read, Grep, Glob
+    model: anthropic:claude-haiku-4-5
+    effort: low
+    ---
+    You inspect the repository and return concise findings with file paths and line numbers.
+    ```
+
+    - Recognized tool aliases: `Read`/`read_file`, `Grep`/`search_files`, `Glob`/`list_files`, `Edit`/`edit_file`, `Write`/`write_file`, `MultiEdit`/`apply_changes`, `Bash`/`shell`.
+    - Read-only tool lists automatically run the child in a `ReadOnlyWorkspace`.
+    - Omitting `tools` grants the default coding toolset.
+
+=== "Standalone TOML role (.toml)"
+
+    ```toml {title=".agents/agents/reviewer.toml"}
+    name = "reviewer"
+    description = "Review diffs for correctness and regressions"
+    developer_instructions = "Inspect the changed files and report concrete issues with paths."
+    tools = ["Read", "Grep"]
+    model = "openai:gpt-5.4"
+    model_reasoning_effort = "high"
+    ```
+
+## Python API examples
+
+### Programmatic `SubAgent` delegates + disk roles
+
+```python {title="subagents_setup.py"}
+from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.sub_agents import SubAgent
+
+from hrns.server.approvals import require_approval
+from hrns.server.capabilities import Coder, SubAgents
+
+sql_specialist = Agent[None, str](
+    "anthropic:claude-haiku-4-5",
+    instructions="Analyze SQL migrations for locking hazards and index regressions.",
+)
+
+subagents_cap = SubAgents[None](
+    folders=("./.agents/agents",),  # (1)!
+    cwd="/srv/project",
+    agents=[
+        SubAgent(
+            agent=sql_specialist,
+            name="sql-auditor",
+            description="Audit SQL schema migrations for safety and performance.",
+        )
+    ],
+    include_self=True,
+    approval=True,  # (2)!
+    tool_name="delegate_task",
+)
+
+parent = Agent[None, str | DeferredToolRequests](
+    "anthropic:claude-sonnet-5-5",
+    output_type=[str, DeferredToolRequests],
+    capabilities=[
+        LocalWorkspace("/srv/project"),
+        Coder(sub_agents=False),  # (3)!
+        subagents_cap,
+        require_approval(),
+    ],
+)
+```
+
+1. Explicit programmatic `agents=[...]` win over disk role files with the same name.
+2. Disk-defined roles inherit `require_approval()` when `approval=True`.
+3. Disable `Coder`'s built-in `sub_agents` so `hrns.server.capabilities.SubAgents` owns `delegate_task` and ACP child session hooks.
+
+### Building from `SubAgentsSettings` & inspecting the catalog
+
+```python {title="inspect_subagents.py"}
+from hrns.server.capabilities import SubAgents, find_subagents
+from hrns.shared.config import SubAgentsSettings
+
+cap = SubAgents.from_settings(
+    SubAgentsSettings(enabled=True, paths=["~/shared/agents"]),
+    cwd="/srv/project",
+    approval=True,
+)
+
+found = find_subagents(parent)
+if found is not None:
+    for info in found.metadata():
+        print(info.id, info.model, info.effort, info.tools)
+```
+
+## Model & reasoning effort routing
+
+When a session has a registered [`ModelResolver`][hrns.server.models.ModelResolver]:
+
+- A read-only `list_models` tool lets the parent agent inspect configured `provider:model` IDs and
+  their supported `effort` values on demand (with optional `provider` and `query` filters).
+- `delegate_task` accepts optional `model` and `effort` arguments.
+- Precedence: **explicit `delegate_task` arguments > role file defaults > parent session model and effort**.
+- Changing `model` without passing `effort` uses the target model's `default` effort rather than
+  carrying over the parent's effort.
+
+## Standard ACP child sessions & `#agent` mentions
+
+- Each delegation creates a restricted ACP child session advertised via `subagent_update` and
+  linked from the parent `delegate_task` tool call (`ToolCallContent(type="session")`).
+- Cancelling a child `session_id` (`session/cancel`, or ++x++ in the TUI) cancels only that child;
+  cancelling the parent cancels all active children.
+- Child approvals and `ask_user_question` calls route directly on the child's `session_id` without
+  blocking sibling subagents.
+
+### ACP `_meta["hrns/subagents"]` payloads
+
+=== "Session catalog (session/new & session/load)"
+
+    ```json
+    {
+      "sessionId": "…",
+      "_meta": {
+        "hrns/subagents": [
+          {
+            "id": "explorer",
+            "name": "explorer",
+            "description": "Explore the codebase and summarize findings without editing files",
+            "path": "/repo/.agents/agents/explorer.md",
+            "tools": ["Read", "Grep", "Glob"],
+            "model": "anthropic:claude-haiku-4-5",
+            "effort": "low"
+          },
+          {
+            "id": "self",
+            "name": "self",
+            "description": "A fresh run of this agent with all tools, instructions, and capabilities for a self-contained subtask."
+          }
+        ]
+      }
+    }
+    ```
+
+=== "Prompt mention (session/prompt)"
+
+    ```json
+    {
+      "sessionId": "…",
+      "prompt": [
+        {
+          "type": "text",
+          "text": "audit auth flow #explorer",
+          "_meta": {
+            "hrns/subagents": [
+              {
+                "id": "explorer",
+                "mention": { "start": 16, "end": 25, "text": "#explorer" }
+              }
+            ]
+          }
+        }
+      ]
+    }
+    ```
