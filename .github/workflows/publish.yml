@@ -14,6 +14,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: '1'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,7 +31,7 @@ jobs:
         run: |
           version=$(python scripts/release_rust_version.py --python-version "$RELEASE_TAG")
           echo "UV_DYNAMIC_VERSIONING_BYPASS=$version" >> "$GITHUB_ENV"
-      - run: just install
+      - run: uv sync --locked --all-extras --all-packages --no-install-package hrns-tui
       - run: just check
       - name: Verify the Python release version
         env:

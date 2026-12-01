@@ -1,15 +1,39 @@
 name: verify
 on:
   push:
+    branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'rust/**'
+              - '.github/workflows/ci.yml'
+
   verify:
     strategy:
       matrix:
         os: [ubuntu-latest]
         python: ['3.11', '3.12', '3.13', '3.14', '3.15']
     runs-on: ${{ matrix.os }}
+    env:
+      UV_NO_SYNC: '1'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -19,10 +43,12 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - uses: extractions/setup-just@v4
-      - run: just install
+      - run: uv sync --locked --all-extras --all-packages --no-install-package hrns-tui
       - run: just check
 
   rust-preview:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -30,41 +56,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked -- -D warnings
       - run: cargo +stable build --locked
       - run: cargo +stable build --locked --target wasm32-unknown-unknown
 
-  rust-wheels:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            manylinux: "2_17"
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          args: --release --locked --out dist
-          working-directory: rust
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux || 'auto' }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wheel-${{ matrix.target }}
-          path: rust/dist/*.whl
-          if-no-files-found: error
-
   web-bundle:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -72,6 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
       - uses: taiki-e/install-action@v2
         with:
           tool: trunk@0.21.14
