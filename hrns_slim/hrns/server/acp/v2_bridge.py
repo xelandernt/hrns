@@ -576,9 +576,12 @@ class AcpV2Bridge(AcpClient):
         mcp_servers: list[Any] | None = None,
         **kwargs: Any,
     ) -> _V2.ForkSessionResponse:
+        # v2's ForkSessionRequest does not currently define cursorId; forward it if a
+        # future SDK adds it to kwargs so adapter.fork_session rejects it consistently.
         response = await self._adapter.fork_session(
             session_id=session_id,
             cwd=cwd,
+            cursor_id=kwargs.get("cursor_id"),
             additional_directories=additional_directories,
             mcp_servers=_mcp_servers(mcp_servers),
         )

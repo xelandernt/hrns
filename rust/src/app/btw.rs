@@ -20,6 +20,7 @@ pub(super) struct BtwModal {
     pub(super) transcript: Transcript,
     pub(super) streaming: bool,
     pub(super) error: Option<String>,
+    pub(super) cost: Option<String>,
     pub(super) copied: bool,
     pub(super) area: Rect,
 }
@@ -34,6 +35,7 @@ impl BtwModal {
             transcript: Transcript::headless(),
             streaming: true,
             error: None,
+            cost: None,
             copied: false,
             area: Rect::default(),
         }
@@ -89,13 +91,22 @@ impl BtwModal {
         } else {
             " /btw ".into()
         };
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_color))
             .style(Style::default().fg(palette.foreground).bg(palette.surface))
             .title(title)
             .title_style(Style::default().fg(border_color).bold())
             .padding(ratatui::widgets::Padding::horizontal(1));
+        if !self.streaming
+            && let Some(cost) = &self.cost
+        {
+            block = block.title_top(
+                Line::from(format!(" {cost} "))
+                    .fg(palette.muted)
+                    .right_aligned(),
+            );
+        }
         let inner = block.inner(popup);
         frame.render_widget(Clear, popup);
         frame.render_widget(block, popup);
@@ -259,6 +270,14 @@ impl App {
             && modal.request_id == request_id
         {
             modal.push_notice(notice);
+        }
+    }
+
+    pub(super) fn btw_cost(&mut self, request_id: u64, cost: String) {
+        if let Some(modal) = &mut self.btw
+            && modal.request_id == request_id
+        {
+            modal.cost = Some(cost);
         }
     }
 

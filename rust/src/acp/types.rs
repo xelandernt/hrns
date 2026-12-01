@@ -453,6 +453,10 @@ pub enum Event {
         request_id: u64,
         notice: NoticeEvent,
     },
+    BtwCost {
+        request_id: u64,
+        cost: String,
+    },
     BtwFinished {
         request_id: u64,
         cancelled: bool,

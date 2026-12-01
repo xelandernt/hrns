@@ -13,10 +13,11 @@ import acp
 import anyio
 from acp import schema
 from acp.interfaces import Client
-from pydantic_ai import CapabilityEvent, UsageLimitExceeded
+from pydantic_ai import CapabilityEvent, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.capabilities import CapabilityOrdering, Hooks
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -28,7 +29,7 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 
 from hrns.server.capabilities import (
     CommandContext,
@@ -48,7 +49,12 @@ from hrns.server.capabilities.commands import run_command_handler
 from ..models import ResolvedModel, merge_settings
 from . import updates
 from .content import PromptContentBlock
-from .runtime_types import _finish_reason_to_stop_reason, _to_acp_usage, _TurnState
+from .runtime_types import (
+    _accumulate_captured_usage,
+    _finish_reason_to_stop_reason,
+    _to_acp_usage,
+    _TurnState,
+)
 from .serialize import chunk_text
 from .session import SessionState, SessionUpdate
 
@@ -100,6 +106,14 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
     async def _emit_event(self, turn: _TurnState, event: CapabilityEvent) -> None: ...
 
     async def _emit_text(self, turn: _TurnState, text: str, *, thought: bool) -> None: ...
+
+    async def _emit_usage(
+        self,
+        state: SessionState[AgentDepsT],
+        *,
+        response: ModelResponse | None,
+        spent: Decimal | None = None,
+    ) -> None: ...
 
     async def _finish_outstanding_compactions(
         self,
@@ -275,11 +289,15 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
         result = None
         streamed_any = False
         native_run_id = uuid4().hex
+        captured: list[ModelMessage] = []
         try:
             with (
                 bind_plan_store(PlanStore(items=state.plan.items)),
                 bind_invoked_skills(set(state.invoked_skills)),
+                capture_run_messages() as captured,
             ):
+                # Intentionally bypass self.observer: /btw is an ephemeral side question that
+                # must not append to the session's canonical AG-UI message stream.
                 async with self._agent.run_stream_events(
                     run_input,
                     message_history=history,
@@ -310,15 +328,26 @@ class _SessionCommandsMixin(Generic[AgentDepsT, OutputDataT]):
             # Defense-in-depth: if a model without native tool_choice='none' attempted a
             # tool call anyway, block_tool_execute prevented execution and request_limit=1
             # stopped the loop before a second request.
+            usage = RunUsage()
+            last_response = _accumulate_captured_usage(usage, captured, history)
+            if usage.cost is not None:
+                state.cost = (state.cost or Decimal(0)) + usage.cost
+            await self._emit_usage(state, response=last_response)
             if not streamed_any:
                 await self._deliver_notice(
                     "Could not answer without calling tools",
                     severity="warning",
                     description="Ask in the main session instead.",
                 )
-            return schema.PromptResponse(stop_reason="end_turn")
+            return schema.PromptResponse(
+                stop_reason="end_turn",
+                usage=_to_acp_usage(usage) if last_response is not None else None,
+            )
 
         assert result is not None, "run_stream_events always yields a final result event"
+        if result.usage.cost is not None:
+            state.cost = (state.cost or Decimal(0)) + result.usage.cost
+        await self._emit_usage(state, response=result.response)
         stop_reason = _finish_reason_to_stop_reason(result.response.finish_reason)
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(result.usage))
 

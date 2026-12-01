@@ -107,6 +107,7 @@ from .runtime_types import (
     ConfigOptions,
     RunObserver,
     SteeringPrompt,
+    _accumulate_captured_usage,
     _committable_history,
     _context_tokens,
     _context_window,
@@ -543,11 +544,14 @@ class SessionRuntime(
                 self.on_state()
                 while True:
                     item = await outbox.get()
-                    if isinstance(item, dict):
-                        await conn.ext_notification("hrns/session/state", item)
-                    else:
-                        target_session_id, update = item
-                        await conn.session_update(session_id=target_session_id, update=update)
+                    try:
+                        if isinstance(item, dict):
+                            await conn.ext_notification("hrns/session/state", item)
+                        else:
+                            target_session_id, update = item
+                            await conn.session_update(session_id=target_session_id, update=update)
+                    finally:
+                        outbox.task_done()
             except Exception as exc:
                 if not ready.done():
                     ready.set_exception(exc)
@@ -569,6 +573,27 @@ class SessionRuntime(
         delivery, self._delivery = self._delivery, None
         if delivery is not None and delivery is not asyncio.current_task():
             delivery.cancel()
+
+    async def _flush_updates(self) -> None:
+        """Wait until updates already queued for the attached client have been sent.
+
+        Ensures end-of-turn notifications (such as ``UsageUpdate``) reach the transport
+        before ``session/prompt`` returns, even when the turn exits without persisting.
+        """
+        outbox = self._outbox
+        delivery = self._delivery
+        if outbox is None or delivery is None or delivery.done():
+            return
+        join_task = asyncio.create_task(outbox.join())
+        try:
+            done, _ = await asyncio.wait((join_task, delivery), return_when=asyncio.FIRST_COMPLETED)
+            if join_task not in done:
+                join_task.cancel()
+                await asyncio.gather(join_task, return_exceptions=True)
+        except BaseException:
+            join_task.cancel()
+            await asyncio.gather(join_task, return_exceptions=True)
+            raise
 
     def publish_state(self, state: dict[str, object]) -> None:
         self._enqueue(state)
@@ -630,11 +655,17 @@ class SessionRuntime(
         if builtin is not None:
             try:
                 if builtin[0] == "btw":
-                    return await self._handle_btw_command(self.state, prompt, builtin[1])
+                    response = await self._handle_btw_command(self.state, prompt, builtin[1])
+                    await self._flush_updates()
+                    return response
             except (asyncio.CancelledError, _TurnCancelled):
                 return schema.PromptResponse(stop_reason="cancelled")
         try:
-            return await self._run_turn(self.state, prompt, prompt_blocks_to_user_content(prompt))
+            response = await self._run_turn(
+                self.state, prompt, prompt_blocks_to_user_content(prompt)
+            )
+            await self._flush_updates()
+            return response
         except _TurnCancelled:
             return schema.PromptResponse(stop_reason="cancelled")
         finally:
@@ -896,10 +927,7 @@ class SessionRuntime(
                 turn, status="failed", error=str(exc) or type(exc).__name__, record=True
             )
             if captured:
-                earlier_runs = {message.run_id for message in history}
-                for message in captured:
-                    if isinstance(message, ModelResponse) and message.run_id not in earlier_runs:
-                        usage.incr(message.usage)
+                _accumulate_captured_usage(usage, captured, history)
             if isinstance(exc, ModelConnectionError):
                 connection_error = exc
                 history = captured or history
@@ -1058,22 +1086,26 @@ class SessionRuntime(
     ) -> None:
         """Publish context usage and estimated session cost when available.
 
-        An ACP usage update needs a context size, so a model with no known context
-        window reports no gauge at all. During a turn, ``spent`` includes the
-        committed session cost and completed requests in the run.
+        An ACP usage update carries context usage when the model's context window is
+        known, and estimated USD cost whenever priced requests are available. During a
+        turn, ``spent`` includes the committed session cost and completed requests in
+        the run.
         """
         if response is None:
             return
         resolved = self._resolve_run_model(state)
-        size = _context_window(resolved.model if resolved is not None else self._agent.model)
+        model = resolved.model if resolved is not None else self._agent.model
+        size = _context_window(model)
+        if size is None and model is not None:
+            size = resolve_context_window(model)
         used = _context_tokens(response)
-        if size is None or used <= 0:
-            return
         total = state.cost if spent is None else spent
         amount = float(total) if total is not None else None
+        if (size is None or used <= 0) and amount is None:
+            return
         update = schema.UsageUpdate(
-            used=used,
-            size=size,
+            used=used if size is not None and used > 0 else 0,
+            size=size if size is not None and used > 0 else 0,
             cost=schema.Cost(amount=amount, currency="USD") if amount is not None else None,
         )
         if update == self._usage_update:

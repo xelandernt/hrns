@@ -320,6 +320,7 @@ impl App {
             }
             Event::BtwChunk { request_id, text } => self.btw_chunk(request_id, text),
             Event::BtwNotice { request_id, notice } => self.btw_notice(request_id, notice),
+            Event::BtwCost { request_id, cost } => self.btw_cost(request_id, cost),
             Event::BtwFinished {
                 request_id,
                 cancelled,

@@ -94,7 +94,8 @@ original session intact in the store. On the server, `session/fork` copies the
 source session's committed `StoredSession` state into a new session ID (accepting
 any valid workspace `cwd` under the server root), snapshots committed history even
 while a turn is running on the source session, attaches the fork without replaying
-history, and leaves the source session untouched.
+history, and leaves the source session untouched. Non-`None` `cursorId` parameters
+are rejected with `-32602` (`Invalid params`) until cursor-based forking is implemented.
 
 When the connected ACP server advertises both `sessionCapabilities.fork` and the
 `/btw` slash command, submitting `/btw <question>` in the TUI opens a dismissible
@@ -103,8 +104,10 @@ modal overlay (`rust/src/app/btw.rs`) and runs the question on an ephemeral
 (`session/fork` → `session/prompt("/btw ...")` → `session/update` → `session/close`
 and `session/delete`). Because the fork has its own `sessionId`, `/btw` streams
 cleanly while a main turn is active without interleaving output or disrupting the
-main turn; pressing `Esc` cancels and cleans up the fork, `c` copies the completed
-reply, and `↑`/`↓`/`j`/`k`/`PgUp`/`PgDn` scroll.
+main turn; when the reply completes, the modal displays the one-time cost from the
+fork's `UsageUpdate` in its top border (matching the status-bar cost format); pressing
+`Esc` cancels and cleans up the fork, `c` copies the completed reply, and
+`↑`/`↓`/`j`/`k`/`PgUp`/`PgDn` scroll.
 
 Native advertises `clientCapabilities` from one mode: `off` offers nothing,
 `read` serves `fs/read_text_file`, and `all` also serves writes and the
@@ -1074,10 +1077,12 @@ plus an innermost hook setting `tool_choice="none"`, clearing `output_tools` wit
 `allow_text_output=True`, and blocking `tool_execute` as defense-in-depth while keeping
 declared function tool schemas intact so Bedrock Converse accepts historical tool blocks
 and Anthropic/OpenAI preserve the prompt cache prefix). It streams `agent_message_chunk`
-updates live without mutating `state.history`, `state.transcript`, or `state.cost` and
-without persisting to the session store. Any standard ACP client can invoke
-`/btw <question>` directly on a session, or run it concurrently mid-turn on a temporary
-`session/fork` (as `hrns` TUI does).
+updates live without mutating `state.history` or `state.transcript`, intentionally
+bypasses AG-UI `self.observer` so ephemeral side questions never enter the canonical
+AG-UI message stream, records `result.usage.cost` into `state.cost`, and flushes
+`UsageUpdate` before `session/prompt` returns without persisting to the session store.
+Any standard ACP client can invoke `/btw <question>` directly on a session, or run it
+concurrently mid-turn on a temporary `session/fork` (as `hrns` TUI does).
 
 ## Connection identity in the TUI
 

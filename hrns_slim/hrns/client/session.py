@@ -88,6 +88,20 @@ class SessionProxy:
     async def set_title(self, title: str) -> str:
         return await self.client.set_session_title(self.session_id, title)
 
+    async def fork(
+        self,
+        *,
+        cwd: str | None = None,
+        cursor_id: str | None = None,
+        additional_directories: list[str] | None = None,
+    ) -> SessionProxy:
+        return await self.client.fork_session(
+            self.session_id,
+            self.cwd if cwd is None else cwd,
+            cursor_id=cursor_id,
+            additional_directories=additional_directories,
+        )
+
     async def close(self) -> None:
         await self.client.close_session(self.session_id)
 
@@ -96,7 +110,7 @@ class SessionProxy:
 
 
 class SessionLifecycle:
-    """Owns session create/load/resume/list/close/delete for one client."""
+    """Owns session create/load/resume/fork/list/close/delete for one client."""
 
     def __init__(self, client: HrnsAcpClient) -> None:
         self.client = client
@@ -219,6 +233,38 @@ class SessionLifecycle:
         session = SessionProxy(client, session_id, cwd)
         session.skills = from_session_meta(response.field_meta)
         session.apply_state(response.modes, response.config_options)
+        return session
+
+    async def fork_session(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        cursor_id: str | None = None,
+        additional_directories: list[str] | None = None,
+    ) -> SessionProxy:
+        client = self.client
+        absolute_path(cwd, label="working directory")
+        self.check_additional_directories(additional_directories)
+        if not self.has_capability("fork"):
+            raise ProtocolError("This agent does not advertise session/fork.")
+        mcp_servers: list[McpServerDeclaration] = list(await client.mcp_declarations())
+        try:
+            response = await client.connection.fork_session(
+                session_id=session_id,
+                cwd=cwd,
+                cursor_id=cursor_id,
+                mcp_servers=mcp_servers,
+                additional_directories=additional_directories,
+            )
+        except RequestError as exc:
+            raise HrnsClientError(describe_rpc_error("session/fork", exc)) from exc
+        session = SessionProxy(client, response.session_id, cwd)
+        session.skills = from_session_meta(response.field_meta)
+        session.apply_state(response.modes, response.config_options)
+        state = (response.field_meta or {}).get("hrns/session/state")
+        if isinstance(state, dict):
+            client.turns.apply_server_state(state)
         return session
 
     async def list_sessions(

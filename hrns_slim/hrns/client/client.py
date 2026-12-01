@@ -239,6 +239,21 @@ class HrnsAcpClient:
             additional_directories=additional_directories,
         )
 
+    async def fork_session(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        cursor_id: str | None = None,
+        additional_directories: list[str] | None = None,
+    ) -> SessionProxy:
+        return await self.sessions.fork_session(
+            session_id,
+            cwd,
+            cursor_id=cursor_id,
+            additional_directories=additional_directories,
+        )
+
     async def list_sessions(
         self, cwd: str | None = None, cursor: str | None = None
     ) -> SessionsListed:

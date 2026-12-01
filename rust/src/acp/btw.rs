@@ -16,7 +16,7 @@ use futures::stream::FuturesUnordered;
 use crate::elicitation;
 
 use super::rpc::{delete_session, request_error};
-use super::tools::{content_text, parse_notice};
+use super::tools::{content_text, format_cost, parse_notice};
 use super::{Event, Events, NonChildSessions, SessionFeatures, SessionHandle, send_fork_request};
 
 pub(super) type BtwCleanupFuture = LocalBoxFuture<'static, ()>;
@@ -226,6 +226,11 @@ async fn dispatch_btw_message(
                 SessionUpdate::Notice(notice) => {
                     if let Some(notice) = parse_notice(notice) {
                         let _ = events.unbounded_send(Event::BtwNotice { request_id, notice });
+                    }
+                }
+                SessionUpdate::UsageUpdate(usage) => {
+                    if let Some(cost) = usage.cost.as_ref().and_then(format_cost) {
+                        let _ = events.unbounded_send(Event::BtwCost { request_id, cost });
                     }
                 }
                 _ => {}

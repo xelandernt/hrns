@@ -167,6 +167,21 @@ def _context_tokens(response: ModelResponse) -> int:
     return response.usage.total_tokens
 
 
+def _accumulate_captured_usage(
+    usage: RunUsage,
+    captured: Sequence[ModelMessage],
+    history: Sequence[ModelMessage],
+) -> ModelResponse | None:
+    """Add usage from responses in ``captured`` that were not already in ``history``."""
+    earlier_runs = {message.run_id for message in history}
+    last_response: ModelResponse | None = None
+    for message in captured:
+        if isinstance(message, ModelResponse) and message.run_id not in earlier_runs:
+            usage.incr(message.usage)
+            last_response = message
+    return last_response
+
+
 ObservedOutputT = TypeVar("ObservedOutputT")
 
 

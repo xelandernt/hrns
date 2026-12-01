@@ -456,6 +456,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         | None = None,
         **kwargs: object,
     ) -> schema.ForkSessionResponse:
+        if cursor_id is not None:
+            raise acp.RequestError.invalid_params({"reason": "cursor_id is not supported"})
         try:
             with _store_errors():
                 session = await self._registration.fork_session(

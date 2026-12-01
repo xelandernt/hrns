@@ -3,9 +3,9 @@ use std::collections::HashMap;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    AvailableCommandInput, CompactionStatus, ContentBlock, IdleStopReason, Notice, NoticeSeverity,
-    PlanUpdateContent, SessionUpdate, StateUpdate, ToolCallContent, ToolCallLocation,
-    ToolCallStatus, ToolKind,
+    AvailableCommandInput, CompactionStatus, ContentBlock, Cost, IdleStopReason, Notice,
+    NoticeSeverity, PlanUpdateContent, SessionUpdate, StateUpdate, ToolCallContent,
+    ToolCallLocation, ToolCallStatus, ToolKind,
 };
 
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
@@ -24,6 +24,18 @@ fn sanitize_single_line(mut text: String) -> String {
 fn sanitize_multiline(mut text: String) -> String {
     text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
     text.replace('\t', "    ")
+}
+
+pub(super) fn format_cost(cost: &Cost) -> Option<String> {
+    if !cost.amount.is_finite() {
+        return None;
+    }
+    let currency = sanitize_single_line(cost.currency.clone());
+    let currency = currency.trim();
+    if currency.is_empty() {
+        return None;
+    }
+    Some(format!("{:.4} {currency}", cost.amount))
 }
 
 pub(super) fn parse_notice(notice: Notice) -> Option<NoticeEvent> {
@@ -120,9 +132,7 @@ pub(super) fn text_update(
         ))),
         SessionUpdate::UsageUpdate(usage) => Some(Event::Usage {
             context: (usage.size > 0).then_some((usage.used, usage.size)),
-            cost: usage
-                .cost
-                .map(|cost| format!("{:.4} {}", cost.amount, cost.currency)),
+            cost: usage.cost.as_ref().and_then(format_cost),
         }),
         SessionUpdate::ToolCall(call) => {
             let id = call.tool_call_id.to_string();
