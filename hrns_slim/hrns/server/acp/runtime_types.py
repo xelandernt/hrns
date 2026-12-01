@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.compaction._shared import context_tokens
 
 from . import updates
 from .content import PromptContentBlock
@@ -163,8 +164,8 @@ def _last_response(messages: Sequence[ModelMessage]) -> ModelResponse | None:
 
 
 def _context_tokens(response: ModelResponse) -> int:
-    """The latest request's input and output, including cached input once."""
-    return response.usage.total_tokens
+    """The latest request's input and output, matching compaction's usage anchor."""
+    return context_tokens(response)
 
 
 def _accumulate_captured_usage(

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import AsyncIterable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
@@ -17,12 +18,13 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     CompactionPart,
     ModelMessage,
+    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
 )
-from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage
@@ -34,6 +36,7 @@ from pydantic_ai_harness.compaction import (
     estimate_token_count,
 )
 from pydantic_ai_harness.compaction._shared import (
+    _latest_usage_anchor,
     compact_with_span,
     context_for_request,
     find_safe_cutoff,
@@ -160,12 +163,96 @@ class Compaction(AbstractCapability[AgentDepsT]):
     tokenizer: Callable[[str], int] | None = None
     command_name: str = "compact"
     id: str | None = "hrns.compaction"
+    _anchor_reclaimed: dict[int, tuple[weakref.ref[ModelResponse], int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.target_tokens is not None and self.target_fraction is not None:
             raise ValueError("Set at most one of target_tokens or target_fraction.")
         if self.target_tokens is None and self.target_fraction is None:
             self.target_fraction = 0.8
+
+    def _prior_reclaim(self, anchor: ModelResponse) -> int:
+        entry = self._anchor_reclaimed.get(id(anchor))
+        if entry is None:
+            return 0
+        ref, reclaimed = entry
+        if ref() is not anchor:
+            return 0
+        return reclaimed
+
+    def _record_anchor_reclaim(self, anchor: ModelResponse, reclaimed: int) -> None:
+        key = id(anchor)
+        total = self._prior_reclaim(anchor) + reclaimed
+
+        def _evict(dead_ref: weakref.ref[ModelResponse]) -> None:
+            current = self._anchor_reclaimed.get(key)
+            if current is not None and current[0] is dead_ref:
+                self._anchor_reclaimed.pop(key, None)
+
+        self._anchor_reclaimed[key] = (weakref.ref(anchor, _evict), total)
+
+    def _clear_anchor_reclaim(self, anchor: ModelResponse) -> None:
+        key = id(anchor)
+        entry = self._anchor_reclaimed.get(key)
+        if entry is not None and entry[0]() is anchor:
+            self._anchor_reclaimed.pop(key, None)
+
+    def _estimate_before(
+        self,
+        messages: Sequence[ModelMessage],
+        *,
+        model_request_parameters: ModelRequestParameters | None = None,
+    ) -> tuple[int, int, ModelResponse | None]:
+        """Measure context tokens before compaction, anchored on provider usage when present.
+
+        Returns ``(context_estimate, heuristic_estimate, anchor)``. When a prior
+        compaction already rewrote history while leaving the same usage anchor in the
+        retained tail, its reclaimed token delta is subtracted so back-to-back checks do
+        not re-count removed messages.
+        """
+        heuristic = estimate_token_count(messages, self.tokenizer)
+        anchored = estimate_context_tokens(
+            messages,
+            self.tokenizer,
+            model_request_parameters=model_request_parameters,
+        )
+        found = _latest_usage_anchor(messages)
+        if found is None:
+            return anchored, heuristic, None
+        _, anchor = found
+        prior_reclaim = self._prior_reclaim(anchor)
+        if prior_reclaim:
+            anchored = max(anchored - prior_reclaim, heuristic)
+        return anchored, heuristic, anchor
+
+    def _estimate_after(
+        self,
+        messages: Sequence[ModelMessage],
+        compacted: Sequence[ModelMessage],
+        *,
+        tokens_before: int,
+        heuristic_before: int,
+        anchor: ModelResponse | None,
+    ) -> tuple[int, int]:
+        """Measure post-compaction context tokens, preserving fixed provider overhead.
+
+        Returns ``(tokens_after, heuristic_after)``.
+        """
+        if compacted == messages:
+            return tokens_before, heuristic_before
+        heuristic_after = estimate_token_count(compacted, self.tokenizer)
+        if anchor is None:
+            return heuristic_after, heuristic_after
+        reclaimed = max(heuristic_before - heuristic_after, 0)
+        tokens_after = max(tokens_before - reclaimed, heuristic_after)
+        new_found = _latest_usage_anchor(compacted)
+        if new_found is not None and new_found[1] is anchor:
+            self._record_anchor_reclaim(anchor, reclaimed)
+        else:
+            self._clear_anchor_reclaim(anchor)
+        return tokens_after, heuristic_after
 
     def _cutoff(self, messages: list[ModelMessage]) -> int:
         if self.keep_tokens is not None:
@@ -221,12 +308,11 @@ class Compaction(AbstractCapability[AgentDepsT]):
         if target is None:
             return request_context
 
-        current_estimate = estimate_context_tokens(
+        tokens_before, heuristic_before, anchor = self._estimate_before(
             messages,
-            self.tokenizer,
             model_request_parameters=request_context.model_request_parameters,
         )
-        if current_estimate <= target or self._cutoff(messages) <= 0:
+        if tokens_before <= target or self._cutoff(messages) <= 0:
             return request_context
 
         compaction_id = f"cmp_{uuid4().hex[:12]}"
@@ -250,7 +336,6 @@ class Compaction(AbstractCapability[AgentDepsT]):
             ),
             event_stream_handler=_stream_summary,
         )
-        tokens_before = estimate_token_count(messages, self.tokenizer)
         await ctx.emit(
             CompactionStarted(
                 compaction_id=compaction_id,
@@ -290,9 +375,15 @@ class Compaction(AbstractCapability[AgentDepsT]):
             )
             raise
 
-        tokens_after = estimate_token_count(compacted, self.tokenizer)
+        tokens_after, heuristic_after = self._estimate_after(
+            messages,
+            compacted,
+            tokens_before=tokens_before,
+            heuristic_before=heuristic_before,
+            anchor=anchor,
+        )
         ctx.messages[:] = compacted
-        record_compaction_reclaim(ctx, tokens_before, tokens_after)
+        record_compaction_reclaim(ctx, heuristic_before, heuristic_after)
 
         summary = _latest_summary_text(compacted) if compacted != messages else None
         await ctx.emit(
@@ -332,7 +423,7 @@ class Compaction(AbstractCapability[AgentDepsT]):
             )
 
         compaction_id = f"cmp_{uuid4().hex[:12]}"
-        tokens_before = estimate_token_count(messages, self.tokenizer)
+        tokens_before, heuristic_before, anchor = self._estimate_before(messages)
         messages_before = len(messages)
 
         async def _stream_summary(
@@ -414,7 +505,13 @@ class Compaction(AbstractCapability[AgentDepsT]):
             )
             return CommandHandled(usage=usage, cost=usage.cost)
 
-        tokens_after = estimate_token_count(compacted, self.tokenizer)
+        tokens_after, _ = self._estimate_after(
+            messages,
+            compacted,
+            tokens_before=tokens_before,
+            heuristic_before=heuristic_before,
+            anchor=anchor,
+        )
         summary = _latest_summary_text(compacted) if compacted != messages else None
         ctx.replace_history(compacted)
 
