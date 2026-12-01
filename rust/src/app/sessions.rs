@@ -1,0 +1,768 @@
+use std::path::PathBuf;
+
+use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigOptionCategory};
+
+use crate::acp::{Action, ExecutionStatus, ModelChange, PlanUpdateEvent, SessionTarget};
+use crate::attachments::{MAX_PROMPT_BYTES, Prompt};
+use crate::options;
+use crate::preferences::ApprovalMode;
+use crate::skills;
+use crate::subagents;
+use crate::transcript::Role;
+
+use super::{App, LocalEffect, SessionInput, session_workspace_path};
+
+impl App {
+    pub fn take_local_effect(&mut self) -> Option<LocalEffect> {
+        self.local_effect.take()
+    }
+
+    pub fn reconnect(&mut self) {
+        if self.ready || matches!(self.status, "Reconnecting" | "Connecting") {
+            self.command_status = Some("The connection is already open".into());
+            return;
+        }
+        if self.loaded || (self.features.load && self.session.is_some()) {
+            self.transcript.begin_replay();
+        }
+        self.status = "Reconnecting";
+        self.local_effect = Some(LocalEffect::Reconnect);
+    }
+
+    pub fn new_session(&mut self) {
+        self.new_session_at(None);
+    }
+
+    pub(super) fn new_session_at(&mut self, path: Option<&str>) {
+        if !self.prepare_session_switch() {
+            return;
+        }
+        let Some(mut workspace) = self.workspace.clone() else {
+            self.transcript.push(
+                Role::Warning,
+                "Connect once so the new session has a workspace".into(),
+            );
+            return;
+        };
+        if let Some(path) = path {
+            if !self.features.managed_sessions {
+                self.transcript.push(
+                    Role::Warning,
+                    "Selecting a workspace requires a Harness server".into(),
+                );
+                return;
+            }
+            workspace = session_workspace_path(&workspace, path, self.remote);
+        }
+        self.switch_session(SessionTarget {
+            cwd: Some(workspace),
+            session: None,
+        });
+    }
+
+    pub fn fork_session(&mut self) {
+        if !self.ready || self.preparing_switch || self.forking {
+            self.transcript.push(
+                Role::Warning,
+                "Wait for the current session to connect".into(),
+            );
+            return;
+        }
+        if self.attachment_reads > 0 {
+            self.transcript.push(
+                Role::Warning,
+                "Wait for the attachment to finish loading".into(),
+            );
+            return;
+        }
+        if self.turns > 0 || self.remote_busy() {
+            self.transcript.push(
+                Role::Warning,
+                "Stop the running turn before forking the session".into(),
+            );
+            return;
+        }
+        if !self.features.fork {
+            self.transcript.push(
+                Role::Warning,
+                "The agent does not advertise session/fork".into(),
+            );
+            return;
+        }
+        if self.session.is_none() {
+            self.command_status = Some("There is no current session to fork".into());
+            return;
+        }
+        if self.actions.unbounded_send(Action::ForkSession).is_ok() {
+            self.forking = true;
+            self.status = "Forking";
+        } else {
+            self.transcript
+                .push(Role::Warning, "The agent disconnected.".into());
+        }
+    }
+
+    pub fn load_session(&mut self, id: String) {
+        self.load_session_at(id, None);
+    }
+
+    pub(super) fn load_session_at(&mut self, id: String, cwd: Option<PathBuf>) {
+        if self.session.as_deref() == Some(&id) && self.ready {
+            return;
+        }
+        if !self.prepare_session_switch() {
+            return;
+        }
+        if !self.features.load {
+            self.transcript.push(
+                Role::Warning,
+                "The agent does not advertise session/load".into(),
+            );
+            return;
+        }
+        self.switch_session(SessionTarget {
+            cwd,
+            session: Some(id),
+        });
+    }
+
+    pub(super) fn switch_session(&mut self, target: SessionTarget) {
+        if self.features.managed_sessions && self.ready {
+            self.preparing_switch = self
+                .actions
+                .unbounded_send(Action::PrepareSwitch(target))
+                .is_ok();
+        } else {
+            self.connect_session(target);
+        }
+    }
+
+    pub(super) fn connect_session(&mut self, target: SessionTarget) {
+        self.ready = false;
+        self.status = "Connecting";
+        self.transcript.begin_replay();
+        self.local_effect = Some(LocalEffect::Switch(target));
+    }
+
+    pub(super) fn can_switch(&self) -> bool {
+        self.features.managed_sessions || (self.turns == 0 && !self.remote_busy())
+    }
+
+    pub(super) fn prepare_session_switch(&mut self) -> bool {
+        if let Some(message) = self.session_switch_blocker() {
+            self.transcript.push(Role::Warning, message.into());
+            false
+        } else {
+            true
+        }
+    }
+
+    pub(super) fn session_switch_blocker(&self) -> Option<&'static str> {
+        if self.preparing_switch || self.forking || (self.transcript.replaying() && !self.ready) {
+            Some("Wait for the current session to connect")
+        } else if self.attachment_reads > 0 {
+            Some("Wait for the attachment to finish loading")
+        } else if !self.can_switch() {
+            Some("Stop the running turn before switching sessions")
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn local_attachment_path(&self, path: PathBuf) -> PathBuf {
+        if !self.remote
+            && let Some(workspace) = &self.workspace
+        {
+            return workspace.join(path);
+        }
+        path
+    }
+
+    pub(super) fn restore_session_input(&mut self, session: &str) {
+        let Some(previous) = self.session.as_ref() else {
+            return;
+        };
+        let input = self.session_inputs.remove(session).unwrap_or_default();
+        self.session_inputs.insert(
+            previous.clone(),
+            SessionInput {
+                draft: std::mem::replace(&mut self.draft, input.draft),
+                queue: std::mem::replace(&mut self.queue, input.queue),
+                attachments: std::mem::replace(&mut self.attachments, input.attachments),
+            },
+        );
+        self.completion = None;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn check_quit(&self) -> bool {
+        self.features.managed_sessions
+            && self.ready
+            && self.actions.unbounded_send(Action::CheckQuit).is_ok()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn stop_for_quit(&self) -> bool {
+        self.ready && self.actions.unbounded_send(Action::StopForQuit).is_ok()
+    }
+
+    /// Ask the worker to discard untitled sessions and the current one when it has no prompt.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn prune_on_quit(&self) -> bool {
+        if !self.ready || !self.features.delete {
+            return false;
+        }
+        let discard = if self.prompted {
+            None
+        } else {
+            self.session.clone()
+        };
+        self.actions
+            .unbounded_send(Action::PruneForQuit { discard })
+            .is_ok()
+    }
+
+    pub fn rename_session(&mut self, title: &str) {
+        let title = title.trim();
+        if !self.features.title && self.agent_command("/rename").is_some() {
+            let prompt = if title.is_empty() {
+                "/rename".to_owned()
+            } else {
+                format!("/rename {title}")
+            };
+            self.send_message(prompt);
+            return;
+        }
+        if let Some(message) = self.session_rename_blocker() {
+            self.transcript.push(Role::Warning, message.into());
+            return;
+        }
+        if title.is_empty() {
+            let message = match self.session_title.as_deref() {
+                Some(current) => {
+                    format!("Current session title: \"{current}\". Use /rename <title>")
+                }
+                None => "Use /rename <title>".into(),
+            };
+            self.transcript.push(Role::Warning, message);
+            return;
+        }
+        let Some(id) = self.session.clone() else {
+            self.command_status = Some("There is no current session to rename".into());
+            return;
+        };
+        if let Err(message) = self.request_session_title(&id, title) {
+            self.transcript.push(Role::Warning, message.into());
+        }
+    }
+
+    pub(super) fn session_rename_blocker(&self) -> Option<&'static str> {
+        if !self.ready {
+            Some("Connect before renaming a session")
+        } else if !self.features.title {
+            Some("The agent does not advertise session/set_title")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn request_session_title(&self, id: &str, title: &str) -> Result<(), &'static str> {
+        if let Some(message) = self.session_rename_blocker() {
+            return Err(message);
+        }
+        self.actions
+            .unbounded_send(Action::SetSessionTitle {
+                id: id.to_owned(),
+                title: title.to_owned(),
+            })
+            .map_err(|_| "Disconnected from the agent")
+    }
+
+    pub(super) fn session_title_result(&mut self, id: String, result: Result<String, String>) {
+        match result {
+            Ok(title) => {
+                if self.session.as_deref() == Some(&id) {
+                    self.session_title = Some(title.clone());
+                }
+                self.agents_rename_completed(&id, title);
+            }
+            Err(error) => {
+                if !self.agents_rename_failed(&id, &error) {
+                    self.transcript.push(Role::Error, error);
+                }
+            }
+        }
+    }
+
+    pub fn close_session(&mut self, id: Option<String>) {
+        if !self.ready {
+            self.transcript
+                .push(Role::Warning, "Connect before closing a session".into());
+            return;
+        }
+        if !self.features.close {
+            self.transcript.push(
+                Role::Warning,
+                "The agent does not advertise session/close".into(),
+            );
+            return;
+        }
+        let Some(id) = id
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.session.clone())
+        else {
+            self.command_status = Some("There is no current session to close".into());
+            return;
+        };
+        if self.session.as_deref() == Some(&id) && (self.turns > 0 || self.remote_busy()) {
+            self.transcript.push(
+                Role::Warning,
+                "Stop the running turn before closing its session".into(),
+            );
+            return;
+        }
+        let _ = self.actions.unbounded_send(Action::CloseSession(id));
+    }
+
+    pub fn delete_session(&mut self, id: String) {
+        if id.is_empty() {
+            self.transcript
+                .push(Role::Warning, "Use /delete <session id>".into());
+            return;
+        }
+        if let Err(message) = self.request_session_delete(&id) {
+            self.transcript.push(Role::Warning, message.into());
+        }
+    }
+
+    pub(super) fn session_delete_blocker(&self, id: &str) -> Option<&'static str> {
+        if !self.ready {
+            Some("Connect before deleting a session")
+        } else if !self.features.delete {
+            Some("The agent does not advertise session/delete")
+        } else if self.session.as_deref() == Some(id) && !self.can_switch() {
+            Some("Stop the running turn before deleting its session")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn request_session_delete(&self, id: &str) -> Result<(), &'static str> {
+        if let Some(message) = self.session_delete_blocker(id) {
+            return Err(message);
+        }
+        self.actions
+            .unbounded_send(Action::DeleteSession(id.to_owned()))
+            .map_err(|_| "Disconnected from the agent")
+    }
+
+    pub(super) fn session_delete_result(&mut self, id: String, result: Result<(), String>) {
+        if let Err(error) = result {
+            if !self.agents_delete_failed(&id, &error) {
+                self.transcript.push(Role::Error, error);
+            }
+            return;
+        }
+        self.session_inputs.remove(&id);
+        self.session_details.remove(&id);
+        self.command_status = Some(format!("Deleted session {id}"));
+        let active = self.session.as_deref() == Some(&id);
+        self.agents_delete_completed(&id, active);
+        if active {
+            self.new_session();
+        }
+    }
+
+    pub(super) fn close_plan(&mut self) {
+        self.plan_panel.close();
+        if matches!(
+            self.viewport.scroll_drag,
+            Some(super::ScrollDrag::Plan(_) | super::ScrollDrag::PlanResize { .. })
+        ) {
+            self.viewport.scroll_drag = None;
+        }
+    }
+
+    pub(super) fn reset_plans(&mut self) {
+        self.plans.clear();
+        self.plan_panel.reset();
+        if matches!(
+            self.viewport.scroll_drag,
+            Some(super::ScrollDrag::Plan(_) | super::ScrollDrag::PlanResize { .. })
+        ) {
+            self.viewport.scroll_drag = None;
+        }
+    }
+
+    pub(super) fn update_plan(&mut self, update: PlanUpdateEvent) {
+        let prev_active = self.plans.active().map(|(id, _)| id.to_owned());
+        let non_empty = self.plans.apply(update);
+        let new_active = self.plans.active().map(|(id, _)| id);
+        if prev_active.as_deref() != new_active {
+            self.plan_panel.scroll = 0;
+            self.plan_panel.following = true;
+        }
+        if non_empty && !self.plan_panel.auto_opened {
+            self.plan_panel.auto_opened = true;
+            self.plan_panel.open = true;
+            self.plan_panel.following = true;
+        }
+        if self.plans.is_empty() {
+            self.plan_panel.auto_opened = false;
+            if !self.plan_panel.focused {
+                self.close_plan();
+            }
+        }
+    }
+
+    pub(super) fn toggle_plan(&mut self) {
+        if self.plan_panel.open {
+            self.close_plan();
+        } else {
+            self.plan_panel.open = true;
+            self.plan_panel.focused = true;
+            self.plan_panel.following = false;
+            self.plan_panel.scroll = 0;
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        if self.plan_panel.open {
+            self.close_plan();
+            self.preferences.sidebar = false;
+            self.save_preferences();
+            return;
+        }
+        self.preferences.sidebar = !self.preferences.sidebar;
+        self.save_preferences();
+    }
+
+    pub fn toggle_thoughts(&mut self) {
+        self.preferences.show_thoughts = !self.preferences.show_thoughts;
+        self.transcript
+            .show_thoughts(self.preferences.show_thoughts);
+        let state = if self.preferences.show_thoughts {
+            "shown"
+        } else {
+            "collapsed"
+        };
+        self.command_status = Some(format!("Reasoning is now {state}"));
+        self.save_preferences();
+    }
+
+    pub fn set_theme(&mut self, name: String) {
+        self.theme.clone_from(&name);
+        self.preferences.theme = Some(name);
+        self.command_status = Some(format!("Theme · {}", self.theme));
+        self.save_preferences();
+    }
+
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) -> bool {
+        if !self.ready {
+            self.transcript.push(
+                Role::Warning,
+                "Open a session before changing its approval mode".into(),
+            );
+            return false;
+        }
+        if let Some(option) = options::permissions_option(&self.options) {
+            let Some(value) = options::value(option, mode.label()) else {
+                let choices = options::choices(option)
+                    .into_iter()
+                    .map(|choice| choice.value.0.as_ref())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                self.transcript.push(
+                    Role::Warning,
+                    format!(
+                        "Approval mode {} is not enabled on this server (available: {choices})",
+                        mode.label()
+                    ),
+                );
+                return false;
+            };
+            let action = Action::SetOption {
+                id: option.id.clone(),
+                value,
+                category: option
+                    .category
+                    .clone()
+                    .unwrap_or(SessionConfigOptionCategory::Mode),
+                model_change: None,
+            };
+            if self.actions.unbounded_send(action).is_ok() {
+                self.approval_mode = mode;
+                self.command_status = Some(format!("Session approval mode · {}", mode.label()));
+                return true;
+            }
+            self.transcript
+                .push(Role::Warning, "The agent disconnected.".into());
+            return false;
+        }
+        let Some(key) = self.approval_preference.as_ref() else {
+            self.transcript.push(
+                Role::Warning,
+                "Open a session before changing its approval mode".into(),
+            );
+            return false;
+        };
+        self.approval_mode = mode;
+        self.command_status = Some(format!("Session approval mode · {}", mode.label()));
+        if let Err(error) = key.save(mode) {
+            self.transcript.push(
+                Role::Warning,
+                format!("Could not save this session's approval mode ({error})"),
+            );
+        }
+        true
+    }
+
+    pub(super) fn save_preferences(&mut self) {
+        self.local_effect = Some(LocalEffect::SavePreferences(self.preferences.clone()));
+    }
+
+    pub(super) fn trim_activity(&mut self) {
+        while self.activity.len() > 8 {
+            self.activity.pop_front();
+        }
+    }
+
+    pub(super) fn update_execution(&mut self) {
+        if !self.ready
+            || self.session.as_ref() != self.execution.as_ref().map(|state| &state.session_id)
+        {
+            return;
+        }
+        let Some(state) = &self.execution else { return };
+        match state.status {
+            ExecutionStatus::Idle if self.turns == 0 => {
+                self.status = "Connected";
+                self.flush_queue();
+            }
+            ExecutionStatus::Waiting if self.status != "Cancelling" => {
+                self.status = "Waiting";
+            }
+            ExecutionStatus::Running if self.status != "Cancelling" => {
+                self.status = "Streaming";
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn remote_busy(&self) -> bool {
+        self.execution.as_ref().is_some_and(|state| {
+            self.session.as_ref() == Some(&state.session_id)
+                && !matches!(state.status, ExecutionStatus::Idle)
+        })
+    }
+
+    pub(super) fn flush_queue(&mut self) {
+        if !self.ready
+            || self.turns > 0
+            || self.remote_busy()
+            || self.prompt_setup_message().is_some()
+        {
+            return;
+        }
+        if let Some(prompt) = self.queue.pop_front()
+            && let Err(prompt) = self.send_prompt(prompt)
+        {
+            self.queue.push_front(prompt);
+        }
+    }
+
+    pub(super) fn clear_queue_for_switch(&mut self) {
+        if !self.queue.is_empty() {
+            self.queue.clear();
+            self.transcript.push(
+                Role::Note,
+                "Cleared queued prompts for the previous session".into(),
+            );
+        }
+    }
+
+    pub(super) fn update_options(&mut self, options: Vec<SessionConfigOption>) {
+        let model_changed = options::selected_model(&options).map(|choice| &choice.value)
+            != options::selected_model(&self.options).map(|choice| &choice.value);
+        let model_config_changed = options::model_config_snapshot(&options)
+            != options::model_config_snapshot(&self.options);
+        // Only clear context usage on live option changes; during session load,
+        // `Options` arrives right after replayed `UsageUpdate` and before `Ready`.
+        if self.ready && (model_changed || model_config_changed) {
+            self.usage.context = None;
+            if model_changed {
+                self.usage.last_tokens = None;
+            }
+        }
+        if let Some(mode) = options::permissions_value(&options).and_then(ApprovalMode::parse) {
+            self.approval_mode = mode;
+        }
+        self.options = options;
+        self.refresh_completion();
+        if let Some(picker) = &self.picker {
+            let empty_config = matches!(
+                picker.source,
+                super::picker::Source::ModelConfig { .. }
+                    | super::picker::Source::Setting(SessionConfigOptionCategory::ThoughtLevel)
+            ) && self.picker_rows(picker).is_empty();
+            if empty_config {
+                self.picker = None;
+            } else {
+                let last = self.picker_rows(picker).len().saturating_sub(1);
+                if let Some(picker) = &mut self.picker {
+                    picker.selected = picker.selected.min(last);
+                }
+            }
+        }
+    }
+
+    pub(super) fn model_selected(
+        &mut self,
+        change: ModelChange,
+        result: Result<Vec<SessionConfigOption>, String>,
+    ) {
+        self.model_change_pending = false;
+        let options = match result {
+            Ok(options) => options,
+            Err(error) => {
+                self.transcript.push(Role::Error, error);
+                return;
+            }
+        };
+        self.update_options(options);
+        // The context gauge and the cost estimate describe the model that produced them,
+        // and a model without a known context window reports no gauge to replace them.
+        self.usage.clear();
+        if let ModelChange::Explicit { choose_effort } = change {
+            if self.provider_model_missing() {
+                self.selected_provider = None;
+            }
+            if choose_effort
+                && self.draft.text().is_empty()
+                && self.picker.is_none()
+                && self.providers.is_none()
+            {
+                self.choose_model_followups();
+            }
+        }
+        self.flush_queue();
+    }
+
+    pub(super) fn active_model_provider(&self) -> Option<&str> {
+        options::selected_model_provider(&self.options)
+    }
+
+    pub(super) fn provider_model_missing(&self) -> bool {
+        self.selected_provider
+            .as_ref()
+            .is_some_and(|selected| self.active_model_provider() != Some(selected.id.as_str()))
+    }
+
+    pub(super) fn prompt_setup_message(&self) -> Option<&str> {
+        if !self.ready {
+            return None;
+        }
+        if self.model_change_pending {
+            return Some("Switching models…");
+        }
+        if !self.features.provider_editor {
+            return None;
+        }
+        if self.provider_model_missing() {
+            return Some(self.provider_setup_message().unwrap_or(
+                "No model is active. Check /login or configure a model in /providers.",
+            ));
+        }
+        let model = self
+            .options
+            .iter()
+            .find(|option| options::matches_category(option, &SessionConfigOptionCategory::Model));
+        match model {
+            None => Some("Set up a provider and model to send messages."),
+            Some(option) => option.meta.as_ref()?.get("hrns/prompt/setup")?.as_str(),
+        }
+    }
+
+    pub(super) fn prepare_prompt(&mut self, text: String) -> Option<Prompt> {
+        if let Some(message) = self.prompt_setup_message() {
+            self.transcript.push(Role::Warning, message.to_owned());
+            if !self.model_change_pending {
+                if self.provider_setup_message().is_some() {
+                    self.show_provider_login();
+                } else if self.selected_provider.is_none() {
+                    self.show_providers();
+                }
+            }
+            return None;
+        }
+        if self.attachment_reads > 0 {
+            self.transcript.push(
+                Role::Warning,
+                "Wait for the attachment to finish loading".into(),
+            );
+            return None;
+        }
+        let size = self
+            .attachments
+            .iter()
+            .fold(text.len(), |size, attachment| {
+                size.saturating_add(attachment.size)
+            });
+        if size > MAX_PROMPT_BYTES {
+            self.transcript.push(
+                Role::Error,
+                "Prompt and attachments exceed the ACP prompt limit".into(),
+            );
+            return None;
+        }
+        let mut meta = agent_client_protocol::v1::schema::Meta::new();
+        if let Some(payload) = skills::prompt_meta(&text, &self.skills) {
+            meta.insert(skills::META_KEY.to_owned(), payload);
+        }
+        if let Some(payload) = subagents::prompt_meta(&text, &self.subagents) {
+            meta.insert(subagents::META_KEY.to_owned(), payload);
+        }
+        Some(Prompt {
+            meta: (!meta.is_empty()).then(|| Box::new(meta)),
+            text,
+            attachments: std::mem::take(&mut self.attachments),
+        })
+    }
+
+    pub(super) fn send_draft(&mut self, text: String) {
+        let Some(prompt) = self.prepare_prompt(text) else {
+            return;
+        };
+        match self.send_prompt(prompt) {
+            Ok(()) => {
+                self.draft.submit();
+            }
+            Err(prompt) => self.attachments = prompt.attachments,
+        }
+    }
+
+    pub(super) fn send_prompt(&mut self, prompt: Prompt) -> Result<(), Prompt> {
+        if self.preparing_switch || self.forking {
+            return Err(prompt);
+        }
+        let mut displayed = prompt.text.clone();
+        for attachment in &prompt.attachments {
+            displayed.push_str(&format!("\n[Attachment: {}]", attachment.name));
+        }
+        if let Err(error) = self.actions.unbounded_send(Action::Prompt(prompt)) {
+            let Action::Prompt(prompt) = error.into_inner() else {
+                unreachable!()
+            };
+            return Err(prompt);
+        }
+        self.transcript.push(Role::User, displayed);
+        self.prompted = true;
+        self.turns += 1;
+        self.transcript.follow();
+        self.status = "Streaming";
+        self.activity.push_back("prompt sent".into());
+        self.trim_activity();
+        Ok(())
+    }
+}

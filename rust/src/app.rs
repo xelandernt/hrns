@@ -1,0 +1,506 @@
+mod agents_actions;
+mod agents_view;
+mod btw;
+mod commands;
+mod completion;
+mod events;
+#[cfg(not(target_family = "wasm"))]
+mod file_completion;
+mod input;
+mod mcp_view;
+mod picker;
+mod plan;
+mod providers;
+mod render;
+mod sessions;
+mod subagent_sessions;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use render::draw_choice_list;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use agent_client_protocol::v1::schema::{AuthMethod, SessionConfigOption};
+use futures::channel::{mpsc, oneshot};
+use ratatui::layout::Rect;
+
+use self::plan::{PlanPanel, PlanState};
+use crate::acp::{
+    Action, AgentCommand, AuthChoice, ClientIoMode, ConnectTarget, ExecutionState,
+    PermissionRequest, PlanUpdateEvent, SessionTarget, TerminalAuthRequest,
+};
+use crate::attachments::{Attachment, Prompt};
+use crate::composer::Composer;
+use crate::elicitation::{ElicitationReply, ElicitationState};
+#[cfg(not(target_family = "wasm"))]
+use crate::mcp_types::AuthAction;
+use crate::mcp_types::{ConsentDecision, Health};
+use crate::preferences::{ApprovalKey, ApprovalMode, Preferences};
+use crate::skills::Skill;
+use crate::subagents::SubAgent;
+use crate::theme::{self, Palette};
+use crate::transcript::Transcript;
+
+use completion::{is_local_command, slash_command};
+
+pub enum LocalEffect {
+    Copy(String),
+    OpenUrl(String),
+    TerminalAuth {
+        request: TerminalAuthRequest,
+        respond: Option<oneshot::Sender<AuthChoice>>,
+    },
+    Export {
+        path: Option<String>,
+        default_name: String,
+        content: String,
+    },
+    Attach(String),
+    Reconnect,
+    Switch(SessionTarget),
+    Connect(ConnectTarget),
+    SavePreferences(Preferences),
+}
+
+#[derive(Clone)]
+pub struct Startup {
+    pub client_io: ClientIoMode,
+    pub theme: Option<String>,
+}
+
+impl Default for Startup {
+    fn default() -> Self {
+        Self {
+            client_io: ClientIoMode::Off,
+            theme: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Key {
+    Text(char),
+    Enter,
+    Newline,
+    Backspace,
+    Delete,
+    Left,
+    EditQueuedPrompt,
+    Right,
+    Home,
+    End,
+    HistoryUp,
+    HistoryDown,
+    ScrollUp,
+    ScrollDown,
+    PreviousPrompt,
+    NextPrompt,
+    LatestOutput,
+    Tab,
+    BackTab,
+    ToggleTools,
+    ToggleSidebar,
+    Agents,
+    NewSession,
+    RenameSession,
+    Reconnect,
+    Escape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuggestionKind {
+    LocalCommand,
+    AgentCommand,
+    Skill,
+    SubAgent,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    File,
+}
+
+struct Suggestion {
+    insert: String,
+    description: String,
+    kind: SuggestionKind,
+}
+
+fn path_match_rank(path: &str, query: &str) -> Option<u8> {
+    let name = path.rsplit('/').next()?;
+    if path == query || name == query {
+        return Some(0);
+    }
+    if name.starts_with(query) {
+        return Some(1);
+    }
+    if path.contains(query) {
+        return Some(2);
+    }
+    let mut path = path.chars();
+    query
+        .chars()
+        .all(|ch| path.any(|candidate| candidate == ch))
+        .then_some(3)
+}
+
+fn session_workspace_path(workspace: &Path, path: &str, remote: bool) -> PathBuf {
+    if remote {
+        PathBuf::from(path)
+    } else {
+        workspace.join(path)
+    }
+}
+
+struct Completion {
+    items: Vec<Suggestion>,
+    selected: usize,
+    file: Option<FileCompletion>,
+}
+
+struct FileCompletion {
+    #[cfg(not(target_family = "wasm"))]
+    range: std::ops::Range<usize>,
+    status: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollBar {
+    area: Rect,
+    /// The thumb's length in cells.
+    thumb: u16,
+    /// The furthest the view can scroll, in rows.
+    max_top: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ScrollDrag {
+    Transcript(u16),
+    Plan(u16),
+    PlanResize {
+        frame_width: u16,
+        initial_width: u16,
+    },
+}
+
+pub struct PendingElicitation {
+    pub session_scoped: bool,
+    pub session_label: Option<String>,
+    pub state: ElicitationState,
+    pub respond: Option<oneshot::Sender<ElicitationReply>>,
+}
+
+struct PendingApproval {
+    request: PermissionRequest,
+    session_label: Option<String>,
+    selected: usize,
+    detail_scroll: usize,
+    preview_cache: Option<ApprovalPreviewCache>,
+}
+
+struct ApprovalPreviewCache {
+    width: usize,
+    is_light: bool,
+    lines: Vec<ratatui::text::Line<'static>>,
+}
+
+impl PendingApproval {
+    fn preview_lines(
+        &mut self,
+        width: usize,
+        palette: &crate::theme::Palette,
+    ) -> &[ratatui::text::Line<'static>] {
+        let width = width.max(1);
+        let stale = self
+            .preview_cache
+            .as_ref()
+            .is_none_or(|cache| cache.width != width || cache.is_light != palette.is_light);
+        if stale {
+            let lines = crate::app::render::approval_preview_lines(&self.request, width, palette);
+            self.preview_cache = Some(ApprovalPreviewCache {
+                width,
+                is_light: palette.is_light,
+                lines,
+            });
+        }
+        self.preview_cache
+            .as_ref()
+            .map_or(&[], |cache| cache.lines.as_slice())
+    }
+}
+
+#[derive(Default)]
+struct SessionInput {
+    draft: Composer,
+    queue: VecDeque<Prompt>,
+    attachments: Vec<Attachment>,
+}
+
+pub struct PendingMcpConsent {
+    pub name: String,
+    pub transport: String,
+    pub target: String,
+    pub respond: oneshot::Sender<ConsentDecision>,
+    selected: usize,
+}
+
+const MCP_CONSENT_CHOICES: [(&str, ConsentDecision); 4] = [
+    ("Allow once", ConsentDecision::Once),
+    ("Allow for this connection", ConsentDecision::Session),
+    ("Always allow", ConsentDecision::Always),
+    ("Deny", ConsentDecision::Deny),
+];
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "List commands"),
+    ("/agents", "Open the Agents view"),
+    ("/sessions", "Open the Agents view"),
+    ("/new", "Start a new session"),
+    ("/fork", "Fork the current session"),
+    ("/load", "Load a session by id"),
+    ("/rename", "Rename the current session"),
+    ("/close", "Close a session"),
+    ("/delete", "Delete a saved session"),
+    ("/models", "Search and select a model"),
+    ("/model", "Select a model"),
+    ("/effort", "Select reasoning effort"),
+    ("/providers", "Browse providers"),
+    ("/login", "Authenticate with the agent or a provider"),
+    ("/provider", "Add, edit or remove a provider"),
+    ("/permissions", "Show or set the approval mode"),
+    ("/yolo", "Auto-approve tools and collapse agent actions"),
+    ("/details", "Show or collapse agent actions"),
+    ("/settings", "Show or set terminal settings"),
+    ("/theme", "Show or select a theme"),
+    ("/mcp", "Show MCP server health"),
+    ("/plan", "Show or close the current plan"),
+    ("/find", "Find transcript text"),
+    ("/copy", "Copy the latest reply"),
+    ("/export", "Export the conversation as Markdown"),
+    ("/connect", "Connect to an ACP endpoint"),
+    ("/reconnect", "Reconnect the transport"),
+    ("/queue", "Queue a follow-up"),
+    ("/edit-queue", "Edit the last queued message"),
+    ("/clear-queue", "Clear the local queue"),
+    ("/attach", "Stage a file"),
+    ("/detach", "Remove a staged file"),
+    ("/skills", "Browse and insert skills"),
+    (
+        "/subagents",
+        "Browse subagent roles or inspect child sessions",
+    ),
+    ("/subagent", "Inspect a subagent child session"),
+    ("/sidebar", "Toggle the activity sidebar"),
+    ("/thoughts", "Show or collapse reasoning"),
+    ("/agent", "Run an advertised agent command"),
+];
+
+const DETAILS_CHOICES: [(&str, &str); 4] = [
+    ("on", "On for this session"),
+    ("off", "Off for this session"),
+    ("always-on", "Always on"),
+    ("always-off", "Always off"),
+];
+
+#[derive(Clone, Copy, Default)]
+struct AgentFeatures {
+    attachments: bool,
+    load: bool,
+    fork: bool,
+    close: bool,
+    delete: bool,
+    title: bool,
+    managed_sessions: bool,
+    provider_editor: bool,
+    provider_routing: bool,
+    terminal_auth: bool,
+}
+
+#[derive(Default)]
+struct ViewportState {
+    area: Rect,
+    scroll_bar: Option<ScrollBar>,
+    scroll_drag: Option<ScrollDrag>,
+    bar_hover: bool,
+    follow_area: Option<Rect>,
+    follow_hover: bool,
+    follow_pressed: bool,
+}
+
+impl ViewportState {
+    fn clear_geometry(&mut self) {
+        self.area = Rect::default();
+        self.scroll_bar = None;
+        self.scroll_drag = None;
+        self.follow_area = None;
+        self.follow_pressed = false;
+    }
+}
+
+#[derive(Default)]
+struct UsageState {
+    context: Option<(u64, u64)>,
+    cost: Option<String>,
+    last_tokens: Option<u64>,
+}
+
+impl UsageState {
+    fn clear(&mut self) {
+        self.context = None;
+        self.cost = None;
+        self.last_tokens = None;
+    }
+}
+
+pub struct App {
+    destination: String,
+    workspace: Option<PathBuf>,
+    remote: bool,
+    session: Option<String>,
+    session_title: Option<String>,
+    mode: Option<String>,
+    status: &'static str,
+    command_status: Option<String>,
+    ready: bool,
+    turns: usize,
+    execution: Option<ExecutionState>,
+    queue: VecDeque<Prompt>,
+    attachments: Vec<Attachment>,
+    attachment_reads: usize,
+    features: AgentFeatures,
+    session_inputs: HashMap<String, SessionInput>,
+    session_details: HashMap<String, bool>,
+    auth_methods: Vec<AuthMethod>,
+    loaded: bool,
+    /// The current session produced a user turn, so quitting keeps it.
+    prompted: bool,
+    preparing_switch: bool,
+    forking: bool,
+    approval_scope: Option<String>,
+    draft: Composer,
+    transcript: Transcript,
+    viewport: ViewportState,
+    approvals: VecDeque<PendingApproval>,
+    elicitations: VecDeque<PendingElicitation>,
+    mcp_consent: VecDeque<PendingMcpConsent>,
+    mcp_grants: HashSet<String>,
+    mcp_health: Vec<Health>,
+    #[cfg(not(target_family = "wasm"))]
+    mcp_authentication: Option<(String, AuthAction)>,
+    local_effect: Option<LocalEffect>,
+    options: Vec<SessionConfigOption>,
+    commands: Vec<AgentCommand>,
+    skills: Vec<Skill>,
+    subagents: Vec<SubAgent>,
+    child_sessions: subagent_sessions::SubagentSessions,
+    completion: Option<Completion>,
+    #[cfg(not(target_family = "wasm"))]
+    file_search: file_completion::Search,
+    plans: PlanState,
+    replay_plans: Vec<PlanUpdateEvent>,
+    plan_panel: PlanPanel,
+    usage: UsageState,
+    providers: Option<providers::Dialog>,
+    selected_provider: Option<providers::Selected>,
+    model_change_pending: bool,
+    picker: Option<picker::Picker>,
+    btw: Option<btw::BtwModal>,
+    btw_request: u64,
+    session_request: u64,
+    preferences: Preferences,
+    theme: String,
+    approval_mode: ApprovalMode,
+    approval_preference: Option<ApprovalKey>,
+    client_io: ClientIoMode,
+    activity: VecDeque<String>,
+    actions: mpsc::UnboundedSender<Action>,
+}
+
+impl App {
+    pub fn new(
+        destination: String,
+        actions: mpsc::UnboundedSender<Action>,
+        preferences: Preferences,
+        startup: Startup,
+    ) -> Self {
+        let mut transcript = Transcript::new();
+        transcript.show_thoughts(preferences.show_thoughts);
+        transcript.show_details(preferences.show_details);
+        let theme = preferences
+            .theme
+            .clone()
+            .or(startup.theme)
+            .filter(|name| theme::NAMES.contains(&name.as_str()))
+            .unwrap_or_else(|| theme::DEFAULT.into());
+        Self {
+            destination,
+            workspace: None,
+            remote: false,
+            session: None,
+            session_title: None,
+            mode: None,
+            status: "Connecting",
+            command_status: None,
+            ready: false,
+            turns: 0,
+            execution: None,
+            queue: VecDeque::new(),
+            attachments: Vec::new(),
+            attachment_reads: 0,
+            features: AgentFeatures::default(),
+            session_inputs: HashMap::new(),
+            session_details: HashMap::new(),
+            auth_methods: Vec::new(),
+            loaded: false,
+            prompted: false,
+            preparing_switch: false,
+            forking: false,
+            approval_scope: None,
+            draft: Composer::default(),
+            transcript,
+            viewport: ViewportState::default(),
+            approvals: VecDeque::new(),
+            elicitations: VecDeque::new(),
+            mcp_consent: VecDeque::new(),
+            mcp_grants: HashSet::new(),
+            mcp_health: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            mcp_authentication: None,
+            local_effect: None,
+            options: Vec::new(),
+            commands: Vec::new(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            child_sessions: subagent_sessions::SubagentSessions::default(),
+            completion: None,
+            #[cfg(not(target_family = "wasm"))]
+            file_search: file_completion::Search::default(),
+            plans: PlanState::default(),
+            replay_plans: Vec::new(),
+            plan_panel: PlanPanel::default(),
+            usage: UsageState::default(),
+            providers: None,
+            selected_provider: None,
+            model_change_pending: false,
+            picker: None,
+            btw: None,
+            btw_request: 0,
+            session_request: 0,
+            preferences,
+            theme,
+            approval_mode: ApprovalMode::Ask,
+            approval_preference: None,
+            client_io: startup.client_io,
+            activity: VecDeque::new(),
+            actions,
+        }
+    }
+
+    pub fn palette(&self) -> Palette {
+        theme::palette(&self.theme)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn animating_actions(&self) -> bool {
+        self.transcript.animating_actions()
+            || self.btw.as_ref().is_some_and(|modal| modal.streaming)
+    }
+}

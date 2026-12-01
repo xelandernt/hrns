@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import socket
 import sys
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Protocol
+from contextlib import AbstractAsyncContextManager
+from typing import Protocol
 
 from acp.client.connection import ClientSideConnection
+from acp.interfaces import Client as AcpClientProtocol
 from acp.transports import spawn_stdio_transport
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, InvalidURI, WebSocketException
 
-from hrns.shared.config.credentials import keyring_secret
+from hrns.shared.config.credentials import secret_value
 
-from ..shared.errors import ProtocolError, SecretMissing, TransportError
+from ..shared.errors import ProtocolError, TransportError
 from ..shared.urls import check_websocket_url
 from .constants import (
     MAX_MESSAGE_BYTES,
@@ -40,35 +41,6 @@ StderrHandler = Callable[[str], None]
 LossHandler = Callable[[str, BaseException | None], None]
 
 
-def secret_value(reference: str, *, env: dict[str, str] | None = None) -> str | None:
-    """Resolve ``env:`` and ``keyring:`` references; literals pass through unchanged."""
-    if not reference:
-        return None
-    if reference.startswith("env:"):
-        name = reference[4:]
-        if not name:
-            raise SecretMissing(reference, "no environment variable named")
-        value = (env if env is not None else os.environ).get(name)
-        if value is None:
-            raise SecretMissing(reference, f"environment variable '{name}' is not set")
-        return value
-    if reference.startswith("keyring:"):
-        remainder = reference[len("keyring:") :]
-        if not remainder:
-            raise SecretMissing(reference, "no service named")
-        service, _, username = remainder.partition("/")
-        if username == "":
-            username = "default"
-        try:
-            value = keyring_secret(service, username)
-        except Exception as exc:
-            raise SecretMissing(reference, f"keyring lookup failed ({exc})") from exc
-        if value is None:
-            raise SecretMissing(reference, f"keyring has no entry '{service}' for '{username}'")
-        return value
-    return reference
-
-
 def _default_stderr(line: str) -> None:
     try:
         print(f"agent: {line}", file=sys.stderr, flush=True)
@@ -88,10 +60,10 @@ class ConnectionBundle:
         *,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-        handle: Any,
+        handle: object,
         conn: ClientSideConnection,
-        reader_handle: Awaitable[Any] | Callable[[], Awaitable[Any]] | None = None,
-        closer: Callable[[], Any] | None = None,
+        reader_handle: Awaitable[object] | Callable[[], Awaitable[object]] | None = None,
+        closer: Callable[[], object] | None = None,
         name: str = "agent",
     ) -> None:
         self.reader = reader
@@ -135,14 +107,16 @@ class ConnectionBundle:
 
 
 class AgentTransport(Protocol):
-    """Structural protocol implemented by the stdio transport."""
+    """Structural protocol implemented by client transports."""
 
     name: str
 
     def describe(self) -> str: ...
 
+    def stderr_diagnostic(self) -> str: ...
+
     async def open(
-        self, client: Any, *, on_loss: LossHandler | None = None
+        self, client: AcpClientProtocol, *, on_loss: LossHandler | None = None
     ) -> ConnectionBundle: ...
 
     async def close(self) -> None: ...
@@ -173,7 +147,12 @@ class StdioAgentTransport(AgentTransport):
         self.stderr_handler = stderr_handler
         self.name = name
         self.connect_timeout = connect_timeout
-        self._cm: Any = None
+        self._cm: (
+            AbstractAsyncContextManager[
+                tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.subprocess.Process]
+            ]
+            | None
+        ) = None
         self._bundle: ConnectionBundle | None = None
         self._stderr_tail: list[str] = []
         self._stderr_task: asyncio.Task[None] | None = None
@@ -189,7 +168,9 @@ class StdioAgentTransport(AgentTransport):
         resolved.update(self.env)
         return resolved
 
-    async def open(self, client: Any, *, on_loss: LossHandler | None = None) -> ConnectionBundle:
+    async def open(
+        self, client: AcpClientProtocol, *, on_loss: LossHandler | None = None
+    ) -> ConnectionBundle:
         env = self.resolve_environment()
         try:
             self._cm = spawn_stdio_transport(
@@ -228,7 +209,7 @@ class StdioAgentTransport(AgentTransport):
             if self._closing:
                 return
             detail = f"agent process exited with status {code}"
-            tail = self._stderr_diagnostic()
+            tail = self.stderr_diagnostic()
             if tail:
                 detail += f": {tail}"
             if on_loss is not None:
@@ -264,7 +245,7 @@ class StdioAgentTransport(AgentTransport):
             with contextlib.suppress(Exception):
                 self.stderr_handler(text)
 
-    def _stderr_diagnostic(self) -> str:
+    def stderr_diagnostic(self) -> str:
         if not self._stderr_tail:
             return ""
         return " | ".join(self._stderr_tail[-3:])
@@ -317,6 +298,9 @@ class WebSocketAgentTransport(AgentTransport):
     def describe(self) -> str:
         return f"remote · {self.url}"
 
+    def stderr_diagnostic(self) -> str:
+        return ""
+
     def _auth_headers(self) -> dict[str, str]:
         headers = dict(self.headers)
         token = (
@@ -328,7 +312,9 @@ class WebSocketAgentTransport(AgentTransport):
             headers.setdefault("Authorization", f"Bearer {token}")
         return headers
 
-    async def open(self, client: Any, *, on_loss: LossHandler | None = None) -> ConnectionBundle:
+    async def open(
+        self, client: AcpClientProtocol, *, on_loss: LossHandler | None = None
+    ) -> ConnectionBundle:
         if self._bundle is not None:
             raise TransportError(
                 "This WebSocket transport is already connected; create a new one to reconnect."
@@ -371,7 +357,7 @@ class WebSocketAgentTransport(AgentTransport):
 
     async def _bridge(
         self,
-        client: Any,
+        client: AcpClientProtocol,
         ws: ClientConnection,
         *,
         on_loss: LossHandler | None,

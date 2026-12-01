@@ -60,7 +60,7 @@ upstream run lifecycle; session state reports the wait between native runs. Stat
 
 ```json
 {"hrns": {"sessionId": "...", "revision": 2, "status": "waiting",
-          "activeTurnId": "...", "lastOutcome": null, "lastUsage": null},
+          "activeTurnId": "...", "lastOutcome": null},
  "readOnly": true}
 ```
 

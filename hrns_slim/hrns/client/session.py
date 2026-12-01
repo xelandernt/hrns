@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from acp import RequestError
-from acp.schema import AcpMcpServer, HttpMcpServer, McpServerStdio, SseMcpServer
+from acp.schema import (
+    AcpMcpServer,
+    HttpMcpServer,
+    McpServerStdio,
+    PromptResponse,
+    SessionConfigOptionBoolean,
+    SessionConfigOptionSelect,
+    SessionModeState,
+    SseMcpServer,
+)
 
 from ..shared.errors import HrnsClientError, ProtocolError, describe_rpc_error
+from .attachments import PromptBlock
 from .events import SessionsListed
 from .payloads import absolute_path
 from .skills import SkillMention, from_session_meta
@@ -17,6 +27,7 @@ if TYPE_CHECKING:
     from .client import HrnsAcpClient
 
 McpServerDeclaration = AcpMcpServer | HttpMcpServer | McpServerStdio | SseMcpServer
+SessionConfigOption = SessionConfigOptionSelect | SessionConfigOptionBoolean
 
 
 class SessionProxy:
@@ -28,13 +39,16 @@ class SessionProxy:
         self.cwd = cwd
         # The agent may ask this client for file I/O and terminal commands from here on.
         client.io.remember(session_id, cwd)
-        self.config_options: tuple[dict[str, Any], ...] = ()
+        self.config_options: tuple[dict[str, object], ...] = ()
         self.skills: tuple[dict[str, object], ...] = ()
-        self.modes: dict[str, Any] | None = None
+        self.modes: dict[str, object] | None = None
         self.current_mode_id: str | None = None
-        self._unsubscribe: list[Callable[[], None]] = []
 
-    def apply_state(self, modes: Any, config_options: Any) -> None:
+    def apply_state(
+        self,
+        modes: SessionModeState | None,
+        config_options: Sequence[SessionConfigOption] | None,
+    ) -> None:
         if modes is not None:
             self.modes = modes.model_dump(mode="json", by_alias=True, exclude_none=True)
             self.current_mode_id = modes.current_mode_id
@@ -44,7 +58,7 @@ class SessionProxy:
                 for option in config_options
             )
 
-    def remember(self, options: tuple[dict[str, Any], ...]) -> None:
+    def remember(self, options: tuple[dict[str, object], ...]) -> None:
         self.config_options = options
 
     # commands ---------------------------------------------------------------
@@ -55,18 +69,18 @@ class SessionProxy:
         *,
         display_text: str | None = None,
         skills: Sequence[SkillMention] = (),
-    ) -> Any:
+    ) -> PromptResponse:
         return await self.client.prompt(
             self.session_id, text, display_text=display_text, skills=skills
         )
 
     async def prompt_blocks(
         self,
-        blocks: list[Any],
+        blocks: list[PromptBlock],
         *,
         display_text: str,
         skills: Sequence[SkillMention] = (),
-    ) -> Any:
+    ) -> PromptResponse:
         return await self.client.prompt(
             self.session_id, blocks, display_text=display_text, skills=skills
         )
@@ -76,7 +90,7 @@ class SessionProxy:
 
     async def set_config_option(
         self, config_id: str, value: str | bool
-    ) -> tuple[dict[str, Any], ...]:
+    ) -> tuple[dict[str, object], ...]:
         options = await self.client.set_config_option(self.session_id, config_id, value)
         self.remember(options)
         return options
@@ -84,6 +98,23 @@ class SessionProxy:
     async def set_mode(self, mode_id: str) -> None:
         await self.client.set_mode(self.session_id, mode_id)
         self.current_mode_id = mode_id
+
+    async def set_title(self, title: str) -> str:
+        return await self.client.set_session_title(self.session_id, title)
+
+    async def fork(
+        self,
+        *,
+        cwd: str | None = None,
+        cursor_id: str | None = None,
+        additional_directories: list[str] | None = None,
+    ) -> SessionProxy:
+        return await self.client.fork_session(
+            self.session_id,
+            self.cwd if cwd is None else cwd,
+            cursor_id=cursor_id,
+            additional_directories=additional_directories,
+        )
 
     async def close(self) -> None:
         await self.client.close_session(self.session_id)
@@ -93,7 +124,7 @@ class SessionProxy:
 
 
 class SessionLifecycle:
-    """Owns session create/load/resume/list/close/delete for one client."""
+    """Owns session create/load/resume/fork/list/close/delete for one client."""
 
     def __init__(self, client: HrnsAcpClient) -> None:
         self.client = client
@@ -218,6 +249,38 @@ class SessionLifecycle:
         session.apply_state(response.modes, response.config_options)
         return session
 
+    async def fork_session(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        cursor_id: str | None = None,
+        additional_directories: list[str] | None = None,
+    ) -> SessionProxy:
+        client = self.client
+        absolute_path(cwd, label="working directory")
+        self.check_additional_directories(additional_directories)
+        if not self.has_capability("fork"):
+            raise ProtocolError("This agent does not advertise session/fork.")
+        mcp_servers: list[McpServerDeclaration] = list(await client.mcp_declarations())
+        try:
+            response = await client.connection.fork_session(
+                session_id=session_id,
+                cwd=cwd,
+                cursor_id=cursor_id,
+                mcp_servers=mcp_servers,
+                additional_directories=additional_directories,
+            )
+        except RequestError as exc:
+            raise HrnsClientError(describe_rpc_error("session/fork", exc)) from exc
+        session = SessionProxy(client, response.session_id, cwd)
+        session.skills = from_session_meta(response.field_meta)
+        session.apply_state(response.modes, response.config_options)
+        state = (response.field_meta or {}).get("hrns/session/state")
+        if isinstance(state, dict):
+            client.turns.apply_server_state(state)
+        return session
+
     async def list_sessions(
         self, cwd: str | None = None, cursor: str | None = None
     ) -> SessionsListed:
@@ -250,6 +313,16 @@ class SessionLifecycle:
         except RequestError as exc:
             raise HrnsClientError(describe_rpc_error("session/close", exc)) from exc
         client.turns.forget_session(session_id)
+
+    async def set_session_title(self, session_id: str, title: str) -> str:
+        client = self.client
+        if not self.has_capability("title"):
+            raise ProtocolError("This agent does not advertise session/set_title.")
+        try:
+            response = await client.connection.set_session_title(session_id=session_id, title=title)
+        except RequestError as exc:
+            raise HrnsClientError(describe_rpc_error("session/set_title", exc)) from exc
+        return response.title
 
     async def delete_session(self, session_id: str) -> None:
         client = self.client

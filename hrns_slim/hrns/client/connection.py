@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from acp import RequestError
-from acp.schema import Implementation
+from acp.schema import Implementation, InitializeResponse
 
 from ..shared.errors import ConnectionLost, HrnsClientError, ProtocolError, TransportError
 from .constants import CLIENT_NAME, CLIENT_TITLE, CLIENT_VERSION, PROTOCOL_VERSION
@@ -50,10 +50,10 @@ class ConnectionLifecycle:
     def connected(self) -> bool:
         return self._bundle is not None and not self._closing and self.state == "ready"
 
-    async def connect(self) -> Any:
+    async def connect(self) -> InitializeResponse:
         client = self.client
         if self._bundle is not None:
-            if self.state != "lost":
+            if self.state != "lost" and client.initialized is not None:
                 return client.initialized
             # The transport reported loss but the old bundle/transport still own
             # cleanup. Drop them before opening a fresh connection.
@@ -115,7 +115,7 @@ class ConnectionLifecycle:
             self._publish_connection("error", detail)
             raise TransportError(detail) from exc
         except (ConnectionError, asyncio.IncompleteReadError) as exc:
-            tail = await self._bundle_stderr_tail()
+            tail = transport.stderr_diagnostic()
             await self._abort(bundle)
             detail = f"Agent closed the connection during initialize: {exc}"
             if tail:
@@ -181,13 +181,6 @@ class ConnectionLifecycle:
         if transport is not None:
             await transport.close()
 
-    async def _bundle_stderr_tail(self) -> str:
-        transport = self._transport
-        getter = getattr(transport, "_stderr_diagnostic", None)
-        if callable(getter):
-            return str(getter())
-        return ""
-
     def _on_transport_loss(self, detail: str, exception: BaseException | None) -> None:
         if self._closing:
             return
@@ -196,12 +189,10 @@ class ConnectionLifecycle:
 
     def _publish_connection(self, state: str, detail: str) -> None:
         self.state = state
-        location = {"kind": "local"}
         self.client.bus.publish(
             ConnectionEvent(
                 state=state,
                 detail=detail,
-                location=location,
                 agent_name=self.client.agent_title,
             )
         )

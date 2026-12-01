@@ -5,9 +5,9 @@ This module mirrors the TypeScript SDK's ``McpOverAcpCaller`` and
 connection-oriented prototype: ``mcp/message`` carries ``serverId`` and a
 logical ``requestId``, with no ``mcp/connect`` or ``mcp/disconnect`` exchange.
 
-The wire shape is standard ACP; the local Python SDK does not generate the
-stateless schema yet, so :mod:`hrns.shared.acp_mcp.router` installs these routes on an
-SDK connection and sends raw ``mcp/message`` frames.
+The wire shape is standard ACP; :mod:`hrns.shared.acp_mcp.router` adapts the
+SDK's public ``mcp_message`` / ``notify_mcp`` connection methods to
+:class:`AcpChannel`.
 """
 
 from __future__ import annotations

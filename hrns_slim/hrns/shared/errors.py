@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from acp import RequestError
@@ -11,10 +11,10 @@ if TYPE_CHECKING:
 class HrnsClientError(Exception):
     """Base class for expected (recoverable, explainable) client failures."""
 
-    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+    def __init__(self, message: str, *, details: dict[str, object] | None = None) -> None:
         super().__init__(message)
         self.message = message
-        self.details: dict[str, Any] = details or {}
+        self.details: dict[str, object] = details or {}
 
 
 class TransportError(HrnsClientError):
@@ -27,17 +27,6 @@ class ConnectionLost(TransportError):
 
 class ProtocolError(HrnsClientError):
     """The peer sent something the client cannot interpret."""
-
-
-class ExtensionUnavailable(HrnsClientError):
-    """The agent does not advertise (or does not accept) a requested project extension method."""
-
-    def __init__(self, method: str) -> None:
-        super().__init__(
-            f"The agent does not support the extension method '{method}'.",
-            details={"method": method},
-        )
-        self.method = method
 
 
 class SecretMissing(HrnsClientError):
@@ -67,20 +56,6 @@ class InteractionRequired(HrnsClientError):
 
 class InteractionRejected(HrnsClientError):
     """The configured policy rejected an interaction; used when an explicit deny is chosen."""
-
-
-class CatalogError(HrnsClientError):
-    """The HTTP deployment catalog rejected a request."""
-
-    def __init__(
-        self, status: int, code: str, message: str, details: dict[str, Any] | None = None
-    ) -> None:
-        super().__init__(
-            f"[{status}] {code}: {message}",
-            details={"status": status, "code": code, **(details or {})},
-        )
-        self.status = status
-        self.code = code
 
 
 def describe_rpc_error(method: str, exc: RequestError) -> str:

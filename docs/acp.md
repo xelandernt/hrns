@@ -33,6 +33,7 @@ Both transports enable unstable protocol methods with `use_unstable_protocol=Tru
 | --- | --- | --- |
 | `loadSession` | a `session_store` is configured | every registration supplies one |
 | `sessionCapabilities.close` | always | `session/close` works |
+| `sessionCapabilities.fork` | always | `session/fork` works |
 | `sessionCapabilities.list` | the store implements `ListableSessionStore` | `InMemorySessionStore` does |
 | `sessionCapabilities.delete` | the store also implements `DeletableSessionStore` | `InMemorySessionStore` does |
 | `providers` | a `model_resolver` was passed | Enables the `model` config option and `providers/*` |
@@ -49,35 +50,22 @@ Every method in `acp.AGENT_METHODS`, in wire order.
 | `providers/list` | request | **Conditional** | Requires `model_resolver` |
 | `providers/set` | request | **Conditional** | Requires `model_resolver`; a `ValueError` from the resolver becomes `invalid_params` |
 | `providers/disable` | request | **Conditional** | Same; a `required` provider cannot be disabled |
-| `session/new` | request | **Yes** | First advertised model is the session default; returns the `model` and setting config options when a resolver is present |
+| `session/new` | request | **Yes** | First advertised model is the session default; returns `model`, resolver setting options, and `permissions` (when enabled) |
 | `session/load` | request | **Conditional** | Requires a `session_store`; attaches to live execution or restores saved state, then replays before responding |
 | `session/set_mode` | request | **No** | Returns `method_not_found` |
-| `session/set_config_option` | request | **Conditional** | `model`, plus any setting option the current model advertises; the value must be one of the advertised values |
+| `session/set_config_option` | request | **Conditional** | `model`, any advertised resolver setting id, and `permissions` (when enabled); the value must be one of the advertised values |
 | `session/prompt` | request | **Yes** | Steers the active turn at its next model request, or starts a turn while idle; late messages become follow-ups. Streams `session/update` and returns the consuming turn's outcome |
-| `session/cancel` | notification | **Yes** | Cancels the in-flight turn and pauses pending work; the prompt returns `cancelled` |
+| `session/cancel` | notification | **Yes** | Cancels the in-flight turn and saves its progress. The prompt returns `cancelled` and the next queued turn starts |
 | `mcp/message` | request | **Conditional** | The stateless binding routes registered provider requests; client-provided servers are consumed through `McpOverAcpCaller` |
 | `session/list` | request | **Conditional** | Requires a `ListableSessionStore`; supports `cwd` filter and cursor paging |
 | `session/delete` | request | **Conditional** | Requires a `DeletableSessionStore`; closes live state first |
-| `session/fork` | request | **No** | Returns `method_not_found` |
+| `session/fork` | request | **Yes** | Clones a session's committed history, transcript, model/settings, permissions, plan, and invoked skills into a new session ID without replaying history; works even while a turn is running by snapshotting committed state |
+| `session/set_title` | request | **Yes** | Normalizes and persists an explicit title on a loaded or stored session (including mid-turn), returns `{ "title": ... }`, and emits `session_info_update` when loaded; returns `-32602` on blank titles and `-32002` on unknown sessions |
 | `session/resume` | request | **No** | Restore saved sessions with `session/load` |
 | `session/close` | request | **Yes** | Cancels any active turn and discards session state |
 | `logout` | request | **Yes** | Returns `null` |
-| `nes/start` | request | **No** | Returns `method_not_found` |
-| `nes/suggest` | request | **No** | Same |
-| `nes/accept` | notification | **Ignored** | Accepted and dropped |
-| `nes/reject` | notification | **Ignored** | Accepted and dropped |
-| `nes/close` | request | **No** | Same |
-| `document/didOpen` | notification | **Yes** | Records the document on the session |
-| `document/didChange` | notification | **Yes** | Applies the content changes to the tracked text |
-| `document/didClose` | notification | **Yes** | Forgets the document |
-| `document/didSave` | notification | **Yes** | Marks the tracked document saved |
-| `document/didFocus` | notification | **Yes** | Records cursor and viewport |
 
-Document notifications maintain a session-local view of open files, cursor, and viewport.
-Detach clears this document state.
-
-`mcp/message` is routed by `hrns_slim/hrns/shared/acp_mcp/router.py`. The adapter's `mcp_message` fallback
-still answers `method_not_found` on an unbound connection.
+`mcp/message` uses the ACP SDK's native stateless `mcp_message` and `notify_mcp` handlers, adapted via `hrns_slim/hrns/shared/acp_mcp/router.py`.
 
 ## Client methods the agent calls
 
@@ -85,13 +73,22 @@ The adapter calls these methods on the connected client:
 
 | Method | Sent when |
 | --- | --- |
-| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, plan updates (from `Todo`), and a `UsageUpdate` gauge with context tokens and session cost |
+| `session/update` | Always, once per streamed event: agent text, thought text, tool call start/update/completion, `plan_update` / `plan_removed` (from `Plan`, when the client advertises `plan`), `available_commands_update` (built-in `/btw` plus capabilities implementing `SupportsSlashCommands`), `session_info_update` (session title updates), `compaction_update` / `compaction_summary_chunk` (when the client advertises `session.compaction`, with an agent text fallback otherwise), and a `UsageUpdate` gauge with context tokens and session cost |
 | `session/request_permission` | A tool call that is `unapproved` (see [approval](capabilities.md#approval)) needs a decision; one request per batch for `apply_changes` |
 | `fs/read_text_file` | Only when the agent uses `AcpFileSystemToolset` / `acp_filesystem`, and the client advertises `fs.readTextFile` |
 | `fs/write_text_file` | Same, when the client also advertises `fs.writeTextFile`; otherwise writes fall back to a local `FileSystem` bounded by the session `cwd` |
 | `terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release` | Only when the agent uses `AcpTerminalToolset` / `acp_terminal`, and the client advertises terminal support |
 | `mcp/message` | When the adapter uses a client-provided (`type: "acp"`) server; the caller sends requests and receives request-scoped notifications |
 | `elicitation/create` | When the model calls `ask_user_question` and the client advertised `elicitation.form`; one form per call, session-scoped to the tool call |
+
+The native Ratatui client implements these client methods directly. It advertises
+`fs` and `terminal` according to `--client-io` (`off`, `read` or `all`), always
+advertises form elicitation, and keeps reads and writes inside the session workspace.
+When a local or remote agent advertises `mcpCapabilities.acp`, the client declares
+approved `[mcp]` servers and serves `mcp/message` directly. See
+[MCP over ACP](mcp.md). The browser client advertises form elicitation only and answers
+no filesystem, terminal or MCP request. Both show approvals with the tool kind and
+options and render agent forms inline.
 
 The ACP-backed filesystem and terminal are opt-in through `attachment_config` on
 `server.add_agent`; the default `build_agent` runs file and shell tools on the server.
@@ -107,9 +104,10 @@ it ignores `client_io` and edits its own workspace instead.
 session's caller. The adapter advertises `mcpCapabilities` only when an `attachment_config` is
 present.
 
-In the terminal, `/mcp` opens the MCP side panel: it shows each configured server's
-transport, export state, target, negotiated protocol, and failure reason. Startup and
-authentication failures also appear as transcript notices and a status hint.
+In the terminal, `/mcp` opens the server picker. Select a server to see its
+transport, target, negotiated protocol, and available tools or startup error.
+Startup failures also appear in the transcript. The client applies saved OAuth
+credentials at the next session setup.
 
 ## Session config: the `model` and setting options
 
@@ -117,12 +115,14 @@ Models and settings such as reasoning effort are session config options.
 The adapter advertises them when a
 [`ModelResolver`](mount-acp.md#the-resolver-object) is supplied:
 
-- `session/new` and `session/load` return `configOptions` containing a `model` select,
-  with each choice tagged `_meta.providerId`, followed by every
-  [`SettingOption`](mount-acp.md#session-settings) `list_options(model_id)` returns. The
-  effort option carries `category: "thought_level"`. The bundled terminal client's
-  `/effort` uses that option for any connected agent and saves choices by model in
-  Local mode and in named profiles. See [Saved reasoning effort](configuration.md#saved-reasoning-effort).
+- `session/new` and `session/load` return `configOptions` containing a `model` select
+  (`category: "model"`) with choices grouped by provider via `SessionConfigSelectGroup`,
+  followed by every [`SettingOption`](mount-acp.md#session-settings) `list_options(model_id)`
+  returns (such as `model_config` options like Copilot `context_window` and the
+  `thought_level` effort option). The bundled terminal client's `/models` picker steps
+  through `model_config` and `thought_level` options in sequence, and `/effort` saves
+  choices by model in Local mode and in named profiles. See
+  [Saved model options](configuration.md#saved-model-options).
 - `session/set_config_option` accepts `model` and any advertised setting id; a value
   outside the advertised choices is `invalid_params`. Selections are persisted with the
   session and revalidated on `session/load`, so a value that a model switch or provider
@@ -134,14 +134,69 @@ The adapter advertises them when a
   on the next request of that same turn. A request already in flight keeps its settings.
 - `providers/set` and `providers/disable` can change which settings a model offers. When
   they do, resident sessions receive a `config_option_update` with the complete new state.
+- When `permission_modes` is non-empty (default `("ask", "reads", "all")`), `configOptions`
+  also includes a `permissions` select (`category: "mode"`). New sessions start in `ask`,
+  changes persist with the session and take effect from the next tool call, and the server
+  enforces `reads` (`read`, `search`, `think`) and `all` directly so detached sessions only
+  enter `waiting` when an interaction actually requires a client response. Pass
+  `permission_modes=()` to disable the option or pass a subset containing `"ask"` to restrict
+  it.
 
-## Skills in `_meta`
+## Built-in and capability slash commands
+
+Every `hrns.server.acp` session advertises the built-in `/btw <question>` slash command
+via `available_commands_update` (unless overridden by a capability):
+
+- Sending `/btw <question>` through `session/prompt` runs a one-shot, strictly tool-free
+  answer against a snapshot of the session's committed model history using the session's
+  current model, streaming live `agent_message_chunk` updates without recording the
+  question or answer in the persisted transcript or model history. Clients that want to
+  ask `/btw` while a main turn is running can follow the standard ACP `session/fork`
+  pattern: fork the session (which snapshots committed history even mid-turn), send
+  `/btw <question>` on the fork, and call `session/close` + `session/delete` when done.
+
+Session renaming uses the ACP `session/set_title` RPC (advertised via
+`sessionCapabilities.title: {}`), which normalizes and persists `StoredSession.title` on
+loaded or unloaded sessions (including mid-turn), returns `{ "title": ... }`, and emits
+`session_info_update` when the session is loaded. Subsequent turns keep the explicit title
+rather than overwriting it with `title_from_updates`, and `session/list`, `session/load`,
+and `session/fork` preserve it.
+
+Capabilities attached to an agent (or to per-session `AcpSessionConfig.capabilities`)
+can implement `SupportsSlashCommands` (or use `SlashCommands`) to advertise ACP slash
+commands via `available_commands_update`. Slash commands queue cleanly behind an active
+turn rather than steering mid-turn. Model-free commands (the default
+`requires_model=False`, such as `/status`) can run even before a provider/model is
+configured; commands that invoke the session model (such as `/compact`) declare
+`requires_model=True` so prompt admission checks model readiness upfront. When a
+`session/prompt` begins with `/<name>`, the runtime records the user message and
+dispatches to the matching command handler before resolving skills/subagents or invoking
+the agent: the handler can emit protocol-agnostic `CapabilityEvent`s via `ctx.emit(...)`,
+complete the turn directly (`CommandHandled`), rewrite it into a prompt
+(`CommandPrompt`), or fall through.
+
+The built-in `hrns` agent includes the reusable `Compaction` capability, which runs
+`SummarizingCompaction` both automatically during turns and manually via `/compact [focus]`,
+retaining the same recent message tail in both modes. When the client advertises
+`clientCapabilities.session.compaction`, compaction streams `compaction_update` and
+`compaction_summary_chunk` updates and updates the `UsageUpdate` context gauge; clients
+without `session.compaction` receive a plain-text agent message fallback.
+
+## Skills and subagents in `_meta`
 
 When the agent has a
 [`Skills`](skills.md) capability, `session/new` and `session/load` return its catalog in
 the response `_meta` under `hrns/skills`, and `session/prompt` accepts a reference in a
 text block's `_meta` under the same key. Clients use these payloads to offer `$name`
 completion. The full payload shapes are on the [Skills](skills.md) page.
+
+When the agent has a [`SubAgents`](subagents.md) capability, `session/new` and
+`session/load` similarly return its catalog in `_meta` under `hrns/subagents`, and
+`session/prompt` accepts `#name` references under the same key. Subagent execution
+itself uses only standard ACP primitives (`tool_call`, streaming `tool_call_update`
+progress content, and forwarded `session/request_permission` requests), so third-party
+clients and servers interoperate without reading `_meta["hrns/subagents"]`. See the
+[Subagents](subagents.md) page for full payload shapes.
 
 
 ## Errors

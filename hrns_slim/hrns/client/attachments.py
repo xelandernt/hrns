@@ -14,12 +14,20 @@ from __future__ import annotations
 import base64
 import mimetypes
 import stat
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
 
 from acp import schema
 
 from ..shared.errors import HrnsClientError
+
+PromptBlock = (
+    schema.TextContentBlock
+    | schema.ImageContentBlock
+    | schema.AudioContentBlock
+    | schema.ResourceContentBlock
+    | schema.EmbeddedResourceContentBlock
+)
 
 __all__ = [
     "MAX_ATTACHMENT_BYTES",
@@ -107,11 +115,11 @@ def _read_regular(path: Path) -> bytes:
         raise HrnsClientError(f"Cannot read {path}: {exc}") from exc
 
 
-def build_prompt_blocks(prompt: str, attachments: Sequence[str] = ()) -> list[Any]:
+def build_prompt_blocks(prompt: str, attachments: Sequence[str] = ()) -> list[PromptBlock]:
     """Build ACP prompt blocks: the explicit user text followed by embedded resources."""
     if not prompt.strip():
         raise HrnsClientError("A prompt needs non-empty text; attachments do not replace it.")
-    blocks: list[Any] = [schema.TextContentBlock(type="text", text=prompt)]
+    blocks: list[PromptBlock] = [schema.TextContentBlock(type="text", text=prompt)]
     total = len(prompt.encode("utf-8"))
     for raw in attachments:
         path = Path(raw).expanduser()
@@ -133,8 +141,8 @@ def build_prompt_blocks(prompt: str, attachments: Sequence[str] = ()) -> list[An
             except UnicodeDecodeError:
                 text = None
             if text is not None:
-                resource: Any = schema.TextResourceContents(
-                    uri=uri, text=text, mime_type=media_type
+                resource: schema.TextResourceContents | schema.BlobResourceContents = (
+                    schema.TextResourceContents(uri=uri, text=text, mime_type=media_type)
                 )
             else:
                 resource = schema.BlobResourceContents(
@@ -152,9 +160,9 @@ def build_prompt_blocks(prompt: str, attachments: Sequence[str] = ()) -> list[An
     return blocks
 
 
-def attachment_summary(attachments: Sequence[str]) -> list[dict[str, Any]]:
+def attachment_summary(attachments: Sequence[str]) -> list[dict[str, object]]:
     """Non-secret display metadata for the UI and JSON output."""
-    result: list[dict[str, Any]] = []
+    result: list[dict[str, object]] = []
     for raw in attachments:
         path = Path(raw).expanduser().resolve()
         try:

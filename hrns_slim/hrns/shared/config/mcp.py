@@ -10,7 +10,13 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from fastmcp import Client
+    from fastmcp.client.auth import OAuth
+    from fastmcp.client.transports import ClientTransport
+    from key_value.aio.protocols import AsyncKeyValue
 from urllib.parse import urlsplit
 
 from platformdirs import user_data_path
@@ -19,7 +25,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 __all__ = [
     "MCP_NAME_PATTERN",
     "McpOAuthConfig",
-    "McpServerConfig",
     "McpServerSettings",
     "McpSettings",
     "build_client",
@@ -66,13 +71,6 @@ class McpServerSettings(BaseModel):
     url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
-    export: bool = False
-    """Offer this server to ACP agents over MCP-over-ACP.
-
-    This is the client-side provider switch. ``False`` keeps the server
-    configured for the built-in agent only; ``True`` makes the client register it
-    on a connection that advertises ``mcpCapabilities.acp``.
-    """
     always_allow: bool = False
     """Skip the client-side consent prompt when exporting over ACP.
 
@@ -81,10 +79,7 @@ class McpServerSettings(BaseModel):
     denied; set this to ``True`` to export it from ``hrns run`` or another
     headless client.
     """
-    defer_loading: bool = False
-    description: str = Field(
-        default="", description="Describe when the model should load this MCP server."
-    )
+    description: str = Field(default="", description="Describe this MCP server.")
     include_tools: list[str] = Field(default_factory=list)
     exclude_tools: list[str] = Field(default_factory=list)
     timeout: float = Field(default=10.0, gt=0)
@@ -123,13 +118,6 @@ class McpServerSettings(BaseModel):
         if self.oauth is True:
             return McpOAuthConfig()
         return self.oauth
-
-
-class McpServerConfig(McpServerSettings):
-    """The runtime view of one server, including where its OAuth tokens live."""
-
-    token_store: Literal["file", "keyring"] = "file"
-    token_store_path: str = ""
 
 
 class McpSettings(BaseModel):
@@ -194,14 +182,14 @@ def expand_env_map(values: dict[str, str]) -> dict[str, str]:
 def build_token_store(
     kind: Literal["file", "keyring"] = "file",
     path: str | Path = "",
-) -> Any:
+) -> AsyncKeyValue:
     """Create the FastMCP token store, defaulting to private JSON files on disk."""
     if kind == "keyring":
         from key_value.aio.stores.keyring import KeyringStore
 
         return KeyringStore(service_name="hrns.mcp")
 
-    from key_value.aio.stores.filetree import FileTreeStore
+    from key_value.aio.stores.filetree import FileTreeStore, FileTreeV1KeySanitizationStrategy
 
     directory = Path(path).expanduser() if path else default_token_store_path()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -209,10 +197,16 @@ def build_token_store(
         directory.chmod(0o700)
     except OSError:  # pragma: no cover - best effort on exotic filesystems
         pass
-    return FileTreeStore(data_directory=directory)
+    # FastMCP uses the server URL as part of each OAuth storage key.
+    return FileTreeStore(
+        data_directory=directory,
+        key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(directory),
+    )
 
 
-def _oauth(server: McpServerSettings, store: Any, *, interactive: bool) -> Any:
+def _oauth(
+    server: McpServerSettings, store: AsyncKeyValue | None, *, interactive: bool
+) -> OAuth | None:
     from fastmcp.client.auth import OAuth
 
     config = server.oauth_config()
@@ -248,9 +242,9 @@ def _oauth(server: McpServerSettings, store: Any, *, interactive: bool) -> Any:
 def build_transport(
     server: McpServerSettings,
     *,
-    store: Any = None,
+    store: AsyncKeyValue | None = None,
     interactive: bool = False,
-) -> Any:
+) -> ClientTransport:
     """Build the FastMCP transport for one server, with headers and auth applied."""
     if server.is_http:
         from fastmcp.client.transports import SSETransport, StreamableHttpTransport
@@ -275,24 +269,27 @@ def build_transport(
 def build_client(
     server: McpServerSettings,
     *,
-    store: Any = None,
+    store: AsyncKeyValue | None = None,
     interactive: bool = False,
-) -> Any:
+) -> Client[ClientTransport]:
     """Build (but do not connect) a FastMCP client for status checks and OAuth."""
     from fastmcp import Client
 
     transport = build_transport(server, store=store, interactive=interactive)
+    # The browser callback has its own five-minute deadline. The discovery
+    # request stays open while the user completes it.
+    timeout = server.timeout + 300 if interactive else server.timeout
     return Client(
         transport,
-        timeout=server.timeout,
-        init_timeout=server.timeout,
+        timeout=timeout,
+        init_timeout=timeout,
         # Best-effort upstream: probe the modern revision, then fall back to the
         # handshake era rather than rejecting a server outright.
         mode="auto",
     )
 
 
-async def has_tokens(server: McpServerSettings, store: Any) -> bool | None:
+async def has_tokens(server: McpServerSettings, store: AsyncKeyValue) -> bool | None:
     """Whether OAuth tokens are stored for this server; ``None`` when OAuth is off."""
     if server.oauth_config() is None:
         return None
@@ -305,7 +302,7 @@ async def has_tokens(server: McpServerSettings, store: Any) -> bool | None:
         return False
 
 
-async def clear_tokens(server: McpServerSettings, store: Any) -> None:
+async def clear_tokens(server: McpServerSettings, store: AsyncKeyValue) -> None:
     """Forget any OAuth tokens and registration cached for this server."""
     from fastmcp.client.auth.oauth import TokenStorageAdapter
 

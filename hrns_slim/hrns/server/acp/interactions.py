@@ -16,8 +16,24 @@ class Interactions:
     def __init__(self) -> None:
         self.client: Client | None = None
         self.generation = 0
-        self.waiting = False
+        self._waiting_count = 0
+        self._lock = asyncio.Lock()
         self._changed = asyncio.Event()
+
+    @property
+    def waiting(self) -> bool:
+        return self._waiting_count > 0
+
+    def begin_wait(self) -> bool:
+        """Increment the active human-wait count; return whether waiting transitioned False -> True."""
+        was_waiting = self._waiting_count > 0
+        self._waiting_count += 1
+        return not was_waiting
+
+    def end_wait(self) -> bool:
+        """Decrement the active human-wait count; return whether waiting transitioned True -> False."""
+        self._waiting_count = max(0, self._waiting_count - 1)
+        return self._waiting_count == 0
 
     def _signal(self) -> None:
         self.generation += 1
@@ -31,6 +47,11 @@ class Interactions:
     def detach(self) -> None:
         self.client = None
         self._signal()
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Serialize interactive client prompts so one request is shown at a time."""
+        return self._lock
 
     async def request(self, operation: Callable[[Client], Awaitable[ResultT]]) -> ResultT:
         while True:

@@ -1,0 +1,651 @@
+use agent_client_protocol::v1::schema::ToolKind;
+
+use crate::acp::{Event, PermissionRequest, PlanUpdateEvent, SubagentStreamEvent};
+use crate::attachments::MAX_PROMPT_BYTES;
+use crate::elicitation::ElicitationState;
+use crate::mcp_types::ConsentDecision;
+use crate::preferences::{ApprovalKey, ApprovalMode};
+use crate::transcript::Role;
+
+use super::picker;
+use super::{App, PendingApproval, PendingElicitation, PendingMcpConsent};
+
+impl App {
+    pub fn event(&mut self, event: Event) {
+        if matches!(
+            &event,
+            Event::UserChunk(_)
+                | Event::Chunk(_)
+                | Event::Thought(_)
+                | Event::Tool { .. }
+                | Event::Plan(PlanUpdateEvent::Upsert { .. })
+        ) {
+            self.prompted = true;
+        }
+        match event {
+            Event::Ready {
+                session,
+                approval_scope,
+                workspace,
+                remote,
+                client_io,
+                attachments_supported,
+                loaded,
+                load_supported,
+                fork_supported,
+                close_supported,
+                delete_supported,
+                title_supported,
+                managed_sessions,
+                provider_editor,
+                provider_routing,
+                terminal_auth,
+                auth_methods,
+                execution,
+            } => {
+                let key = ApprovalKey::new(&approval_scope, &session);
+                self.approval_scope = Some(approval_scope);
+                self.approval_mode = if let Some(mode) =
+                    crate::options::permissions_value(&self.options).and_then(ApprovalMode::parse)
+                {
+                    mode
+                } else if loaded {
+                    key.load()
+                } else {
+                    ApprovalMode::Ask
+                };
+                self.approval_preference = Some(key);
+                self.transcript.commit_replay();
+                self.features = super::AgentFeatures {
+                    attachments: attachments_supported,
+                    load: load_supported,
+                    fork: fork_supported,
+                    close: close_supported,
+                    delete: delete_supported,
+                    title: title_supported,
+                    managed_sessions,
+                    provider_editor,
+                    provider_routing,
+                    terminal_auth,
+                };
+                self.forking = false;
+                self.auth_methods = auth_methods;
+                self.loaded = loaded;
+                if !loaded {
+                    self.session_title = None;
+                }
+                self.workspace = Some(workspace);
+                self.remote = remote;
+                self.client_io = client_io;
+                let session_changed = self.session.as_deref() != Some(&session);
+                if !loaded || session_changed {
+                    let show_details = self
+                        .session_details
+                        .get(&session)
+                        .copied()
+                        .unwrap_or(self.preferences.show_details);
+                    self.transcript.show_details(show_details);
+                }
+                if session_changed {
+                    self.close_btw();
+                    self.child_sessions.clear();
+                    self.selected_provider = None;
+                    if self.features.managed_sessions {
+                        self.restore_session_input(&session);
+                    } else if self.session.is_some() {
+                        self.clear_queue_for_switch();
+                    }
+                    self.reset_plans();
+                } else if loaded {
+                    self.plans.clear();
+                }
+                let replay_plans = std::mem::take(&mut self.replay_plans);
+                for update in replay_plans {
+                    self.update_plan(update);
+                }
+                if loaded && self.plans.is_empty() && !self.plan_panel.focused {
+                    self.close_plan();
+                    self.plan_panel.auto_opened = false;
+                }
+                self.session = Some(session);
+                if let Some(state) = execution {
+                    self.event(Event::Execution(state));
+                }
+                self.ready = true;
+                self.status = "Connected";
+                self.load_waiting_sessions();
+                self.refresh_completion();
+                self.activity.push_back("connected".into());
+                self.trim_activity();
+                if self.provider_model_missing() {
+                    self.activate_provider_model();
+                }
+                self.update_execution();
+                self.flush_queue();
+            }
+            Event::Execution(state) => {
+                let matches = self
+                    .session
+                    .as_ref()
+                    .is_none_or(|id| *id == state.session_id);
+                let newer = self.execution.as_ref().is_none_or(|old| {
+                    old.session_id != state.session_id || old.revision < state.revision
+                });
+                if matches && newer {
+                    self.execution = Some(state);
+                    self.update_execution();
+                }
+            }
+            Event::ModelSelected { change, result } => self.model_selected(change, result),
+            Event::Options(options) => {
+                self.update_options(options);
+                if self.ready
+                    && (self.take_provider_login_refresh() || self.provider_model_missing())
+                {
+                    self.activate_provider_model();
+                }
+                self.flush_queue();
+            }
+            Event::Sessions { request_id, result } => self.sessions_received(request_id, result),
+            Event::SwitchPrepared(result) => {
+                self.preparing_switch = false;
+                match result {
+                    Ok(target) => self.connect_session(target),
+                    Err(error) => self.transcript.push(Role::Error, error),
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Event::QuitChecked(_) | Event::QuitStopped(_) | Event::QuitDeleted => {}
+            Event::AgentCommands(commands) => {
+                self.commands = commands;
+                self.refresh_completion();
+            }
+            Event::Compaction(event) => {
+                let activity = match event.status {
+                    crate::acp::CompactionPhase::InProgress => "compacting context".into(),
+                    crate::acp::CompactionPhase::Completed => {
+                        match (event.tokens_before, event.tokens_after) {
+                            (Some(before), Some(after)) => {
+                                format!("compacted ~{before} → ~{after} tok")
+                            }
+                            _ => "context compacted".into(),
+                        }
+                    }
+                    crate::acp::CompactionPhase::Failed => "compaction failed".into(),
+                    crate::acp::CompactionPhase::Cancelled => "compaction cancelled".into(),
+                };
+                self.activity.push_back(activity);
+                self.trim_activity();
+                self.transcript.compaction(event);
+            }
+            Event::CompactionSummaryChunk { id, text } => {
+                self.transcript.compaction_summary_chunk(&id, text);
+            }
+            Event::Skills(skills) => {
+                self.skills = skills;
+                if let Some(picker) = &mut self.picker
+                    && matches!(picker.source, picker::Source::Skills)
+                {
+                    picker.selected = 0;
+                }
+                self.refresh_completion();
+            }
+            Event::SubAgents(subagents) => {
+                self.subagents = subagents;
+                if let Some(picker) = &mut self.picker
+                    && matches!(picker.source, picker::Source::SubAgents)
+                {
+                    picker.selected = 0;
+                }
+                self.refresh_completion();
+            }
+            Event::SessionTitle(title) => {
+                if let (Some(id), Some(title)) = (self.session.clone(), title.clone()) {
+                    self.update_agent_session_title(&id, title);
+                }
+                self.session_title = title;
+            }
+            Event::Mode(mode) => self.mode = Some(mode),
+            Event::AuthRequired { methods, respond } => {
+                self.auth_methods = methods.clone();
+                self.show_auth_required(methods, respond);
+            }
+            Event::Authenticated { method_id, result } => {
+                self.auth_completed(method_id, result);
+            }
+            Event::Providers(result) => self.provider_list(result),
+            Event::ProviderRoutes(result) => self.provider_routes(result),
+            Event::ProviderChanged(result) => self.provider_changed(result),
+            Event::LoadingAttachment => self.attachment_reads += 1,
+            Event::Attachment(attachment) => {
+                self.attachment_reads = self.attachment_reads.saturating_sub(1);
+                let attachment = match attachment {
+                    Ok(attachment) => attachment,
+                    Err(error) => {
+                        self.transcript.push(Role::Error, error);
+                        return;
+                    }
+                };
+                let staged: usize = self.attachments.iter().map(|item| item.size).sum();
+                if staged.saturating_add(attachment.size) > MAX_PROMPT_BYTES {
+                    self.transcript.push(
+                        Role::Error,
+                        "Attachments exceed the ACP prompt limit".into(),
+                    );
+                } else if !self
+                    .attachments
+                    .iter()
+                    .any(|item| item.name == attachment.name)
+                {
+                    self.command_status = Some(format!("Attached {}", attachment.name));
+                    self.attachments.push(*attachment);
+                } else {
+                    self.command_status = Some(format!("{} is already attached", attachment.name));
+                }
+            }
+            Event::Plan(update) => {
+                if self.ready {
+                    self.update_plan(update);
+                } else {
+                    self.replay_plans.push(update);
+                }
+            }
+            Event::Usage { context, cost } => {
+                self.usage.context = context;
+                self.usage.cost = cost;
+            }
+            Event::SessionClosed(id) => {
+                self.command_status =
+                    Some(format!("Closed session {id}; the agent keeps its history"));
+                if self.session.as_deref() == Some(&id) {
+                    self.new_session();
+                }
+            }
+            Event::SessionDeleteResult { id, result } => self.session_delete_result(id, result),
+            Event::SessionTitleResult { id, result } => self.session_title_result(id, result),
+            Event::SessionForked {
+                session,
+                options,
+                skills,
+                subagents,
+                execution,
+            } => {
+                self.forking = false;
+                if let Some(options) = options {
+                    self.update_options(options);
+                }
+                if let Some(scope) = &self.approval_scope {
+                    let key = ApprovalKey::new(scope, &session);
+                    if let Some(mode) = crate::options::permissions_value(&self.options)
+                        .and_then(ApprovalMode::parse)
+                    {
+                        self.approval_mode = mode;
+                    }
+                    self.approval_preference = Some(key);
+                }
+                if !skills.is_empty() {
+                    self.skills = skills;
+                }
+                if !subagents.is_empty() {
+                    self.subagents = subagents;
+                }
+                if self.features.managed_sessions {
+                    self.restore_session_input(&session);
+                } else {
+                    self.clear_queue_for_switch();
+                }
+                self.close_btw();
+                self.child_sessions.clear();
+                self.selected_provider = None;
+                self.loaded = true;
+                if let Some(show) = self
+                    .session
+                    .as_deref()
+                    .and_then(|previous| self.session_details.get(previous).copied())
+                {
+                    self.session_details.insert(session.clone(), show);
+                }
+                self.session = Some(session.clone());
+                self.execution = None;
+                self.status = "Connected";
+                if let Some(state) = execution {
+                    self.event(Event::Execution(state));
+                }
+                self.transcript.push(
+                    Role::Note,
+                    format!("Forked session ({session}). You can continue here."),
+                );
+                self.activity.push_back("forked session".into());
+                self.trim_activity();
+                self.refresh_completion();
+                self.update_execution();
+            }
+            Event::SessionForkFailed(error) => {
+                self.forking = false;
+                if self.ready {
+                    self.status = "Connected";
+                    self.update_execution();
+                }
+                self.transcript
+                    .push(Role::Error, format!("Could not fork session: {error}"));
+            }
+            Event::BtwChunk { request_id, text } => self.btw_chunk(request_id, text),
+            Event::BtwNotice { request_id, notice } => self.btw_notice(request_id, notice),
+            Event::BtwCost { request_id, cost } => self.btw_cost(request_id, cost),
+            Event::BtwFinished {
+                request_id,
+                cancelled,
+            } => self.btw_finished(request_id, cancelled),
+            Event::BtwError {
+                request_id,
+                message,
+            } => self.btw_error(request_id, message),
+            Event::Tool { id, display } => {
+                self.activity.push_back(format!(
+                    "{} · {}",
+                    crate::acp::status_label(display.status),
+                    display.title
+                ));
+                self.trim_activity();
+                if let Some(child_id) = display.subagent_session_id.clone() {
+                    self.child_sessions.link_tool_call(&id, &child_id);
+                    self.transcript.tool(id.clone(), display, self.turns > 0);
+                    self.refresh_inline_subagent_card(&id, &child_id);
+                } else {
+                    self.transcript.tool(id, display, self.turns > 0);
+                }
+            }
+            Event::SubagentUpdated(event) => self.handle_subagent_updated(event),
+            Event::SubagentStream { session_id, event } => {
+                if !self.transcript.replaying() || !matches!(event, SubagentStreamEvent::Notice(_))
+                {
+                    self.handle_subagent_stream(session_id, event);
+                }
+            }
+            Event::UserChunk(text) => self.transcript.append(Role::User, text),
+            Event::Chunk(text) => self.transcript.append(Role::Agent, text),
+            Event::Thought(text) => self.transcript.append_thought(text, self.turns > 0),
+            Event::CommandStatus(text) => self.command_status = Some(text),
+            Event::Notice(notice) => {
+                if !self.transcript.replaying() {
+                    self.transcript.push_notice(notice);
+                }
+            }
+            Event::Warning(text) => self.transcript.push(Role::Warning, text),
+            Event::Error(text) => {
+                if !self.ready {
+                    self.transcript.cancel_replay();
+                }
+                self.transcript.push(Role::Error, text);
+            }
+            Event::End {
+                interrupted,
+                total_tokens,
+            } => {
+                self.transcript.finish_actions();
+                if let Some(tokens) = total_tokens {
+                    self.usage.last_tokens = Some(tokens);
+                }
+                self.turns = self.turns.saturating_sub(1);
+                self.activity.push_back(if interrupted {
+                    "turn cancelled".into()
+                } else {
+                    "turn complete".into()
+                });
+                self.trim_activity();
+                if self.turns == 0 {
+                    self.clear_approvals();
+                    self.elicitations.retain(|pending| !pending.session_scoped);
+                    self.status = "Connected";
+                    self.update_execution();
+                    self.flush_queue();
+                }
+            }
+            Event::Disconnected => {
+                self.transcript.finish_actions();
+                self.approval_mode = ApprovalMode::Ask;
+                self.approval_preference = None;
+                self.preparing_switch = false;
+                self.forking = false;
+                self.model_change_pending = false;
+                self.agents_delete_interrupted();
+                self.agents_rename_interrupted();
+                self.sessions_received(
+                    self.session_request,
+                    Err("Disconnected from the agent".into()),
+                );
+                self.replay_plans.clear();
+                self.providers = None;
+                if let Some(modal) = &mut self.btw
+                    && modal.streaming
+                {
+                    modal.fail("Disconnected from the agent".into());
+                }
+                if self.transcript.cancel_replay() {
+                    self.transcript
+                        .push(Role::Warning, "The session did not finish loading".into());
+                }
+                self.ready = false;
+                self.turns = 0;
+                self.execution = None;
+                self.clear_approvals();
+                self.elicitations.clear();
+                self.mcp_consent.clear();
+                self.status = "Disconnected";
+                self.refresh_completion();
+                self.activity.push_back("disconnected".into());
+                self.trim_activity();
+            }
+            Event::ConnectionChanged(destination) => {
+                self.approval_mode = ApprovalMode::Ask;
+                self.approval_preference = None;
+                self.mcp_grants.clear();
+                self.destination = destination;
+                self.workspace = None;
+                self.session = None;
+                self.session_title = None;
+                self.mode = None;
+                self.loaded = false;
+                self.prompted = false;
+                self.ready = false;
+                self.transcript.begin_replay();
+                self.replay_plans.clear();
+                self.reset_plans();
+                self.usage.clear();
+                self.options.clear();
+                self.commands.clear();
+                self.skills.clear();
+                self.subagents.clear();
+                self.child_sessions.clear();
+                self.mcp_health.clear();
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.mcp_authentication = None;
+                }
+                self.features = super::AgentFeatures::default();
+                self.forking = false;
+                self.approval_scope = None;
+                self.session_inputs.clear();
+                self.session_details.clear();
+                self.auth_methods.clear();
+                self.providers = None;
+                self.btw = None;
+                self.selected_provider = None;
+                self.clear_queue_for_switch();
+                self.refresh_completion();
+            }
+            Event::Connecting => {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.mcp_authentication = None;
+                }
+                self.approval_mode = ApprovalMode::Ask;
+                self.approval_preference = None;
+                self.forking = false;
+                self.model_change_pending = false;
+                self.ready = false;
+                self.prompted = false;
+                self.turns = 0;
+                self.execution = None;
+                self.clear_approvals();
+                self.elicitations.clear();
+                self.mcp_consent.clear();
+                if let Some(modal) = &mut self.btw
+                    && modal.streaming
+                {
+                    modal.fail("Reconnecting to the agent".into());
+                }
+                if self.transcript.replaying() {
+                    self.transcript.begin_replay();
+                    self.child_sessions.clear();
+                    self.session_title = None;
+                    self.usage.clear();
+                }
+                self.status = "Reconnecting";
+                self.refresh_completion();
+            }
+            Event::SwitchReplayReset => {
+                self.transcript.retry_replay();
+                self.child_sessions.clear();
+                self.replay_plans.clear();
+                self.event(Event::Connecting);
+            }
+            Event::McpConsent {
+                name,
+                transport,
+                target,
+                respond,
+            } => {
+                if self.mcp_grants.contains(&name) {
+                    self.transcript
+                        .push(Role::Note, format!("MCP {name} reused until exit"));
+                    let _ = respond.send(ConsentDecision::Session);
+                } else {
+                    self.transcript
+                        .push(Role::Warning, format!("MCP consent · {name} ({transport})"));
+                    self.mcp_consent.push_back(PendingMcpConsent {
+                        name,
+                        transport,
+                        target,
+                        respond,
+                        selected: 0,
+                    });
+                }
+            }
+            Event::McpHealth(health) => {
+                for item in &health {
+                    if let Some(reason) = &item.startup_failure
+                        && !self.mcp_health.iter().any(|previous| {
+                            previous.name == item.name
+                                && previous.startup_failure.as_ref() == Some(reason)
+                        })
+                    {
+                        self.transcript.push(
+                            Role::Error,
+                            format!("MCP {} unavailable · {reason}", item.name),
+                        );
+                    }
+                }
+                self.mcp_health = health;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Event::McpAuthenticated {
+                name,
+                action,
+                result,
+            } => {
+                self.mcp_authentication_result(name, action, result);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Event::McpTools { name, result } => self.mcp_tools_result(&name, result),
+            Event::Permission(request) => self.request_permission(request),
+            Event::Elicitation {
+                session_id,
+                prompt,
+                respond,
+            } => {
+                let session_scoped = session_id.is_some();
+                let session_label = session_id
+                    .as_deref()
+                    .filter(|id| self.session.as_deref() != Some(*id))
+                    .map(|id| self.child_sessions.title_for(id).unwrap_or(id).to_owned());
+                self.elicitations.push_back(PendingElicitation {
+                    session_scoped,
+                    session_label,
+                    state: ElicitationState::from_prompt(prompt),
+                    respond: Some(respond),
+                });
+            }
+            Event::ElicitationCompleted { elicitation_id } => {
+                if let Some(index) = self.elicitations.iter().position(|pending| {
+                    pending.state.url_elicitation_id() == Some(elicitation_id.as_str())
+                }) && let Some(pending) = self.elicitations.remove(index)
+                    && let Some(respond) = pending.respond
+                {
+                    let _ = respond.send(crate::elicitation::ElicitationReply::AcceptUrl);
+                }
+            }
+        }
+    }
+
+    fn request_permission(&mut self, request: PermissionRequest) {
+        if self.ready
+            && crate::options::permissions_option(&self.options).is_none()
+            && let Some(answer) = self.auto_permission(&request)
+        {
+            let _ = request.respond.send(answer);
+            return;
+        }
+        let session_label =
+            (self.session.as_deref() != Some(request.session_id.as_str())).then(|| {
+                self.child_sessions
+                    .title_for(&request.session_id)
+                    .unwrap_or(&request.session_id)
+                    .to_owned()
+            });
+        self.show_pending_approval_in_target(&request);
+        self.approvals.push_back(PendingApproval {
+            request,
+            session_label,
+            selected: 0,
+            detail_scroll: 0,
+            preview_cache: None,
+        });
+    }
+
+    pub(super) fn clear_approvals(&mut self) {
+        let pending: Vec<_> = self.approvals.drain(..).collect();
+        for item in pending {
+            let request = item.request;
+            self.resolve_approval_in_target(
+                &request.session_id,
+                &request.tool_call_id,
+                &request.title,
+                None,
+            );
+        }
+    }
+
+    pub(super) fn auto_permission(&self, request: &PermissionRequest) -> Option<Option<usize>> {
+        let allowed = |kind: agent_client_protocol::v1::schema::PermissionOptionKind| {
+            matches!(
+                kind,
+                agent_client_protocol::v1::schema::PermissionOptionKind::AllowOnce
+                    | agent_client_protocol::v1::schema::PermissionOptionKind::AllowAlways
+            )
+        };
+        let allow = request
+            .options
+            .iter()
+            .position(|option| allowed(option.kind))?;
+        match self.approval_mode {
+            ApprovalMode::Ask => None,
+            ApprovalMode::Reads => matches!(
+                request.kind,
+                Some(ToolKind::Read | ToolKind::Search | ToolKind::Think)
+            )
+            .then_some(Some(allow)),
+            ApprovalMode::All => Some(Some(allow)),
+        }
+    }
+}

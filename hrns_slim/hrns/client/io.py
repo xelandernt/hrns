@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import os
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -130,7 +131,8 @@ class _Terminal:
     session_id: str
     process: asyncio.subprocess.Process
     limit: int
-    output: bytearray = field(default_factory=bytearray)
+    output: deque[bytes] = field(default_factory=deque)
+    output_bytes: int = 0
     truncated: bool = False
     status: TerminalExitStatus | None = None
     drain: asyncio.Task[None] | None = None
@@ -230,7 +232,8 @@ class ClientIo:
         environment = dict(os.environ)
         for variable in env or []:
             environment[variable.name] = variable.value
-        limit = min(output_byte_limit or MAX_OUTPUT_BYTES, self.policy.max_output_bytes)
+        requested = MAX_OUTPUT_BYTES if output_byte_limit is None else max(output_byte_limit, 0)
+        limit = min(requested, self.policy.max_output_bytes)
         try:
             process = await asyncio.create_subprocess_exec(
                 command,
@@ -254,9 +257,10 @@ class ClientIo:
         if not self.policy.offers(TERMINAL):
             raise RequestError.method_not_found("terminal/output")
         terminal = self._terminal(session_id, terminal_id)
+        output, truncated = _decode_terminal_output(terminal)
         return TerminalOutputResponse(
-            output=terminal.output.decode("utf-8", errors="replace"),
-            truncated=terminal.truncated,
+            output=output,
+            truncated=truncated,
             exit_status=terminal.status,
         )
 
@@ -306,7 +310,7 @@ class ClientIo:
         resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
         if not resolved.is_relative_to(root):
             raise RequestError.invalid_params(
-                {"path": str(path), "reason": "outside the session working directory"}
+                {"path": path, "reason": "outside the session working directory"}
             )
         return resolved
 
@@ -374,18 +378,64 @@ async def _drain(terminal: _Terminal) -> None:
             chunk = await stream.read(_READ_CHUNK)
             if not chunk:
                 break
-            room = terminal.limit - len(terminal.output)
-            if room <= 0:
-                terminal.truncated = True
-                continue
-            terminal.output.extend(chunk[:room])
-            if len(chunk) > room:
-                terminal.truncated = True
+            _append_terminal_output(terminal, chunk)
     code = await terminal.process.wait()
     terminal.status = TerminalExitStatus(
         exit_code=code if code >= 0 else None,
         signal=str(-code) if code < 0 else None,
     )
+
+
+def _append_terminal_output(terminal: _Terminal, chunk: bytes) -> None:
+    """Append ``chunk`` while keeping only the latest ``terminal.limit`` bytes."""
+    if not chunk:
+        return
+    limit = terminal.limit
+    if limit <= 0:
+        terminal.truncated = True
+        return
+    overflow = terminal.output_bytes + len(chunk) - limit
+    if overflow <= 0:
+        terminal.output.append(chunk)
+        terminal.output_bytes += len(chunk)
+        return
+    terminal.truncated = True
+    if len(chunk) >= limit:
+        terminal.output.clear()
+        terminal.output.append(chunk[-limit:])
+        terminal.output_bytes = limit
+        return
+    terminal.output.append(chunk)
+    terminal.output_bytes += len(chunk)
+    while overflow > 0:
+        head = terminal.output[0]
+        if len(head) <= overflow:
+            terminal.output.popleft()
+            overflow -= len(head)
+            terminal.output_bytes -= len(head)
+        else:
+            terminal.output[0] = head[overflow:]
+            terminal.output_bytes -= overflow
+            overflow = 0
+
+
+def _decode_terminal_output(terminal: _Terminal) -> tuple[str, bool]:
+    """Decode buffered output on UTF-8 boundaries without exceeding ``terminal.limit`` bytes."""
+    raw = b"".join(terminal.output)
+    start = 0
+    if terminal.truncated:
+        # Tail retention can bisect the first retained multi-byte UTF-8 sequence.
+        while start < len(raw) and (raw[start] & 0b1100_0000) == 0b1000_0000:
+            start += 1
+    text = raw[start:].decode("utf-8", errors="replace")
+    # Replacement characters (U+FFFD, 3 bytes) for invalid UTF-8 can expand the byte length.
+    encoded = text.encode("utf-8")
+    if len(encoded) <= terminal.limit:
+        return text, terminal.truncated
+    overflow = len(encoded) - terminal.limit
+    while overflow < len(encoded) and (encoded[overflow] & 0b1100_0000) == 0b1000_0000:
+        overflow += 1
+    return encoded[overflow:].decode("utf-8"), True
 
 
 def _window(content: str, *, line: int | None, limit: int | None) -> str:

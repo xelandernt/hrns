@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from acp.schema import (
     AgentMessageChunk,
     AgentPlanContentUpdate,
     AgentPlanRemovedUpdate,
-    AgentPlanUpdate,
     AgentThoughtChunk,
     AvailableCommandsUpdate,
     ConfigOptionUpdate,
     CurrentModeUpdate,
+    PlanUpdateItems,
+    PlanUpdateMarkdown,
     SessionInfoUpdate,
+    SessionUpdateCompactionSummaryChunk,
+    SessionUpdateCompactionUpdate,
+    SessionUpdateNotice,
+    SessionUpdateSessionMessage,
+    SessionUpdateSessionMessageChunk,
+    SessionUpdateSubagentUpdate,
     ToolCallProgress,
     ToolCallStart,
     UsageUpdate,
@@ -24,10 +29,16 @@ from .bus import EventBus
 from .events import (
     AgentTextChunk,
     CommandsUpdated,
+    CompactionEvent,
+    CompactionSummaryChunk,
     ConfigOptionsUpdated,
     ModesUpdated,
+    NoticeReceived,
     PlanChanged,
     SessionInfoChanged,
+    SessionMessageChunkReceived,
+    SessionMessageReceived,
+    SubagentUpdated,
     ToolEvent,
     UsageUpdated,
     UserMessageReplayed,
@@ -37,11 +48,11 @@ from .payloads import _raw_arguments, text_of
 
 def tool_event(
     session_id: str,
-    update: Any,
+    update: ToolCallStart | ToolCallProgress,
     *,
     is_new: bool,
 ) -> ToolEvent:
-    content: list[dict[str, Any]] = []
+    content: list[dict[str, object]] = []
     for block in getattr(update, "content", None) or []:
         try:
             content.append(block.model_dump(mode="json", by_alias=True, exclude_none=True))
@@ -57,6 +68,8 @@ def tool_event(
     title = getattr(update, "title", "") or ""
     if is_new and not title:
         title = getattr(update, "tool_call_id", "") or "tool"
+    raw_name = getattr(update, "name", None)
+    name = raw_name if isinstance(raw_name, str) and raw_name else None
     return ToolEvent(
         session_id=session_id,
         tool_call_id=getattr(update, "tool_call_id", "") or "",
@@ -64,6 +77,7 @@ def tool_event(
         kind=str(getattr(update, "kind", "") or ""),
         status=str(getattr(update, "status", "") or ""),
         is_new=is_new,
+        name=name,
         content=tuple(content),
         locations=locations,
         raw_input=_raw_arguments(getattr(update, "raw_input", None)),
@@ -72,7 +86,7 @@ def tool_event(
     )
 
 
-def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
+def dispatch_update(bus: EventBus, session_id: str, update: object) -> None:
     raw_meta = dict(getattr(update, "field_meta", None) or {})
     if isinstance(update, UserMessageChunk):
         # User updates carry replayed prompts and steering delivered into live history.
@@ -117,24 +131,23 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
     if isinstance(update, ToolCallProgress):
         bus.publish(tool_event(session_id, update, is_new=False))
         return
-    if isinstance(update, AgentPlanUpdate):
-        entries = tuple((entry.content, entry.priority, entry.status) for entry in update.entries)
-        bus.publish(PlanChanged(session_id=session_id, entries=entries))
-        return
     if isinstance(update, AgentPlanContentUpdate):
         plan = update.plan
-        if getattr(plan, "type", "") == "items":
+        if isinstance(plan, PlanUpdateItems):
             entries = tuple((entry.content, entry.priority, entry.status) for entry in plan.entries)
-            bus.publish(PlanChanged(session_id=session_id, entries=entries))
-        elif getattr(plan, "type", "") == "markdown":
-            content = str(getattr(plan, "content", ""))
-            entries = tuple(
-                (line.strip(), "medium", "pending") for line in content.splitlines() if line.strip()
+            bus.publish(PlanChanged(session_id=session_id, plan_id=plan.plan_id, entries=entries))
+        elif isinstance(plan, PlanUpdateMarkdown):
+            bus.publish(
+                PlanChanged(
+                    session_id=session_id,
+                    plan_id=plan.plan_id,
+                    markdown=plan.content,
+                    path=plan.path,
+                )
             )
-            bus.publish(PlanChanged(session_id=session_id, entries=entries))
         return
     if isinstance(update, AgentPlanRemovedUpdate):
-        bus.publish(PlanChanged(session_id=session_id, cleared=True))
+        bus.publish(PlanChanged(session_id=session_id, plan_id=update.plan_id, cleared=True))
         return
     if isinstance(update, AvailableCommandsUpdate):
         commands = tuple(
@@ -159,11 +172,103 @@ def dispatch_update(bus: EventBus, session_id: str, update: Any) -> None:
         )
         bus.publish(ConfigOptionsUpdated(session_id=session_id, options=options))
         return
+    if isinstance(update, SessionUpdateCompactionUpdate):
+        summary_parts = [text_of(block) or "" for block in (update.summary or ())]
+        summary_text = "".join(summary_parts) or None
+        bus.publish(
+            CompactionEvent(
+                session_id=session_id,
+                compaction_id=update.compaction_id,
+                status=update.status,
+                summary=summary_text,
+                error=update.error,
+                meta=raw_meta,
+            )
+        )
+        return
+    if isinstance(update, SessionUpdateCompactionSummaryChunk):
+        text = text_of(update.content) or ""
+        if text:
+            bus.publish(
+                CompactionSummaryChunk(
+                    session_id=session_id,
+                    compaction_id=update.compaction_id,
+                    text=text,
+                )
+            )
+        return
+    if isinstance(update, SessionUpdateSubagentUpdate):
+        state_obj = update.state
+        state_name = getattr(state_obj, "state", None) if state_obj is not None else None
+        stop_reason = getattr(state_obj, "stop_reason", None) if state_obj is not None else None
+        raw_error = getattr(state_obj, "error", None) if state_obj is not None else None
+        error_msg = getattr(raw_error, "message", None) if raw_error is not None else None
+        raw_usage = getattr(state_obj, "usage", None) if state_obj is not None else None
+        usage_dict = (
+            raw_usage.model_dump(mode="json", by_alias=True, exclude_none=True)
+            if raw_usage is not None
+            else None
+        )
+        can_cancel = (
+            update.capabilities.cancel is not None if update.capabilities is not None else None
+        )
+        bus.publish(
+            SubagentUpdated(
+                session_id=session_id,
+                child_session_id=update.session_id,
+                title=update.title,
+                description=update.description,
+                can_cancel=can_cancel,
+                state=state_name if isinstance(state_name, str) else None,
+                stop_reason=stop_reason if isinstance(stop_reason, str) else None,
+                error=error_msg if isinstance(error_msg, str) else None,
+                usage=usage_dict,
+                cwd=update.cwd,
+                meta=raw_meta,
+            )
+        )
+        return
+    if isinstance(update, SessionUpdateSessionMessage):
+        parts = [text_of(block) or "" for block in (update.content or ())]
+        bus.publish(
+            SessionMessageReceived(
+                session_id=session_id,
+                message_id=update.message_id,
+                sender_session_id=update.sender_session_id,
+                recipient_session_id=update.recipient_session_id,
+                text="\n".join(part for part in parts if part),
+                meta=raw_meta,
+            )
+        )
+        return
+    if isinstance(update, SessionUpdateSessionMessageChunk):
+        text = text_of(update.content) or ""
+        if text:
+            bus.publish(
+                SessionMessageChunkReceived(
+                    session_id=session_id,
+                    message_id=update.message_id,
+                    text=text,
+                    meta=raw_meta,
+                )
+            )
+        return
+    if isinstance(update, SessionUpdateNotice):
+        bus.publish(
+            NoticeReceived(
+                session_id=session_id,
+                severity=update.severity,
+                title=update.title,
+                description=update.description,
+                meta=raw_meta,
+            )
+        )
+        return
     if isinstance(update, SessionInfoUpdate):
         bus.publish(SessionInfoChanged(session_id=session_id, title=update.title))
         return
     if isinstance(update, UsageUpdate):
-        summary: dict[str, Any] = {
+        summary: dict[str, object] = {
             "scope": "context",
             "used": update.used,
             "size": update.size,

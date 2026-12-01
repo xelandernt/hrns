@@ -6,10 +6,10 @@ import asyncio
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from inspect import isawaitable
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic
+from typing import TYPE_CHECKING, Generic, Literal
 from uuid import uuid4
 
 import acp
@@ -21,14 +21,17 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
 
+from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
+from hrns.shared.config import PermissionMode
+
 from .._types import PrincipalT
+from ..models import ModelResolver
 from .content import PromptContentBlock
-from .models import ModelResolver
-from .permission import PermissionPolicy
+from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_permission_modes
 from .presentation import ToolCallPresenter
-from .runtime import RunObserver, SessionRuntime, SteeringPrompt
-from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
-from .store import InMemorySessionStore, SessionStore
+from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt
+from .session import AttachmentConfigFunc, McpServers, SessionConfigFunc, SessionContext
+from .store import DeletableSessionStore, InMemorySessionStore, SessionStore
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -84,11 +87,10 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._worker: asyncio.Task[None] | None = None
         self._active: TurnHandle[OutputDataT] | None = None
         self._execution: asyncio.Task[schema.PromptResponse] | None = None
-        self._paused = False
         self._closed = False
         self._revision = 0
         self._last_outcome: str | None = None
-        self._last_usage: dict[str, object] | None = None
+        self._last_usage: schema.Usage | None = None
         runtime.on_state = self._publish
         runtime.take_steering = self._take_steering
 
@@ -96,13 +98,20 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         return {
             "sessionId": self.session_id,
             "revision": self._revision,
-            "status": ("waiting" if self._runtime.interactions.waiting else "running")
-            if self._active is not None
-            else "idle",
+            "status": self.execution_status(),
             "activeTurnId": self._active.turn_id if self._active else None,
             "lastOutcome": self._last_outcome,
-            "lastUsage": self._last_usage,
         }
+
+    @property
+    def last_usage(self) -> schema.Usage | None:
+        """Standard ACP usage from the last completed turn (for ACP v2 ``state_update``)."""
+        return self._last_usage
+
+    def execution_status(self) -> Literal["idle", "running", "waiting"]:
+        if self._active is None:
+            return "running" if self._queue else "idle"
+        return "waiting" if self._runtime.interactions.waiting else "running"
 
     def _publish(self) -> None:
         self._revision += 1
@@ -110,6 +119,86 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
 
     def history(self) -> list[ModelMessage]:
         return list(self._runtime.state.history)
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def attached_client(self) -> Client | None:
+        return self._runtime.attached_client
+
+    @property
+    def title(self) -> str | None:
+        return self._runtime.title
+
+    def is_attached_to(self, conn: Client | None) -> bool:
+        return not self._closed and self._runtime.attached_client is conn
+
+    async def attach(
+        self,
+        conn: Client,
+        capabilities: schema.ClientCapabilities | None,
+        mcp_servers: McpServers,
+        caller: McpOverAcpCaller,
+        channel: AcpChannel | None,
+        *,
+        replay: bool = True,
+    ) -> None:
+        await self._runtime.attach(conn, capabilities, mcp_servers, caller, channel, replay=replay)
+
+    def detach_client(self, conn: Client | None) -> None:
+        if self._runtime.attached_client is conn:
+            self._runtime.detach()
+
+    def config_options(self) -> ConfigOptions | None:
+        return self._runtime.config.config_options(self._runtime.state)
+
+    async def session_meta(self) -> dict[str, object]:
+        return await self._runtime.config.session_meta()
+
+    async def prepare_prompt(self, prompt: Sequence[PromptContentBlock]) -> bool:
+        """Validate prompt setup when required and return whether the prompt is a slash command."""
+        is_command = self._runtime.commands.is_slash_command(prompt)
+        if self._runtime.commands.requires_model_for_prompt(prompt):
+            await self._runtime.config.ensure_model_ready(self._runtime.state.model)
+            self._runtime.config.check_prompt_setup()
+        return is_command
+
+    async def accept_prompt(
+        self,
+        prompt: str | Sequence[PromptContentBlock],
+        origin: Client | None = None,
+        *,
+        steer: bool = False,
+    ) -> TurnHandle[OutputDataT]:
+        return await self._accept(prompt, origin, steer=steer)
+
+    def has_active_subagent(self, child_session_id: str) -> bool:
+        return self._runtime.has_active_subagent(child_session_id)
+
+    def cancel_subagent(self, child_session_id: str) -> bool:
+        return self._runtime.cancel_subagent(child_session_id)
+
+    def owns_subagent(self, child_session_id: str) -> bool:
+        return self._runtime.owns_subagent(child_session_id)
+
+    async def set_title(self, title: str) -> None:
+        await self._runtime.set_title(title)
+
+    async def set_config_option(
+        self,
+        config_id: str,
+        value: str | bool,
+        *,
+        remember_model: Callable[[str], Awaitable[None]] | None = None,
+    ) -> schema.SetSessionConfigOptionResponse:
+        return await self._runtime.config.set_config_option(
+            config_id=config_id,
+            session_id=self.session_id,
+            value=value,
+            remember_model=remember_model,
+        )
 
     async def submit(self, prompt: str | Sequence[PromptContentBlock]) -> TurnHandle[OutputDataT]:
         """Queue a separate turn, even when another turn is running."""
@@ -119,7 +208,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         """Join the active turn at its next model request, or queue a follow-up.
 
         A consumed message shares the active turn's result. Messages left unconsumed
-        when it ends become separate turns. Cancellation and errors pause that work.
+        when it ends become separate turns.
         """
         return await self._accept(prompt, steer=True)
 
@@ -142,7 +231,11 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         # Consume unobserved failures without changing what result() raises.
         handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         queued = _QueuedTurn(handle, origin)
-        if steer and self._active is not None and not self._paused:
+        if (
+            steer
+            and self._active is not None
+            and not self._runtime.commands.is_slash_command(blocks)
+        ):
             self._steering.append(queued)
         else:
             self._queue.append(queued)
@@ -156,12 +249,12 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         return tuple(SteeringPrompt(queued.handle.prompt, queued.origin) for queued in pending)
 
     def _start_worker(self) -> None:
-        if not self._paused and self._queue and self._worker is None:
+        if self._queue and self._worker is None:
             self._worker = asyncio.create_task(self._drain())
 
     async def _drain(self) -> None:
         try:
-            while self._queue and not self._paused and not self._closed:
+            while self._queue and not self._closed:
                 queued = self._queue.popleft()
                 handle = queued.handle
                 self._active = handle
@@ -173,13 +266,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 try:
                     response = await task
                     self._last_outcome = response.stop_reason
-                    self._last_usage = (
-                        response.usage.model_dump(mode="json", by_alias=True, exclude_none=True)
-                        if response.usage
-                        else None
-                    )
-                    if response.stop_reason == "cancelled":
-                        self._paused = True
+                    self._last_usage = response.usage
                     result = TurnResult[OutputDataT](
                         response.stop_reason, self._runtime.last_output, response.usage
                     )
@@ -188,13 +275,11 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 except asyncio.CancelledError:
                     self._last_outcome = "cancelled"
                     self._last_usage = None
-                    self._paused = True
                     for accepted in (handle, *self._joined):
                         accepted._future.set_result(TurnResult("cancelled"))
                 except Exception as exc:
                     self._last_outcome = "error"
                     self._last_usage = None
-                    self._paused = True
                     for accepted in (handle, *self._joined):
                         accepted._future.set_exception(exc)
                 finally:
@@ -206,26 +291,22 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                     self._active = None
                     self._execution = None
                     self._runtime.prompt_origin = None
-                    self._publish()
+                    # An idle update would let clients send local follow-ups ahead of queued work.
+                    if self._closed or not self._queue:
+                        self._publish()
         finally:
             self._worker = None
 
     async def cancel(self) -> None:
-        self._paused = True
-        if self._execution is not None:
-            self._execution.cancel()
-            if self._worker is not None:
-                await asyncio.shield(self._worker)
+        """Cancel and await the active turn while the worker handles pending turns."""
+        execution, active = self._execution, self._active
+        if execution is not None and active is not None:
+            if not execution.cancelling():
+                execution.cancel()
+            await asyncio.gather(active.result(), return_exceptions=True)
 
     async def pending_prompts(self) -> tuple[TurnHandle[OutputDataT], ...]:
         return tuple(queued.handle for queued in self._queue)
-
-    async def resume_queue(self) -> None:
-        self._registration._server._require_running()
-        if self._closed:
-            raise RuntimeError("session is closed")
-        self._paused = False
-        self._start_worker()
 
     async def clear_queue(self) -> None:
         while self._queue:
@@ -239,12 +320,8 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._closed = True
         await self.cancel()
         await self.clear_queue()
-        async with self._runtime._persist_lock:
-            pass
-        delivery = self._runtime._delivery
-        self._runtime.detach()
-        if delivery is not None:
-            await asyncio.gather(delivery, return_exceptions=True)
+        await self._runtime.flush_persistence()
+        await self._runtime.close_delivery()
         if self._worker is not None:
             await asyncio.shield(self._worker)
         if self._runtime.observer is not None:
@@ -278,19 +355,29 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         session_config: SessionConfigFunc[AgentDepsT] | None,
         attachment_config: AttachmentConfigFunc[AgentDepsT] | None,
         permission_policy: PermissionPolicy | None,
+        permission_modes: Sequence[PermissionMode] | None,
         usage_limits: UsageLimits | None,
         tool_presenter: ToolCallPresenter | None,
         mcp_capabilities: schema.McpCapabilities | None,
+        workspace_root: Path | None,
     ) -> None:
         self._server = server
         self.agent_id = agent_id
         self._factory = factory
         self._deps = deps
         self.store = session_store
+        self._workspace_root = workspace_root.resolve(strict=True) if workspace_root else None
+        if self._workspace_root is not None and not self._workspace_root.is_dir():
+            raise ValueError("The workspace root must be a directory")
         self.resolver = model_resolver
         self._session_config = session_config
         self._attachment_config = attachment_config
         self._permission_policy = permission_policy
+        self._permission_modes = (
+            DEFAULT_PERMISSION_MODES
+            if permission_modes is None
+            else validate_permission_modes(permission_modes)
+        )
         self._usage_limits = usage_limits
         self._tool_presenter = tool_presenter
         self.mcp_capabilities = mcp_capabilities or schema.McpCapabilities()
@@ -312,6 +399,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             session_config=self._session_config,
             attachment_config=self._attachment_config,
             permission_policy=self._permission_policy,
+            permission_modes=self._permission_modes,
             usage_limits=self._usage_limits,
             tool_presenter=self._tool_presenter,
         )
@@ -334,12 +422,26 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
         self._server._require_running()
         context = SessionContext(
-            agent_id=self.agent_id, session_id=uuid4().hex, cwd=str(Path(cwd).resolve())
+            agent_id=self.agent_id, session_id=uuid4().hex, cwd=self.workspace_path(cwd)
         )
         await self.store.create(context.session_id, cwd=context.cwd, principal=principal)
         runtime = await self._make_runtime(context)
         await runtime.create(context.session_id, context.cwd)
         return self._remember(runtime)
+
+    def workspace_path(self, cwd: str) -> str:
+        path = Path(cwd)
+        if not path.is_absolute():
+            raise ValueError("Enter an absolute workspace path on the server")
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise ValueError("The workspace directory is unavailable") from error
+        if not resolved.is_dir():
+            raise ValueError("The workspace path must be a directory")
+        if self._workspace_root is not None and not resolved.is_relative_to(self._workspace_root):
+            raise ValueError(f"Choose a workspace under {self._workspace_root}")
+        return str(resolved)
 
     async def get_session(
         self, session_id: str, *, principal: PrincipalT | None = None
@@ -354,14 +456,45 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 raise KeyError(session_id)
             if session_id in self._sessions:
                 return self._sessions[session_id]
+            cwd = self.workspace_path(stored.cwd)
             runtime = await self._make_runtime(
-                SessionContext(agent_id=self.agent_id, session_id=session_id, cwd=stored.cwd)
+                SessionContext(agent_id=self.agent_id, session_id=session_id, cwd=cwd)
             )
-            await runtime.restore(session_id, stored)
+            await runtime.restore(session_id, replace(stored, cwd=cwd))
+            return self._remember(runtime)
+
+    async def fork_session(
+        self, session_id: str, *, cwd: str, principal: PrincipalT | None = None
+    ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
+        self._server._require_running()
+        workspace = self.workspace_path(cwd)
+        async with self._lock:
+            self._server._require_running()
+            stored = await self.store.load(
+                session_id, principal=principal, operation="session/fork"
+            )
+            if stored is None:
+                raise KeyError(session_id)
+            live = self._sessions.get(session_id)
+            snapshot = live._runtime.snapshot() if live is not None else stored
+            new_id = uuid4().hex
+            await self.store.create(new_id, cwd=workspace, principal=principal)
+            try:
+                runtime = await self._make_runtime(
+                    SessionContext(agent_id=self.agent_id, session_id=new_id, cwd=workspace)
+                )
+                await runtime.restore(new_id, replace(snapshot, cwd=workspace), persist=True)
+            except BaseException:
+                if isinstance(self.store, DeletableSessionStore):
+                    try:
+                        await self.store.delete(new_id, principal=principal)
+                    except Exception:
+                        pass
+                raise
             return self._remember(runtime)
 
     async def cancel_session(self, session_id: str) -> None:
-        """Cancel the active turn and pause queued prompts; raise KeyError if unknown."""
+        """Cancel the active turn; raise KeyError if the session is unknown."""
         session = await self.get_session(session_id)
         await session.cancel()
 
@@ -377,8 +510,70 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
 
         return PydanticAIACPAgent(self, principal=principal)
 
+    def active_session(
+        self, session_id: str
+    ) -> Session[PrincipalT, AgentDepsT, OutputDataT] | None:
+        return self._sessions.get(session_id)
+
+    async def delete_session(
+        self,
+        session_id: str,
+        *,
+        owner: Client | None,
+        principal: PrincipalT | None = None,
+    ) -> None:
+        """Close (if loaded) and permanently delete one stored session."""
+        if not isinstance(self.store, DeletableSessionStore):
+            raise acp.RequestError.method_not_found("session/delete")
+        async with self._lock:
+            stored = await self.store.load(
+                session_id, principal=principal, operation="session/delete"
+            )
+            if stored is None:
+                raise KeyError(session_id)
+            session = self._sessions.get(session_id)
+            if session is not None:
+                attached = session.attached_client
+                if attached is not None and attached is not owner:
+                    raise acp.RequestError.invalid_params(
+                        {"reason": "session has another ACP client"}
+                    )
+                await session._close()
+            await self.store.delete(session_id, principal=principal)
+
+    async def set_session_title(
+        self,
+        session_id: str,
+        title: str,
+        *,
+        principal: PrincipalT | None = None,
+    ) -> None:
+        """Persist a client-chosen title for a live or stored session."""
+        async with self._lock:
+            stored = await self.store.load(
+                session_id, principal=principal, operation="session/set_title"
+            )
+            if stored is None:
+                raise KeyError(session_id)
+            session = self._sessions.get(session_id)
+            if session is not None and not session.closed:
+                await session.set_title(title)
+            else:
+                await self.store.save(session_id, replace(stored, title=title))
+
     async def close(self) -> None:
         await asyncio.gather(*(session.close() for session in tuple(self._sessions.values())))
+
+    def options_snapshot(self) -> dict[str, ConfigOptions | None]:
+        return {sid: session.config_options() for sid, session in self._sessions.items()}
+
+    async def push_option_changes(self, before: dict[str, ConfigOptions | None]) -> None:
+        async with self._lock:
+            for sid, session in tuple(self._sessions.items()):
+                await session._runtime.config.push_option_changes(before.get(sid))
+
+    def has_pending_runs(self) -> bool:
+        return any(session.execution_status() != "idle" for session in self._sessions.values())
 
 
 class AcpServer(Generic[PrincipalT]):
@@ -406,9 +601,11 @@ class AcpServer(Generic[PrincipalT]):
         session_config: SessionConfigFunc[AgentDepsT] | None = None,
         attachment_config: AttachmentConfigFunc[AgentDepsT] | None = None,
         permission_policy: PermissionPolicy | None = None,
+        permission_modes: Sequence[PermissionMode] | None = None,
         usage_limits: UsageLimits | None = None,
         tool_presenter: ToolCallPresenter | None = None,
         mcp_capabilities: schema.McpCapabilities | None = None,
+        workspace_root: Path | None = None,
     ) -> RegisteredAgent[PrincipalT, AgentDepsT, OutputDataT]:
         if self._started:
             raise RuntimeError("register agents before starting the server")
@@ -433,9 +630,11 @@ class AcpServer(Generic[PrincipalT]):
             session_config=session_config,
             attachment_config=attachment_config,
             permission_policy=permission_policy,
+            permission_modes=permission_modes,
             usage_limits=usage_limits,
             tool_presenter=tool_presenter,
             mcp_capabilities=mcp_capabilities,
+            workspace_root=workspace_root,
         )
         self._registrations[agent_id] = _RegistrationEntry(
             registration.connection, registration.close, registration._views, registration.store

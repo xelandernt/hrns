@@ -17,7 +17,6 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any
 
 import anyio
 from mcp.server.connection import Connection
@@ -40,8 +39,6 @@ from .core import (
     McpOutcome,
     McpResultOutcome,
 )
-
-__all__ = ["McpServerAdapter", "from_mcp_server"]
 
 _JSON_OBJECT = TypeAdapter(JsonObject)
 
@@ -87,15 +84,15 @@ class _AcpDispatchContext:
     async def send_raw_request(
         self,
         method: str,
-        params: Mapping[str, Any] | None,
+        params: Mapping[str, object] | None,
         opts: CallOptions | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         raise NoBackChannelError(method)
 
     async def notify(
         self,
         method: str,
-        params: Mapping[str, Any] | None,
+        params: Mapping[str, object] | None,
         opts: CallOptions | None = None,
     ) -> None:
         body = dict(params) if params is not None else None
@@ -125,7 +122,7 @@ def progress_token_value(token: ProgressToken) -> str | int:
     return token
 
 
-def _json_object(value: Mapping[str, Any] | None) -> JsonObject | None:
+def _json_object(value: Mapping[str, object] | None) -> JsonObject | None:
     if value is None:
         return None
     return _JSON_OBJECT.validate_python(dict(value))

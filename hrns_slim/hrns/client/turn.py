@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from acp import RequestError
-from acp.schema import TextContentBlock
+from acp.schema import PromptResponse, TextContentBlock
 
 from ..shared.errors import (
     ConnectionLost,
@@ -17,6 +17,7 @@ from ..shared.errors import (
     TransportError,
     describe_rpc_error,
 )
+from .attachments import PromptBlock
 from .constants import MAX_MESSAGE_BYTES
 from .events import ConfigOptionsUpdated, SessionExecutionState, TurnCompleted, TurnStarted
 from .skills import SKILL_META_KEY, SkillMention
@@ -28,7 +29,9 @@ if TYPE_CHECKING:
 _TOTAL_PROMPT_BYTES = MAX_MESSAGE_BYTES
 
 
-def _with_skill_meta(blocks: list[Any], skills: tuple[SkillMention, ...]) -> list[Any]:
+def _with_skill_meta(
+    blocks: list[PromptBlock], skills: tuple[SkillMention, ...]
+) -> list[PromptBlock]:
     """Attach the skill references to the prompt's first text block.
 
     ACP reserves ``_meta`` for exactly this kind of out-of-band payload, and the block
@@ -39,18 +42,11 @@ def _with_skill_meta(blocks: list[Any], skills: tuple[SkillMention, ...]) -> lis
         return blocks
     payload = [mention.to_meta() for mention in skills]
     for index, block in enumerate(blocks):
-        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-        if kind != "text":
+        if block.type != "text":
             continue
-        if isinstance(block, dict):
-            updated = dict(block)
-            meta = dict(updated.get("_meta") or {})
-            meta[SKILL_META_KEY] = payload
-            updated["_meta"] = meta
-        else:
-            meta = dict(block.field_meta or {})
-            meta[SKILL_META_KEY] = payload
-            updated = block.model_copy(update={"field_meta": meta})
+        meta = dict(block.field_meta or {})
+        meta[SKILL_META_KEY] = payload
+        updated = block.model_copy(update={"field_meta": meta})
         return [*blocks[:index], updated, *blocks[index + 1 :]]
     return blocks
 
@@ -63,16 +59,19 @@ class TurnService:
         self._revisions: dict[str, int] = {}
         self._active: dict[str, str | None] = {}
         self._pending: dict[str, int] = {}
+        self._prompt_completed: dict[str, str | None] = {}
 
     def reset(self) -> None:
         self._revisions.clear()
         self._active.clear()
         self._pending.clear()
+        self._prompt_completed.clear()
 
     def forget_session(self, session_id: str) -> None:
         """A restored runtime may restart its revision sequence."""
         self._revisions.pop(session_id, None)
         self._active.pop(session_id, None)
+        self._prompt_completed.pop(session_id, None)
 
     def is_running(self, session_id: str) -> bool:
         if self.server_lifecycle:
@@ -99,22 +98,23 @@ class TurnService:
         previous = self._active.get(session_id)
         self._active[session_id] = turn_id
         if turn_id is not None and turn_id != previous:
+            self._prompt_completed.pop(session_id, None)
             self.client.bus.publish(TurnStarted(session_id=session_id, prompt_text=""))
         elif turn_id is None and previous is not None:
-            outcome = state.get("lastOutcome")
-            usage = state.get("lastUsage")
-            self.client.bus.publish(
-                TurnCompleted(
-                    session_id=session_id,
-                    stop_reason=outcome if isinstance(outcome, str) else "end_turn",
-                    usage=usage if isinstance(usage, dict) else None,
+            completed_turn = self._prompt_completed.pop(session_id, None)
+            if not self._pending.get(session_id) and completed_turn != previous:
+                outcome = state.get("lastOutcome")
+                self.client.bus.publish(
+                    TurnCompleted(
+                        session_id=session_id,
+                        stop_reason=outcome if isinstance(outcome, str) else "end_turn",
+                    )
                 )
-            )
         self.client.bus.publish(
             SessionExecutionState(session_id=session_id, status=str(status), turn_id=turn_id)
         )
 
-    def check_prompt_capabilities(self, blocks: list[Any]) -> None:
+    def check_prompt_capabilities(self, blocks: Sequence[PromptBlock]) -> None:
         """Never send a content kind the agent did not advertise."""
         client = self.client
         capabilities = getattr(
@@ -128,7 +128,7 @@ class TurnService:
             "resource": bool(getattr(capabilities, "embedded_context", False)),
         }
         for block in blocks:
-            kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            kind = block.type
             if kind in allowed and not allowed[kind]:
                 label = "embedded context" if kind == "resource" else kind
                 raise ProtocolError(
@@ -139,24 +139,23 @@ class TurnService:
     async def prompt(
         self,
         session_id: str,
-        prompt: str | list[Any],
+        prompt: str | list[PromptBlock],
         *,
         display_text: str | None = None,
         skills: Sequence[SkillMention] = (),
-    ) -> Any:
+    ) -> PromptResponse:
         client = self.client
         client._pending_interaction_error = None
-        blocks = (
-            prompt if isinstance(prompt, list) else [TextContentBlock(type="text", text=prompt)]
+        blocks: list[PromptBlock] = (
+            list(prompt)
+            if isinstance(prompt, list)
+            else [TextContentBlock(type="text", text=prompt)]
         )
-        blocks = _with_skill_meta(list(blocks), tuple(skills))
+        blocks = _with_skill_meta(blocks, tuple(skills))
         self.check_prompt_capabilities(blocks)
-        payloads: list[Any] = []
-        for block in blocks:
-            try:
-                payloads.append(block.model_dump(mode="json", by_alias=True, exclude_none=True))
-            except AttributeError:
-                payloads.append(block)
+        payloads: list[dict[str, object]] = [
+            block.model_dump(mode="json", by_alias=True, exclude_none=True) for block in blocks
+        ]
         # Match the SDK's wire serialization (ASCII-escaped JSON, compact
         # separators) and include the JSON-RPC envelope so multi-byte text and
         # escaped characters cannot slip past the frame limit.
@@ -227,7 +226,9 @@ class TurnService:
             if response.usage
             else None
         )
-        if not self.server_lifecycle and not self.is_running(session_id):
+        if not self._pending.get(session_id):
+            if self.server_lifecycle and (active_turn := self._active.get(session_id)) is not None:
+                self._prompt_completed[session_id] = active_turn
             client.bus.publish(
                 TurnCompleted(session_id=session_id, stop_reason=response.stop_reason, usage=usage)
             )
@@ -247,7 +248,7 @@ class TurnService:
 
     async def set_config_option(
         self, session_id: str, config_id: str, value: str | bool
-    ) -> tuple[dict[str, Any], ...]:
+    ) -> tuple[dict[str, object], ...]:
         client = self.client
         try:
             response = await client.connection.set_config_option(
