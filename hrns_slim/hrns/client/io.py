@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import subprocess
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -235,16 +236,28 @@ class ClientIo:
         requested = MAX_OUTPUT_BYTES if output_byte_limit is None else max(output_byte_limit, 0)
         limit = min(requested, self.policy.max_output_bytes)
         try:
-            process = await asyncio.create_subprocess_exec(
-                command,
-                *(args or ()),
-                cwd=str(working),
-                env=environment,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-            )
+            if os.name == "nt":
+                process = await asyncio.create_subprocess_exec(
+                    command,
+                    *(args or ()),
+                    cwd=str(working),
+                    env=environment,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
+            else:
+                process = await asyncio.create_subprocess_exec(
+                    command,
+                    *(args or ()),
+                    cwd=str(working),
+                    env=environment,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                )
         except OSError as exc:
             raise RequestError.invalid_params({"command": command, "reason": exc.strerror}) from exc
         terminal = _Terminal(session_id=session_id, process=process, limit=limit)

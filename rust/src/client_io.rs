@@ -330,15 +330,15 @@ impl ClientIo {
             root.join(path)
         };
         let normalized = normalize(&candidate);
-        if !normalized.starts_with(root) {
-            return Err(format!(
-                "{}: outside the session working directory",
-                path.display()
-            ));
-        }
         if let Ok(meta) = std::fs::symlink_metadata(&normalized) {
             let resolved = normalized.canonicalize().map_err(|error| {
-                if meta.file_type().is_symlink() {
+                let inside_root = normalized
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .is_some_and(|parent| parent.starts_with(root));
+                if !inside_root {
+                    format!("{}: outside the session working directory", path.display())
+                } else if meta.file_type().is_symlink() {
                     format!("{}: dangling symlink cannot be written", path.display())
                 } else {
                     reason(path, error)
@@ -354,12 +354,6 @@ impl ClientIo {
             ancestor = ancestor
                 .parent()
                 .ok_or_else(|| format!("{}: invalid path", path.display()))?;
-        }
-        if !ancestor.starts_with(root) {
-            return Err(format!(
-                "{}: outside the session working directory",
-                path.display()
-            ));
         }
         let resolved_ancestor = ancestor
             .canonicalize()
@@ -509,20 +503,22 @@ fn window(content: &str, line: Option<u32>, limit: Option<u32>) -> String {
 
 fn read_only(relative: &Path) -> bool {
     const PROTECTED: [&str; 3] = [".git", ".hrns", ".pydantic-ai-harness"];
-    if relative
-        .components()
-        .any(|component| PROTECTED.contains(&component.as_os_str().to_string_lossy().as_ref()))
-    {
+    if relative.components().any(|component| {
+        let segment = component.as_os_str().to_string_lossy();
+        PROTECTED
+            .iter()
+            .any(|protected| segment.eq_ignore_ascii_case(protected))
+    }) {
         return true;
     }
     let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    name.starts_with(".env")
+    lower.starts_with(".env")
         || lower.starts_with("secrets")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
 }
 
 fn reason(path: &Path, error: std::io::Error) -> String {

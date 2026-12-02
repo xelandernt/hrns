@@ -351,7 +351,7 @@ class SubagentSessionRegistry:
                 if isinstance(part, RetryPromptPart):
                     result_status: schema.ToolCallStatus = "failed"
                     raw_output: object = part.model_response()
-                elif part.tool_call_id in child.denied:
+                elif part.tool_call_id in child.denied or part.outcome != "success":
                     result_status, raw_output = "failed", part.content
                 elif shell_outcome is not None:
                     raw_output = part.content

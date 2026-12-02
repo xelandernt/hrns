@@ -22,6 +22,7 @@ use futures::channel::oneshot;
 use crate::client_io::{ClientIo, ClientIoError};
 use crate::elicitation::{self, ElicitationReply};
 
+use super::rpc::request_error;
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{exit_status, wait_for_terminal_exit, with_client_io, with_client_io_blocking};
 use super::tools::{subagent_stream_update, text_update};
@@ -48,7 +49,7 @@ impl SessionRunner<'_> {
                 )
             }
             Err(error) => {
-                self.send_event(Event::Error(error.message));
+                self.send_event(Event::Error(request_error(&error)));
                 (true, None, None)
             }
         };

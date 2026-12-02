@@ -31,14 +31,25 @@ impl Store {
         client_id: &str,
     ) -> Result<Self, String> {
         let dirs = directories::BaseDirs::new().ok_or("User data directory is unavailable")?;
-        let default_dir = dirs.data_dir().join("hrns/mcp-auth");
+        // Match Python's `platformdirs.user_data_path("hrns") / "mcp-auth"` (local app data with
+        // `<appauthor>/<appname>` on Windows).
+        #[cfg(windows)]
+        let default_dir = dirs
+            .data_local_dir()
+            .join("hrns")
+            .join("hrns")
+            .join("mcp-auth");
+        #[cfg(not(windows))]
+        let default_dir = dirs.data_local_dir().join("hrns").join("mcp-auth");
         let account = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(format!("{url}\n{client_id}")));
         let directory = match (settings.token_store, settings.token_store_path.trim()) {
             (StoreKind::Keyring, _) | (_, "") => default_dir,
             (_, "~") => dirs.home_dir().to_owned(),
-            (_, path) if path.starts_with("~/") => dirs.home_dir().join(&path[2..]),
-            (_, path) => PathBuf::from(path),
+            (_, path) => path
+                .strip_prefix("~/")
+                .or_else(|| path.strip_prefix("~\\"))
+                .map_or_else(|| PathBuf::from(path), |rest| dirs.home_dir().join(rest)),
         }
         .join("native");
         let backend = match settings.token_store {

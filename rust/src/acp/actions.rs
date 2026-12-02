@@ -206,7 +206,7 @@ impl SessionRunner<'_> {
                 let _ = (category, option_id);
                 Ok(options)
             }
-            Err(error) => Err(error.message),
+            Err(error) => Err(request_error(&error)),
         };
         let event = match (model_change, result) {
             (Some(change), result) => Event::ModelSelected { change, result },
@@ -234,7 +234,7 @@ impl SessionRunner<'_> {
                     items: page.sessions,
                     cursor: page.next_cursor,
                 })
-                .map_err(|error| error.message)
+                .map_err(|error| request_error(&error))
         };
         self.send_event(Event::Sessions { request_id, result });
     }
@@ -293,7 +293,7 @@ impl SessionRunner<'_> {
                 .await
             {
                 Ok(_) => Event::SessionClosed(id),
-                Err(error) => Event::Error(error.message),
+                Err(error) => Event::Error(request_error(&error)),
             }
         };
         self.send_event(event);
@@ -426,7 +426,7 @@ impl SessionRunner<'_> {
                     .block_task()
                     .await
                     .map(|reply| reply.providers)
-                    .map_err(|error| error.message);
+                    .map_err(|error| request_error(&error));
                 self.send_event(Event::ProviderRoutes(result));
             }
             Action::SetProviderRoute(request) => {
@@ -438,7 +438,7 @@ impl SessionRunner<'_> {
                     .await
                 {
                     Ok(_) => Event::CommandStatus("Provider route updated".into()),
-                    Err(error) => Event::Error(error.message),
+                    Err(error) => Event::Error(request_error(&error)),
                 };
                 self.send_event(event);
             }
@@ -451,7 +451,7 @@ impl SessionRunner<'_> {
                     .await
                 {
                     Ok(_) => Event::CommandStatus("Provider route disabled".into()),
-                    Err(error) => Event::Error(error.message),
+                    Err(error) => Event::Error(request_error(&error)),
                 };
                 self.send_event(event);
             }
