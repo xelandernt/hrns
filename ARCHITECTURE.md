@@ -161,7 +161,9 @@ compatible wheel from the release matrix. The `headless` extra owns the Python
 ACP and MCP stack for `hrns run`, and the `server` extra owns the Python runtime.
 The publish workflow sets the pin in the slim metadata after `just check` and
 verifies the resulting wheels and source
-distributions. The development workspace resolves the local Rust crate.
+distributions. The Apple Silicon wheel uses GitHub's `macos-latest` runner;
+the Intel wheel still builds on `macos-15-intel`. The development workspace
+resolves the local Rust crate.
 See [the release guide](docs/tui/browser-and-releases.md#artifacts--install-extras).
 
 The release also ships `@xelandernt/hrns-tui` as compiled ES modules with
