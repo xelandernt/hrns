@@ -15,6 +15,15 @@ repository's unprefixed version tags, with a `0.0.1` fallback when Git is unavai
 The uv workspace resolves the local slim package during development;
 `just build` builds both distributions for one release.
 
+PyPI publishing requires the Python distributions and the Linux x86-64,
+macOS Intel, and Windows x86-64 native wheels. The macOS ARM64 build runs in
+parallel but is optional if GitHub Actions does not assign a runner within
+five minutes of creating the job. A build that starts in time must succeed.
+A late ARM64 job can remain queued after PyPI publication; if it starts later,
+it exits without building. Releases that omit this wheel cannot satisfy the
+pinned native dependency for `hrns` or `hrns-slim[client]` in a native ARM64
+Python environment on macOS.
+
 ## CLI
 
 All command-line entry points are built with [Cyclopts](https://cyclopts.readthedocs.io/).

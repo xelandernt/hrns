@@ -70,8 +70,6 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             manylinux: "2_17"
-          - os: macos-latest
-            target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: windows-latest
@@ -99,6 +97,100 @@ jobs:
           name: wheel-${{ matrix.target }}
           path: rust/dist/*.whl
           if-no-files-found: error
+
+  rust-wheel-macos-arm64:
+    runs-on: macos-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - &arm64-queue-check
+        name: Check the ARM64 runner queue
+        id: arm64
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const queueLimit = 5 * 60 * 1000;
+            const lookupDeadline = Date.now() + 60 * 1000;
+            const jobName = 'rust-wheel-macos-arm64';
+            const runner = process.env.GITHUB_JOB === jobName;
+            const params = {
+              ...context.repo,
+              run_id: context.runId,
+              attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT),
+              per_page: 100,
+            };
+
+            while (true) {
+              const now = Date.now();
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, params);
+              const job = jobs.find(({ name }) => name === jobName);
+              if (!job) {
+                if (now >= lookupDeadline) {
+                  throw new Error('ARM64 job not found in this attempt. If retrying, re-run all jobs.');
+                }
+              } else {
+                const queuedAt = Date.parse(job.created_at);
+                if (!Number.isFinite(queuedAt)) throw new Error('Missing ARM64 job creation time');
+                const deadline = queuedAt + queueLimit;
+                const pickedUp = ['in_progress', 'completed'].includes(job.status);
+                // GitHub can report started_at even while the job is queued.
+                const startedAt = pickedUp ? Date.parse(job.started_at) : NaN;
+                if (pickedUp && !Number.isFinite(startedAt)) {
+                  throw new Error('Missing ARM64 job start time');
+                }
+                if (startedAt >= deadline || (!runner && !pickedUp && now >= deadline)) {
+                  core.warning('Skipping the macOS ARM64 wheel: no runner picked up the job within 5 minutes.');
+                  core.setOutput('include', 'false');
+                  return;
+                }
+                if (!runner && job.status === 'completed' && job.conclusion !== 'success') {
+                  throw new Error(`The ARM64 wheel job concluded with ${job.conclusion}`);
+                }
+                if ((runner && pickedUp) || job.status === 'completed') {
+                  core.setOutput('include', 'true');
+                  return;
+                }
+                if (runner && now >= lookupDeadline) throw new Error('ARM64 job start not visible in the API');
+              }
+              await new Promise(resolve => setTimeout(resolve, 10_000));
+            }
+      - uses: actions/checkout@v7
+        if: steps.arm64.outputs.include == 'true'
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+      - name: Match the crate version to the tag
+        if: steps.arm64.outputs.include == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python scripts/release_rust_version.py "$RELEASE_TAG"
+      - uses: PyO3/maturin-action@v1
+        if: steps.arm64.outputs.include == 'true'
+        with:
+          command: build
+          args: --release --out dist
+          working-directory: rust
+          target: aarch64-apple-darwin
+      - uses: actions/upload-artifact@v7
+        if: steps.arm64.outputs.include == 'true'
+        with:
+          name: optional-wheel-aarch64-apple-darwin
+          path: rust/dist/*.whl
+          if-no-files-found: error
+
+  wait-for-macos-arm64:
+    # Don't consume a runner while the required distributions are still building.
+    needs: [build, rust-wheels]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      include: ${{ steps.arm64.outputs.include }}
+    steps:
+      - *arm64-queue-check
 
   web-bundle:
     runs-on: ubuntu-latest
@@ -175,7 +267,7 @@ jobs:
           npm publish ./*.tgz --tag "$tag"
 
   publish:
-    needs: [build, rust-wheels]
+    needs: [build, rust-wheels, wait-for-macos-arm64]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -193,6 +285,11 @@ jobs:
           pattern: wheel-*
           path: dist/
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        if: needs.wait-for-macos-arm64.outputs.include == 'true'
+        with:
+          name: optional-wheel-aarch64-apple-darwin
+          path: dist/
       - name: Check that every artifact reports the same version
         run: |
           set -euo pipefail
