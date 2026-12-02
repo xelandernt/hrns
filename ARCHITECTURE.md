@@ -510,7 +510,12 @@ the current workspace.
 or `local` and an optional workspace. The browser accepts a WebSocket URL.
 WebSocket connections use TLS outside loopback. Native startup bearer
 credentials stay scoped to the startup endpoint. Switching creates a session
-and clears local prompts queued for the previous session.
+and clears local prompts queued for the previous session. Native `wss://`
+connections support HTTP CONNECT proxies selected from `HTTPS_PROXY`,
+`HTTP_PROXY`, then `ALL_PROXY`, preferring the lowercase variant of each.
+`NO_PROXY`/`no_proxy` and loopback endpoints bypass the proxy. Proxy URL
+credentials are sent as Basic authentication on the plaintext HTTP connection
+to the proxy. The ACP bearer token is sent only inside endpoint TLS.
 
 `/agents`, `/sessions`, and Ctrl+G open the full-screen Agents view. The view
 shows a session list and details for the selection. Escape or Ctrl+G returns to

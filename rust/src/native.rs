@@ -1,4 +1,5 @@
 mod quit;
+mod websocket;
 
 use std::env;
 use std::io::{self, stdout};
@@ -887,8 +888,7 @@ async fn connect_websocket(
         .into_client_request()
         .map_err(|_| "Invalid ACP endpoint")?;
     let uri = request.uri();
-    let loopback = matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if uri.scheme_str() != Some("wss") && !loopback {
+    if uri.scheme_str() != Some("wss") && !uri.host().is_some_and(websocket::is_loopback) {
         return Err("Use wss:// for remote ACP connections".into());
     }
     if let Some(token) = token {
@@ -900,18 +900,9 @@ async fn connect_websocket(
     }
     // Match the Harness WebSocket bridge's message limit even for unfragmented frames.
     let config = WebSocketConfig::default().max_frame_size(Some(64 * 1024 * 1024));
-    let (ws, _) = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio_tungstenite::connect_async_with_config(request, Some(config), false),
-    )
-    .await
-    .map_err(|_| "Timed out connecting to the ACP endpoint")?
-    .map_err(|error| match error {
-        tokio_tungstenite::tungstenite::Error::Http(response) => {
-            format!("WebSocket upgrade rejected ({})", response.status())
-        }
-        _ => "Could not open the ACP WebSocket".into(),
-    })?;
+    let ws = tokio::time::timeout(Duration::from_secs(15), websocket::open(request, config))
+        .await
+        .map_err(|_| "Timed out connecting to the ACP endpoint")??;
     let (transport, bridge) = Channel::duplex();
     let (wire, session) = futures::join!(
         socket::pump(ws, bridge, |text| Message::Text(text.into()), message_text),

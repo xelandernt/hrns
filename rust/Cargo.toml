@@ -31,6 +31,10 @@ web-time = "1"
 agent-client-protocol = { version = "=5.4.0", features = ["process", "stdio", "unstable_mcp_over_acp"] }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+ipnet = "2"
 open = "5"
 crossterm = { version = "0.29", features = ["osc52"] }
 ignore = "0.4"
