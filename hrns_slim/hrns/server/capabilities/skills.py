@@ -29,13 +29,14 @@ from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, Capability, CombinedCapability
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Skills as _HarnessSkills
 from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition
 from pydantic_ai_skills import Skill, SkillsCapability, SkillScriptExecutor
 from pydantic_ai_skills.packages import SkillPackage, index_libraries
 
 from hrns.shared.config.settings import SkillsSettings
+
+from .._workspace import host_workspace_backend
 
 __all__ = ["SkillInfo", "Skills", "bind_invoked_skills", "find_skills"]
 
@@ -213,7 +214,7 @@ class Skills(SkillsCapability[AgentDepsT]):
         """
         if self._catalog is None:
             if self.libraries:
-                self._catalog = await self._loader().load(LocalWorkspaceBackend(self.cwd))
+                self._catalog = await self._loader().load(host_workspace_backend(self.cwd))
             else:
                 self._catalog = SkillCatalog(skills=(), skipped=())
         return self._catalog
@@ -316,7 +317,7 @@ class Skills(SkillsCapability[AgentDepsT]):
         """
         if not libraries:
             return None
-        workspace = LocalWorkspaceBackend(self.cwd)
+        workspace = host_workspace_backend(self.cwd)
         if self.include is not None:
             return _HarnessSkills(
                 libraries,

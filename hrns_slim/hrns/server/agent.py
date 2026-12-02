@@ -6,16 +6,16 @@ import os
 from pathlib import Path
 
 from pydantic_ai import Agent, DeferredToolRequests
-from pydantic_ai.capabilities import LocalWorkspace, RetryOnModelErrors
+from pydantic_ai.capabilities import RetryOnModelErrors
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
 
 from hrns.server.capabilities import AskUser, Coder, Compaction, Plan, Skills, SubAgents
 from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings
 
+from ._workspace import host_workspace, host_workspace_backend
 from .approvals import require_approval
 
 __all__ = ["build_agent"]
@@ -65,7 +65,7 @@ def build_agent(
     resolved_subagents = SubAgents.from_settings(
         subagents or SubAgentsSettings(), cwd=cwd, approval=approval
     )
-    workspace = LocalWorkspace[None](cwd)
+    workspace = host_workspace(cwd)
     return Agent[None, str | DeferredToolRequests](
         selected,
         deps_type=type(None),
@@ -80,7 +80,9 @@ def build_agent(
             # result before Coder's truncation. An explicit workspace keeps
             # the dedicated result readers available alongside read_file.
             ToolOutputLimits(
-                store=WorkspaceOverflowStore(workspace=LocalWorkspaceBackend(workspace.working_dir))
+                store=WorkspaceOverflowStore(
+                    workspace=host_workspace_backend(workspace.working_dir)
+                )
             ),
             Compaction(),
             Plan(),

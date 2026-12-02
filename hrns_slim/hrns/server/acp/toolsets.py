@@ -16,9 +16,10 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness.file_system import FileSystem, FileSystemToolset
 
+from .._workspace import host_workspace_backend
 from .session import AcpSession
 
 
@@ -36,7 +37,9 @@ class _FallbackFileWriter(_WorkspaceFileWriter):
         self._toolset = toolset
 
     async def write_file(self, path: str, content: str, *, workspace: Workspace) -> str:
-        target = workspace if workspace.attached else LocalWorkspaceBackend(self._cwd)
+        target: WorkspaceBackend = (
+            workspace if workspace.attached else host_workspace_backend(self._cwd)
+        )
         return await self._toolset.write_file(path, content, workspace=target)
 
 
