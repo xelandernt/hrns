@@ -139,7 +139,9 @@ pub enum Action {
         id: String,
         title: String,
     },
-    ForkSession,
+    ForkSession {
+        cursor_id: Option<String>,
+    },
     AskBtw {
         request_id: u64,
         question: String,
@@ -345,6 +347,21 @@ pub enum PlanUpdateEvent {
     Removed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorAnchorKind {
+    BeforeUserMessage,
+    AfterAgentMessage,
+    AfterToolCall,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorEvent {
+    pub cursor_id: String,
+    pub anchor: Option<CursorAnchorKind>,
+    pub forkable: Option<bool>,
+}
+
 pub enum Event {
     Ready {
         session: String,
@@ -428,6 +445,7 @@ pub enum Event {
         execution: Option<ExecutionState>,
     },
     SessionForkFailed(String),
+    Cursor(CursorEvent),
     BtwChunk {
         request_id: u64,
         text: String,

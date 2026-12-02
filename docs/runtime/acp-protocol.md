@@ -16,8 +16,8 @@ adapter. It targets ACP 1.x (protocol version 1) and powers both
 | `initialize` | Supported | Negotiates protocol version and advertises agent/session/MCP capabilities |
 | `authenticate` | Conditional | Supported on local runtime with provider login; refused otherwise |
 | `session/new` | Supported | Creates a session, runs `factory` and `session_config`, returns `configOptions` and `_meta` catalogs |
-| `session/load` | Supported | Reuses live session or restores from `SessionStore`, replays transcript and active-turn updates |
-| `session/fork` | Supported | Clones committed state into a new session ID |
+| `session/load` | Supported | Reuses live session or restores from `SessionStore`, replays transcript, active-turn updates, and cursors |
+| `session/fork` | Supported | Clones whole session (including completed in-flight steps) or slices before an announced forkable `cursorId` |
 | `session/list` | Conditional | Advertised when `session_store` implements [`ListableSessionStore`][hrns.server.acp.store.ListableSessionStore] |
 | `session/delete` | Conditional | Advertised when `session_store` implements [`DeletableSessionStore`][hrns.server.acp.store.DeletableSessionStore] |
 | `session/close` | Supported | Cancels active work, clears queue, flushes persistence, releases live session |
@@ -47,8 +47,9 @@ When a [`ModelResolver`](models-and-providers.md) is registered:
 ## Built-in & capability slash commands
 
 - Every `hrns.server.acp` session advertises `/btw <question>` via `available_commands_update`
-  (unless overridden). `/btw` runs a one-shot, tool-free answer against committed history without
-  recording the question or reply in persisted history.
+  (unless overridden). `/btw` runs a one-shot, tool-free answer against the session's history
+  (including completed in-flight steps when invoked via `session/fork`) without recording the
+  question or reply in persisted history.
 - Capabilities implementing [`SupportsSlashCommands`][hrns.server.capabilities.commands.SupportsSlashCommands]
   (or using [`SlashCommands`](capabilities.md#slashcommands) and [`Compaction`](capabilities.md#compaction))
   automatically advertise their commands via `available_commands_update`.

@@ -20,7 +20,7 @@ use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
     LoadSessionRequest, McpServer, NewSessionRequest, NoticeCapabilities, PlanCapabilities,
     PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption,
-    SessionConfigOptionsCapabilities, SessionId, SubagentCapabilities,
+    SessionConfigOptionsCapabilities, SessionCursorsCapabilities, SessionId, SubagentCapabilities,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -43,11 +43,11 @@ pub use rpc::request_error;
 pub use tools::{ToolDisplay, status_label};
 pub use types::{
     Action, Actions, AgentCommand, AuthChoice, ClientIoMode, CompactionEvent, CompactionPhase,
-    ConnectTarget, Connection, Event, Events, ExecutionState, ExecutionStatus, ModelChange,
-    NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent,
-    ProviderEdit, ProviderInfo, Services, SessionActivity, SessionConnection, SessionPage,
-    SessionTarget, SubagentEvent, SubagentPhase, SubagentStreamEvent, TerminalAuthRequest,
-    session_activity,
+    ConnectTarget, Connection, CursorAnchorKind, CursorEvent, Event, Events, ExecutionState,
+    ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest,
+    PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo, Services, SessionActivity,
+    SessionConnection, SessionPage, SessionTarget, SubagentEvent, SubagentPhase,
+    SubagentStreamEvent, TerminalAuthRequest, session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -590,6 +590,7 @@ async fn initialize_connection(
             ClientSessionCapabilities::new()
                 .compaction(CompactionCapabilities::new())
                 .notices(NoticeCapabilities::new())
+                .cursors(SessionCursorsCapabilities::new())
                 .config_options(
                     SessionConfigOptionsCapabilities::new()
                         .boolean(BooleanConfigOptionCapabilities::new()),

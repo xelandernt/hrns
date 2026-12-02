@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol, TypeAlias, TypeVar
 
 from acp import schema
@@ -14,8 +14,10 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     FinishReason,
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     RetryPromptPart,
+    ToolCallPart,
     ToolReturnPart,
     UserContent,
 )
@@ -28,7 +30,8 @@ from . import updates
 from .content import PromptContentBlock
 from .presentation import ToolCallContent
 from .serialize import bounded_shell_output
-from .session import SessionUpdate
+from .session import SessionUpdate, StoredCursor
+from .store import StoredSession
 
 _MODEL_CONFIG_ID = "model"
 _PERMISSIONS_CONFIG_ID = "permissions"
@@ -109,6 +112,131 @@ _USAGE_LIMIT_NAME = re.compile(rf"\b({'|'.join(_USAGE_LIMIT_STOP_REASONS)})\b")
 def _usage_limit_stop_reason(exc: UsageLimitExceeded) -> schema.StopReason:
     match = _USAGE_LIMIT_NAME.search(str(exc))
     return _USAGE_LIMIT_STOP_REASONS[match.group(1)] if match else "max_turn_requests"
+
+
+def _detach_message(message: ModelMessage) -> ModelMessage:
+    """Return a shallow copy of ``message`` isolated from in-flight field/part mutations."""
+    if isinstance(message, ModelRequest):
+        return replace(message, parts=list(message.parts))
+    return replace(message, parts=list(message.parts))
+
+
+def _trim_incomplete_tail(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Trim an in-flight history back to the last provider-valid completed boundary.
+
+    A fork taken mid-turn sees the current turn's user prompt plus every completed
+    model step and tool-return round so far, while dropping any trailing unfinished
+    step: a non-complete ``ModelResponse``, a ``ModelResponse`` with unanswered
+    ``ToolCallPart``s (and any partial tool-return ``ModelRequest`` after it), or a
+    trailing interrupted/empty ``ModelRequest``. Returned messages are detached copies
+    so subsequent in-place mutations by the parent run cannot affect the fork.
+    """
+    trimmed = list(messages)
+    while trimmed:
+        last = trimmed[-1]
+        if isinstance(last, ModelRequest):
+            if last.state != "complete" or not last.parts:
+                trimmed.pop()
+                continue
+        elif last.state != "complete":
+            trimmed.pop()
+            continue
+
+        # Walk the current prefix to check whether any ModelResponse still has an
+        # unanswered or shadowed ToolCallPart (matching pydantic_ai's call-pairing rules).
+        open_calls: dict[str, list[int]] = {}
+        cut_at: int | None = None
+        for index, message in enumerate(trimmed):
+            if isinstance(message, ModelResponse):
+                for part in message.parts:
+                    if not isinstance(part, ToolCallPart):
+                        continue
+                    pending = open_calls.get(part.tool_call_id)
+                    if pending and pending[-1] != index:
+                        # A later response reusing an open tool_call_id shadows the earlier call.
+                        earlier = pending[0]
+                        cut_at = earlier if cut_at is None else min(cut_at, earlier)
+                        pending.clear()
+                    open_calls.setdefault(part.tool_call_id, []).append(index)
+            else:
+                for part in message.parts:
+                    if isinstance(part, ToolReturnPart) or (
+                        isinstance(part, RetryPromptPart) and part.tool_name is not None
+                    ):
+                        pending = open_calls.get(part.tool_call_id)
+                        if pending:
+                            pending.pop(0)
+                            if not pending:
+                                del open_calls[part.tool_call_id]
+
+        for indices in open_calls.values():
+            earlier = indices[0]
+            cut_at = earlier if cut_at is None else min(cut_at, earlier)
+
+        if cut_at is None:
+            return [_detach_message(message) for message in trimmed]
+
+        trimmed = trimmed[:cut_at]
+
+    return []
+
+
+def _slice_stored_session_at_cursor(
+    stored: StoredSession,
+    cursor_id: str,
+    *,
+    messages: Sequence[ModelMessage] | None = None,
+    updates_log: Sequence[SessionUpdate] | None = None,
+    subagent_updates: dict[str, list[SessionUpdate]] | None = None,
+    cursors: Sequence[StoredCursor] | None = None,
+) -> StoredSession:
+    """Slice ``stored`` (or overlaid live state) strictly before ``cursor_id``.
+
+    Preserves chronological cursor order so a fork at an ``after agent_message``
+    cursor never inherits a subsequent turn's ``before user_message`` cursor even
+    when both share the same ``(history_len, transcript_len)``.
+    Raises ``ValueError`` when ``cursor_id`` is unknown or not forkable.
+    """
+    source_cursors = stored.cursors if cursors is None else cursors
+    cursor_match = next(
+        ((idx, item) for idx, item in enumerate(source_cursors) if item.cursor_id == cursor_id),
+        None,
+    )
+    if cursor_match is None or not cursor_match[1].forkable:
+        raise ValueError(f"unknown or non-forkable cursor_id: {cursor_id}")
+    cursor_index, cursor = cursor_match
+
+    source_messages = stored.messages if messages is None else messages
+    source_updates = stored.updates if updates_log is None else updates_log
+    source_subagents = stored.subagent_updates if subagent_updates is None else subagent_updates
+
+    history_slice = _trim_incomplete_tail(source_messages[: cursor.history_len])
+    transcript_slice = list(source_updates[: cursor.transcript_len])
+    referenced_children: set[str] = set()
+    for update in transcript_slice:
+        if isinstance(update, schema.SessionUpdateSubagentUpdate):
+            referenced_children.add(update.session_id)
+        elif isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
+            for item in update.content or ():
+                if isinstance(item, schema.ToolCallContentSession):
+                    referenced_children.add(item.session_id)
+    sliced_subagents = {
+        child_id: list(items)
+        for child_id, items in source_subagents.items()
+        if child_id in referenced_children
+    }
+    kept_cursors = [
+        item
+        for item in source_cursors[:cursor_index]
+        if item.transcript_len <= cursor.transcript_len and item.history_len <= len(history_slice)
+    ]
+    return replace(
+        stored,
+        messages=history_slice,
+        updates=transcript_slice,
+        subagent_updates=sliced_subagents,
+        cursors=kept_cursors,
+    )
 
 
 def _committable_history(messages: list[ModelMessage], ran_calls: set[str]) -> list[ModelMessage]:
@@ -277,6 +405,12 @@ class _TurnState:
         default_factory=dict[str, list[SessionUpdate]]
     )
     tool_call_subagents: dict[str, str] = field(default_factory=dict[str, str])
+    cursors: list[StoredCursor] = field(default_factory=list[StoredCursor])
+    current_agent_message_id: str | None = None
+    last_agent_message_id: str | None = None
+    current_thought_message_id: str | None = None
+    last_completed_tool_call_id: str | None = None
+    emitted_step_tool_cursors: set[str] = field(default_factory=set[str])
 
 
 @dataclass(frozen=True, kw_only=True)

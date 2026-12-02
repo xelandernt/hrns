@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from decimal import Decimal
 from typing import TYPE_CHECKING, Generic
+from uuid import uuid4
 
 from acp import schema
 from pydantic_ai.messages import (
@@ -97,11 +98,22 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         )
 
     async def emit_text(self, turn: _TurnState, text: str, *, thought: bool) -> None:
+        if thought:
+            turn.current_agent_message_id = None
+            if turn.current_thought_message_id is None:
+                turn.current_thought_message_id = f"msg_{uuid4().hex}"
+            message_id = turn.current_thought_message_id
+        else:
+            turn.current_thought_message_id = None
+            if turn.current_agent_message_id is None:
+                turn.current_agent_message_id = f"msg_{uuid4().hex}"
+            message_id = turn.current_agent_message_id
+            turn.last_agent_message_id = message_id
         for chunk in chunk_text(text):
             update = (
-                updates.update_agent_thought_text(chunk)
+                updates.update_agent_thought_text(chunk, message_id=message_id)
                 if thought
-                else updates.update_agent_message_text(chunk)
+                else updates.update_agent_message_text(chunk, message_id=message_id)
             )
             await self._runtime.send_update(turn, update)
 
@@ -304,6 +316,7 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                     ),
                 ),
             )
+            await self._runtime.invalidate_cursors(turn)
             await self.emit_context_usage_estimate(
                 state, used_tokens=event.tokens_after, spent=spent
             )
@@ -371,6 +384,8 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
             elif isinstance(delta, ThinkingPartDelta) and delta.content_delta:
                 await self.emit_text(turn, delta.content_delta, thought=True)
         elif isinstance(event, FunctionToolCallEvent):
+            turn.current_agent_message_id = None
+            turn.current_thought_message_id = None
             call = event.part
             if call.tool_call_id in turn.started:
                 return
@@ -411,6 +426,7 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
             if child_id is not None and content is None:
                 content = [updates.tool_session_content(child_id)]
             turn.resulted.add(part.tool_call_id)
+            turn.last_completed_tool_call_id = part.tool_call_id
             await self._runtime.send_update(
                 turn,
                 updates.update_tool_call(

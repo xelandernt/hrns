@@ -30,6 +30,7 @@ from .content import PromptContentBlock
 from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_permission_modes
 from .presentation import ToolCallPresenter
 from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt
+from .runtime_types import _slice_stored_session_at_cursor
 from .session import AttachmentConfigFunc, McpServers, SessionConfigFunc, SessionContext
 from .store import DeletableSessionStore, InMemorySessionStore, SessionStore
 
@@ -491,9 +492,20 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             return self._remember(runtime)
 
     async def fork_session(
-        self, session_id: str, *, cwd: str, principal: PrincipalT | None = None
+        self,
+        session_id: str,
+        *,
+        cwd: str,
+        cursor_id: str | None = None,
+        principal: PrincipalT | None = None,
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
-        """Create a new session seeded with a snapshot of ``session_id``'s committed state."""
+        """Create a new session seeded with a snapshot of ``session_id``'s state.
+
+        When ``cursor_id`` is ``None``, forks the whole session (including completed
+        provider-valid steps from any in-flight turn). When ``cursor_id`` is given,
+        slices the session strictly before that announced forkable cursor and raises
+        ``ValueError`` if the cursor is unknown or not forkable.
+        """
         self._server._require_running()
         workspace = self.workspace_path(cwd)
         async with self._lock:
@@ -504,7 +516,12 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             if stored is None:
                 raise KeyError(session_id)
             live = self._sessions.get(session_id)
-            snapshot = live._runtime.snapshot() if live is not None else stored
+            if live is not None:
+                snapshot = live._runtime.fork_snapshot(cursor_id=cursor_id)
+            elif cursor_id is not None:
+                snapshot = _slice_stored_session_at_cursor(stored, cursor_id)
+            else:
+                snapshot = stored
             new_id = uuid4().hex
             await self.store.create(new_id, cwd=workspace, principal=principal)
             try:

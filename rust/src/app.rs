@@ -355,6 +355,12 @@ impl UsageState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CursorState {
+    anchor: crate::acp::CursorAnchorKind,
+    forkable: bool,
+}
+
 pub struct App {
     destination: String,
     workspace: Option<PathBuf>,
@@ -379,6 +385,10 @@ pub struct App {
     prompted: bool,
     preparing_switch: bool,
     forking: bool,
+    fork_trim_entries: Option<usize>,
+    committed_entries: usize,
+    cursors: HashMap<String, CursorState>,
+    last_turn_cursor: Option<String>,
     ending_current_session: bool,
     approval_scope: Option<String>,
     draft: Composer,
@@ -460,6 +470,10 @@ impl App {
             prompted: false,
             preparing_switch: false,
             forking: false,
+            fork_trim_entries: None,
+            committed_entries: 0,
+            cursors: HashMap::new(),
+            last_turn_cursor: None,
             ending_current_session: false,
             approval_scope: None,
             draft: Composer::default(),

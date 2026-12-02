@@ -35,20 +35,77 @@ ContentBlock = (
 )
 
 
+CursorAnchor = schema.CursorAnchor1 | schema.CursorAnchor2 | schema.CursorAnchor5
+
+
 def text_block(text: str) -> schema.TextContentBlock:
     return schema.TextContentBlock(type="text", text=text)
 
 
-def update_user_message(content: ContentBlock) -> schema.UserMessageChunk:
-    return schema.UserMessageChunk(session_update="user_message_chunk", content=content)
+def update_user_message(
+    content: ContentBlock, *, message_id: str | None = None
+) -> schema.UserMessageChunk:
+    return schema.UserMessageChunk(
+        session_update="user_message_chunk", content=content, message_id=message_id
+    )
 
 
-def update_agent_message_text(text: str) -> schema.AgentMessageChunk:
-    return schema.AgentMessageChunk(session_update="agent_message_chunk", content=text_block(text))
+def update_agent_message_text(
+    text: str, *, message_id: str | None = None
+) -> schema.AgentMessageChunk:
+    return schema.AgentMessageChunk(
+        session_update="agent_message_chunk", content=text_block(text), message_id=message_id
+    )
 
 
-def update_agent_thought_text(text: str) -> schema.AgentThoughtChunk:
-    return schema.AgentThoughtChunk(session_update="agent_thought_chunk", content=text_block(text))
+def update_agent_thought_text(
+    text: str, *, message_id: str | None = None
+) -> schema.AgentThoughtChunk:
+    return schema.AgentThoughtChunk(
+        session_update="agent_thought_chunk", content=text_block(text), message_id=message_id
+    )
+
+
+def cursor_anchor_user_message(
+    message_id: str, position: Literal["before", "after"]
+) -> schema.CursorAnchor1:
+    return schema.CursorAnchor1(type="user_message", message_id=message_id, position=position)
+
+
+def cursor_anchor_agent_message(
+    message_id: str, position: Literal["before", "after"]
+) -> schema.CursorAnchor2:
+    return schema.CursorAnchor2(type="agent_message", message_id=message_id, position=position)
+
+
+def cursor_anchor_tool_call(
+    tool_call_id: str, position: Literal["before", "after"]
+) -> schema.CursorAnchor5:
+    return schema.CursorAnchor5(type="tool_call", tool_call_id=tool_call_id, position=position)
+
+
+def update_cursor(
+    cursor_id: str,
+    *,
+    anchor: CursorAnchor | None = None,
+    forkable: bool | None = True,
+) -> schema.SessionUpdateCursorUpdate:
+    # Emit an empty ``CursorCapabilities()`` object (``{}`` on the wire) when
+    # ``forkable=False`` so capabilities are explicitly cleared even under
+    # ``exclude_none=True`` JSON-RPC serialization.
+    capabilities: schema.CursorCapabilities | None
+    if forkable is True:
+        capabilities = schema.CursorCapabilities(fork=schema.CursorForkCapabilities())
+    elif forkable is False:
+        capabilities = schema.CursorCapabilities()
+    else:
+        capabilities = None
+    return schema.SessionUpdateCursorUpdate(
+        session_update="cursor_update",
+        cursor_id=cursor_id,
+        anchor=anchor,
+        capabilities=capabilities,
+    )
 
 
 def update_notice(

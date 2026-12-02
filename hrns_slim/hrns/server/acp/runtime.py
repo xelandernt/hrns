@@ -90,7 +90,9 @@ from .runtime_types import (
     _committable_history,
     _finish_reason_to_stop_reason,
     _last_response,
+    _slice_stored_session_at_cursor,
     _to_acp_usage,
+    _trim_incomplete_tail,
     _TurnCancelled,
     _TurnState,
     _usage_limit_stop_reason,
@@ -104,6 +106,7 @@ from .session import (
     SessionContext,
     SessionState,
     SessionUpdate,
+    StoredCursor,
 )
 from .store import (
     SessionPersistence,
@@ -152,6 +155,9 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         self.take_steering: Callable[[], tuple[SteeringPrompt, ...]] = lambda: ()
         self.live_updates: list[SessionUpdate] = []
         self.live_subagent_updates: dict[str, list[SessionUpdate]] = {}
+        self.live_cursors: list[StoredCursor] = []
+        self._live_history: list[ModelMessage] | None = None
+        self._live_history_fallback: list[ModelMessage] | None = None
         self._active_subagents: SubagentSessionRegistry | None = None
         self.interactions = Interactions()
         self.prompt_origin: Client | None = None
@@ -261,6 +267,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             subagent_updates={
                 child_id: list(items) for child_id, items in stored.subagent_updates.items()
             },
+            cursors=list(stored.cursors),
             model=stored.model,
             setting_selections=dict(stored.setting_selections),
             permission_mode=stored.permission_mode,
@@ -287,6 +294,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             subagent_updates={
                 child_id: list(items) for child_id, items in state.subagent_updates.items()
             },
+            cursors=list(state.cursors),
             model=state.model,
             setting_selections=dict(state.setting_selections),
             permission_mode=state.permission_mode,
@@ -299,6 +307,109 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
     def snapshot(self) -> StoredSession:
         """Return a detached copy of this session's committed state."""
         return self._snapshot(self.state)
+
+    def _clear_live_history(self) -> None:
+        self._live_history = None
+        self._live_history_fallback = None
+        self.live_cursors = []
+
+    def _live_turn_messages(self) -> list[ModelMessage] | None:
+        """Return the active turn's live message buffer, or ``None`` when idle.
+
+        ``capture_run_messages()`` starts as an empty list until the run records its
+        first message; while it is empty, fall back to ``_live_history_fallback``
+        (which holds the prompt or previous deferred-pause history).
+        """
+        if self._live_history:
+            return self._live_history
+        return self._live_history_fallback
+
+    async def _emit_cursor(
+        self,
+        turn: _TurnState,
+        *,
+        anchor: updates.CursorAnchor,
+        history_len: int,
+        transcript_len: int,
+        forkable: bool = True,
+    ) -> StoredCursor:
+        cursor = StoredCursor(
+            cursor_id=f"cur_{uuid4().hex}",
+            anchor=anchor,
+            history_len=history_len,
+            transcript_len=transcript_len,
+            forkable=forkable,
+        )
+        turn.cursors.append(cursor)
+        if self.delivery.supports_cursors():
+            await self.deliver_update(
+                updates.update_cursor(
+                    cursor.cursor_id,
+                    anchor=cursor.anchor,
+                    forkable=cursor.forkable,
+                )
+            )
+        return cursor
+
+    async def invalidate_cursors(self, turn: _TurnState | None = None) -> None:
+        """Mark all existing cursors non-forkable after history rewriting (e.g. compaction)."""
+        state = self.state
+        invalidated: list[str] = []
+        updated_state: list[StoredCursor] = []
+        for cursor in state.cursors:
+            if cursor.forkable:
+                invalidated.append(cursor.cursor_id)
+                updated_state.append(replace(cursor, forkable=False))
+            else:
+                updated_state.append(cursor)
+        state.cursors = updated_state
+        if turn is not None:
+            updated_turn: list[StoredCursor] = []
+            for cursor in turn.cursors:
+                if cursor.forkable:
+                    invalidated.append(cursor.cursor_id)
+                    updated_turn.append(replace(cursor, forkable=False))
+                else:
+                    updated_turn.append(cursor)
+            turn.cursors[:] = updated_turn
+        if self.delivery.supports_cursors():
+            for cursor_id in invalidated:
+                await self.deliver_update(
+                    updates.update_cursor(cursor_id, anchor=None, forkable=False)
+                )
+
+    def fork_snapshot(self, *, cursor_id: str | None = None) -> StoredSession:
+        """Return a detached copy of this session's state for ``session/fork``.
+
+        When ``cursor_id`` is ``None``, forks the whole session (including completed
+        provider-valid steps of any in-flight turn while keeping transcript updates
+        at committed turns). When ``cursor_id`` is provided, slices history,
+        transcript, subagent updates, and cursors strictly before that announced
+        forkable cursor; raises ``ValueError`` if ``cursor_id`` is unknown or not
+        forkable.
+        """
+        state = self.state
+        snapshot = self._snapshot(state)
+        live = self._live_turn_messages()
+        if cursor_id is None:
+            if live is None:
+                return snapshot
+            return replace(snapshot, messages=_trim_incomplete_tail(live))
+
+        all_subagents: dict[str, list[SessionUpdate]] = {
+            child_id: list(items) for child_id, items in state.subagent_updates.items()
+        }
+        for child_id, items in self.live_subagent_updates.items():
+            all_subagents.setdefault(child_id, []).extend(items)
+
+        return _slice_stored_session_at_cursor(
+            snapshot,
+            cursor_id,
+            messages=live if live is not None else state.history,
+            updates_log=[*state.transcript, *self.live_updates],
+            subagent_updates=all_subagents,
+            cursors=[*state.cursors, *self.live_cursors],
+        )
 
     async def _save(self, state: SessionState[AgentDepsT]) -> None:
         """Persist committed state, propagating store errors to callers."""
@@ -378,13 +489,26 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
 
     async def record_user_blocks(
         self, turn: _TurnState, prompt: Sequence[PromptContentBlock]
-    ) -> None:
+    ) -> str | None:
+        if not prompt:
+            return None
+        state = self.state
+        message_id = f"msg_{uuid4().hex}"
+        transcript_len_before = len(state.transcript) + len(turn.updates)
+        history_len_before = len(state.history)
         for block in prompt:
-            update = updates.update_user_message(block)
+            update = updates.update_user_message(block, message_id=message_id)
             if self.attached_client is self.prompt_origin and self.prompt_origin is not None:
                 turn.updates.append(update)
             else:
                 await self.send_update(turn, update)
+        await self._emit_cursor(
+            turn,
+            anchor=updates.cursor_anchor_user_message(message_id, "before"),
+            history_len=history_len_before,
+            transcript_len=transcript_len_before,
+        )
+        return message_id
 
     async def execute(self, prompt: list[PromptContentBlock]) -> schema.PromptResponse:
         builtin = self.commands.match_builtin_command(prompt)
@@ -407,6 +531,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         except _TurnCancelled:
             return schema.PromptResponse(stop_reason="cancelled")
         finally:
+            self._clear_live_history()
             self.live_updates = []
             self.live_subagent_updates = {}
             self._active_subagents = None
@@ -426,6 +551,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         )
         self.live_updates = turn.updates
         self.live_subagent_updates = turn.subagent_updates
+        self.live_cursors = turn.cursors
         subagent_registry = SubagentSessionRegistry(
             turn=turn,
             parent_session_id=state.session_id,
@@ -458,6 +584,26 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             # cancellation before the next request leaves them available to resume.
             if not isinstance(node, ModelRequestNode):
                 return node
+            # If the preceding tool-execution step finished cleanly, announce a forkable
+            # cursor right after its last completed tool call so clients (and /btw) can
+            # target the exact completed step boundary. ``node.request`` holds the
+            # freshly collected ``ToolReturnPart``s and is appended to ``message_history``
+            # as soon as this node starts preparing its request.
+            if (
+                turn.last_completed_tool_call_id is not None
+                and turn.last_completed_tool_call_id not in turn.emitted_step_tool_cursors
+            ):
+                step_messages = [*ctx.messages, node.request]
+                trimmed = _trim_incomplete_tail(step_messages)
+                if trimmed and len(trimmed) == len(step_messages):
+                    tool_call_id = turn.last_completed_tool_call_id
+                    turn.emitted_step_tool_cursors.add(tool_call_id)
+                    await self._emit_cursor(
+                        turn,
+                        anchor=updates.cursor_anchor_tool_call(tool_call_id, "after"),
+                        history_len=len(trimmed),
+                        transcript_len=len(state.transcript) + len(turn.updates),
+                    )
             for pending in self.take_steering():
                 invoked = await self.config.resolve_skills(pending.prompt)
                 requested_subagents = self.config.resolve_subagents(pending.prompt)
@@ -466,8 +612,9 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 )
                 content = self.config.with_subagent_requests(content, requested_subagents)
                 ctx.enqueue(*content)
+                steer_message_id = f"msg_{uuid4().hex}"
                 for block in pending.prompt:
-                    update = updates.update_user_message(block)
+                    update = updates.update_user_message(block, message_id=steer_message_id)
                     if self.attached_client is pending.origin and pending.origin is not None:
                         turn.updates.append(update)
                     else:
@@ -501,6 +648,10 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             run_input = await self.config.with_skill_instructions(state, user_content, skills)
             run_input = self.config.with_subagent_requests(run_input, requested_subagents)
             await self.config.announce_skills(turn, skills)
+            self._live_history_fallback = [
+                *history,
+                ModelRequest(parts=[UserPromptPart(run_input)]),
+            ]
 
             async def handle_subagent_stream(
                 call_id_path: tuple[str, ...],
@@ -560,6 +711,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     bind_subagent_model_context(subagent_models),
                     capture_run_messages() as captured,
                 ):
+                    self._live_history = captured
                     async with self._agent.run_stream_events(
                         run_input,
                         message_history=history,
@@ -599,6 +751,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
 
                 assert result is not None, "run_stream_events always yields a final result event"
                 history = result.all_messages()
+                self._live_history = None
+                self._live_history_fallback = history
                 usage += result.usage
                 last_response = result.response
                 output = result.output
@@ -689,6 +843,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     history = _committable_history(captured, turn.started)
                 stop_reason = _usage_limit_stop_reason(exc)
         except Exception as exc:
+            self._clear_live_history()
             if self.observer is not None:
                 self.observer.interrupted(captured)
             await subagent_registry.cancel_and_drain()
@@ -716,6 +871,15 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         state.transcript.extend(turn.updates)
         for child_id, child_items in turn.subagent_updates.items():
             state.subagent_updates.setdefault(child_id, []).extend(child_items)
+        if turn.last_agent_message_id is not None:
+            await self._emit_cursor(
+                turn,
+                anchor=updates.cursor_anchor_agent_message(turn.last_agent_message_id, "after"),
+                history_len=len(state.history),
+                transcript_len=len(state.transcript),
+            )
+        state.cursors.extend(turn.cursors)
+        self._clear_live_history()
         self.live_updates = []
         self.live_subagent_updates = {}
         await self._announce_title(state)

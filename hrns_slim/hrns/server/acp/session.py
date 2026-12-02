@@ -43,10 +43,25 @@ SessionUpdate: TypeAlias = (
     | schema.SessionUpdateCompactionUpdate
     | schema.SessionUpdateCompactionSummaryChunk
     | schema.SessionUpdateNotice
+    | schema.SessionUpdateCursorUpdate
     | schema.SessionUpdateSubagentUpdate
     | schema.SessionUpdateSessionMessage
     | schema.SessionUpdateSessionMessageChunk
 )
+
+#: Anchor types emitted by ``SessionRuntime`` for ACP session cursors.
+CursorAnchor: TypeAlias = schema.CursorAnchor1 | schema.CursorAnchor2 | schema.CursorAnchor5
+
+
+@dataclass(frozen=True, kw_only=True)
+class StoredCursor:
+    """A persisted ACP session cursor pointing to a forkable position in session history."""
+
+    cursor_id: str
+    anchor: CursorAnchor
+    history_len: int
+    transcript_len: int
+    forkable: bool = True
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,6 +131,7 @@ class SessionState(Generic[AgentDepsT]):
     subagent_updates: dict[str, list[SessionUpdate]] = field(
         default_factory=dict[str, list[SessionUpdate]]
     )
+    cursors: list[StoredCursor] = field(default_factory=list[StoredCursor])
     # The model the client selected via the ``model`` config option, or ``None`` to use the
     # agent's own model. Applied as a per-run override so the shared agent is never mutated.
     model: str | None = None

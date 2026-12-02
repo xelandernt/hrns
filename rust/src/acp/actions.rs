@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
-    AuthMethodId, AuthenticateRequest, CancelNotification, CloseSessionRequest, ForkSessionRequest,
-    ListProvidersRequest, ListSessionsRequest, SessionConfigId, SessionConfigOptionCategory,
-    SessionConfigOptionValue, SessionId, SetSessionConfigOptionRequest, SetSessionTitleRequest,
+    AuthMethodId, AuthenticateRequest, CancelNotification, CloseSessionRequest, CursorId,
+    ForkSessionRequest, ListProvidersRequest, ListSessionsRequest, SessionConfigId,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionId,
+    SetSessionConfigOptionRequest, SetSessionTitleRequest,
 };
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -87,7 +88,7 @@ impl SessionRunner<'_> {
             Action::CloseSession(id) => self.handle_close_session(id).await,
             Action::DeleteSession(id) => self.handle_delete_session(id).await,
             Action::SetSessionTitle { id, title } => self.handle_set_session_title(id, title).await,
-            Action::ForkSession => self.handle_fork_session().await,
+            Action::ForkSession { cursor_id } => self.handle_fork_session(cursor_id).await,
             Action::AskBtw {
                 request_id,
                 question,
@@ -318,15 +319,18 @@ impl SessionRunner<'_> {
         self.send_event(Event::SessionTitleResult { id, result });
     }
 
-    async fn handle_fork_session(&mut self) {
+    async fn handle_fork_session(&mut self, cursor_id: Option<String>) {
         if !self.features.fork_supported {
             self.send_event(Event::SessionForkFailed(
                 "The agent does not advertise session/fork".into(),
             ));
             return;
         }
-        let request = ForkSessionRequest::new(self.session.session_id().clone(), &self.cwd)
+        let mut request = ForkSessionRequest::new(self.session.session_id().clone(), &self.cwd)
             .mcp_servers(self.mcp_servers.clone());
+        if let Some(cursor_id) = cursor_id {
+            request = request.cursor_id(CursorId::new(cursor_id));
+        }
         match send_fork_request(self.session.connection(), request, &self.non_child_sessions).await
         {
             Ok((handle, response)) => {

@@ -87,15 +87,31 @@ and reports the written path in the command status bar. The browser triggers a
 `.md` Blob download with the chosen or auto-generated filename.
 
 The shared `/fork` command (no arguments) sends native ACP `session/fork` on the
-open connection when the agent advertises `sessionCapabilities.fork` and no turn
-is running. It rebinds session routing and native client I/O in-place to the
-returned session ID without reconnecting or clearing the transcript, leaving the
-original session intact in the store. On the server, `session/fork` copies the
-source session's committed `StoredSession` state into a new session ID (accepting
-any valid workspace `cwd` under the server root), snapshots committed history even
-while a turn is running on the source session, attaches the fork without replaying
-history, and leaves the source session untouched. Non-`None` `cursorId` parameters
-are rejected with `-32602` (`Invalid params`) until cursor-based forking is implemented.
+open connection when the agent advertises `sessionCapabilities.fork`. When idle,
+it omits `cursorId` to fork the full session; when a turn is running and the
+agent has announced a forkable turn-boundary cursor (`cursor_update` anchored
+`before` the active turn's `user_message` or `after` the previous turn's
+`agent_message`), `/fork` passes that `cursorId`, switches immediately to the
+new idle fork, trims the in-flight turn's partial output from the TUI
+transcript, and leaves the original session running untouched in the background.
+It rebinds session routing and native client I/O in-place to the returned
+session ID without reconnecting, leaving the original session intact in the
+store.
+
+On the server, `SessionRuntime` implements the ACP v1 Session Cursors RFD:
+clients advertising `clientCapabilities.session.cursors` receive `cursor_update`
+notifications with `capabilities: { fork: {} }` anchored `before` each turn's
+`user_message` (giving every user/agent/thought chunk a stable `messageId`),
+`after` each completed tool-call step's last `tool_call`, and `after` each
+completed turn's final `agent_message`. Cursors are persisted in
+`StoredSession.cursors` and replayed on `session/load` (and post-attach on
+`session/fork`). In `session/fork`, omitting `cursorId` forks the whole session
+— including completed provider-valid steps from any in-flight turn via
+`SessionRuntime.fork_snapshot()` while trimming any unfinished response or
+still-running/unapproved tool calls — whereas passing a `cursorId` slices
+history, transcript, subagent updates, and cursors strictly before that cursor.
+Unknown or non-forkable `cursorId` values are rejected with `-32602` (`Invalid
+params`) without falling back to forking the whole session.
 
 When the connected ACP server advertises both `sessionCapabilities.fork` and the
 `/btw` slash command, submitting `/btw <question>` in the TUI opens a dismissible
@@ -1078,7 +1094,7 @@ for any listed session.
 `/btw <question>` is advertised automatically by `SessionRuntime` via standard ACP
 `available_commands_update` (strictly standard ACP v1, with no custom extension methods or
 `_meta` fields; a capability defining the same command name takes precedence). Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a
-one-shot, strictly tool-free model request against a snapshot of the session's committed
+one-shot, strictly tool-free model request against a snapshot of the session's
 `history` using the session's current model and settings (`UsageLimits(request_limit=1)`
 plus an innermost hook setting `tool_choice="none"`, clearing `output_tools` with
 `allow_text_output=True`, and blocking `tool_execute` as defense-in-depth while keeping
@@ -1089,7 +1105,8 @@ bypasses AG-UI `self.observer` so ephemeral side questions never enter the canon
 AG-UI message stream, records `result.usage.cost` into `state.cost`, and flushes
 `UsageUpdate` before `session/prompt` returns without persisting to the session store.
 Any standard ACP client can invoke `/btw <question>` directly on a session, or run it
-concurrently mid-turn on a temporary `session/fork` (as `hrns` TUI does).
+concurrently mid-turn on a temporary `session/fork` (as `hrns` TUI does, inheriting the
+in-flight turn's completed steps via `fork_snapshot()`).
 
 ## Connection identity in the TUI
 

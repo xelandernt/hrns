@@ -67,6 +67,10 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
         caps = self._client_capabilities
         return caps is not None and caps.session is not None and caps.session.notices is not None
 
+    def supports_cursors(self) -> bool:
+        caps = self._client_capabilities
+        return caps is not None and caps.session is not None and caps.session.cursors is not None
+
     def supports_plan_updates(self) -> bool:
         caps = self._client_capabilities
         return caps is not None and caps.plan is not None
@@ -85,6 +89,8 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
         if isinstance(update, schema.SessionUpdateNotice):
             # Per ACP session-notices RFD, notices are live-only and never replayed.
             return None
+        if isinstance(update, schema.SessionUpdateCursorUpdate):
+            return update if self.supports_cursors() else None
         if isinstance(
             update,
             (
@@ -248,6 +254,16 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
                         await conn.session_update(
                             session_id=runtime.state.session_id, update=translated
                         )
+                if replay_history and self.supports_cursors():
+                    for cursor in (*runtime.state.cursors, *runtime.live_cursors):
+                        await conn.session_update(
+                            session_id=runtime.state.session_id,
+                            update=updates.update_cursor(
+                                cursor.cursor_id,
+                                anchor=cursor.anchor,
+                                forkable=cursor.forkable,
+                            ),
+                        )
                 for child_id, child_items in subagent_replay.items():
                     for child_update in child_items:
                         translated = self.replayable_update(child_update)
@@ -266,6 +282,15 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
                 usage_update = runtime.events.current_usage_update(runtime.state)
                 if usage_update is not None:
                     post_replay.append(usage_update)
+                if not replay_history and self.supports_cursors():
+                    for cursor in runtime.state.cursors:
+                        post_replay.append(
+                            updates.update_cursor(
+                                cursor.cursor_id,
+                                anchor=cursor.anchor,
+                                forkable=cursor.forkable,
+                            )
+                        )
                 if replay_history:
                     for update in post_replay:
                         await conn.session_update(

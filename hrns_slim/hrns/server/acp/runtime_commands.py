@@ -417,6 +417,7 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
                 await self._runtime.events.emit_text(turn, result.message, thought=False)
             if new_history is not None:
                 state.history = new_history
+                await self._runtime.invalidate_cursors(turn)
             if result.cost is not None:
                 state.cost = (state.cost or Decimal(0)) + result.cost
             if turn.updates or new_history is not None or result.cost is not None:

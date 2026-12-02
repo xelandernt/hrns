@@ -113,7 +113,7 @@ Press ++ctrl+g++ or run `/agents` to open the Agents view.
 - Turns keep running in the background when you switch sessions or exit the terminal.
 - The Agents view shows which sessions are running, waiting for approval/input, or open in another terminal.
 - `/new` starts a fresh session in the current workspace; `/new /path/to/workspace` opens one in another directory.
-- `/fork` branches from the current session's committed history, `/rename <title>` sets a persistent title, `/close` stops and detaches the live session, and `/delete [id]` deletes a stored session.
+- `/fork` branches cleanly from the last completed turn (even while a turn is running in the background, via ACP session cursors), `/rename <title>` sets a persistent title, `/close` stops and detaches the live session, and `/delete [id]` deletes a stored session.
 
 ## Mentions & completions
 
@@ -152,7 +152,7 @@ The composer offers four live completion triggers:
 - `/queue <message>` — hold a follow-up prompt (with staged attachments) locally until execution is idle
 - `/edit-queue` (or ++shift+left++ in an empty composer) — pull the last queued message back into the composer
 - `/clear-queue` — discard locally queued follow-ups
-- `/btw <question>` — ask a one-shot, tool-free side question against committed history without modifying the transcript or history
+- `/btw <question>` — ask a one-shot, tool-free side question against the current conversation context (including completed steps from an in-flight turn) without modifying the transcript or history
 - `/compact [focus]` — manually compact conversation context
 
 ### Transcript & settings

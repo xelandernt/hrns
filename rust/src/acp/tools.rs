@@ -3,17 +3,18 @@ use std::collections::HashMap;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    AvailableCommandInput, CompactionStatus, ContentBlock, Cost, IdleStopReason, Notice,
-    NoticeSeverity, PlanUpdateContent, SessionUpdate, StateUpdate, ToolCallContent,
-    ToolCallLocation, ToolCallStatus, ToolKind,
+    AvailableCommandInput, CompactionStatus, ContentBlock, Cost, CursorAnchor,
+    CursorAnchorPosition, CursorUpdate, IdleStopReason, Notice, NoticeSeverity, PlanUpdateContent,
+    SessionUpdate, StateUpdate, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolKind,
 };
 
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use crate::tool_input;
 
 use super::{
-    AgentCommand, CompactionEvent, CompactionPhase, Event, NoticeEvent, NoticeLevel, PlanContent,
-    PlanUpdateEvent, SubagentEvent, SubagentPhase, SubagentStreamEvent,
+    AgentCommand, CompactionEvent, CompactionPhase, CursorAnchorKind, CursorEvent, Event,
+    NoticeEvent, NoticeLevel, PlanContent, PlanUpdateEvent, SubagentEvent, SubagentPhase,
+    SubagentStreamEvent,
 };
 
 fn sanitize_single_line(mut text: String) -> String {
@@ -59,6 +60,31 @@ pub(super) fn parse_notice(notice: Notice) -> Option<NoticeEvent> {
         title,
         description,
     })
+}
+
+pub(super) fn parse_cursor_update(update: CursorUpdate) -> CursorEvent {
+    let anchor = update.anchor.map(|anchor| match anchor {
+        CursorAnchor::UserMessage(anchor) if anchor.position == CursorAnchorPosition::Before => {
+            CursorAnchorKind::BeforeUserMessage
+        }
+        CursorAnchor::AgentMessage(anchor) if anchor.position == CursorAnchorPosition::After => {
+            CursorAnchorKind::AfterAgentMessage
+        }
+        CursorAnchor::ToolCall(anchor) if anchor.position == CursorAnchorPosition::After => {
+            CursorAnchorKind::AfterToolCall
+        }
+        _ => CursorAnchorKind::Other,
+    });
+    let forkable = match update.capabilities {
+        MaybeUndefined::Value(caps) => Some(caps.fork.is_some()),
+        MaybeUndefined::Null => Some(false),
+        MaybeUndefined::Undefined => None,
+    };
+    CursorEvent {
+        cursor_id: update.cursor_id.to_string(),
+        anchor,
+        forkable,
+    }
 }
 
 pub(super) fn text_update(
@@ -227,6 +253,7 @@ pub(super) fn text_update(
             })
         }
         SessionUpdate::Notice(notice) => parse_notice(notice).map(Event::Notice),
+        SessionUpdate::CursorUpdate(update) => Some(Event::Cursor(parse_cursor_update(update))),
         SessionUpdate::SubagentUpdate(update) => {
             let title = match update.title {
                 MaybeUndefined::Value(value) if !value.trim().is_empty() => {

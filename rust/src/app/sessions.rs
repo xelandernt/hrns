@@ -79,13 +79,6 @@ impl App {
             );
             return;
         }
-        if self.turns > 0 || self.remote_busy() {
-            self.transcript.push(
-                Role::Warning,
-                "Stop the running turn before forking the session".into(),
-            );
-            return;
-        }
         if !self.features.fork {
             self.transcript.push(
                 Role::Warning,
@@ -97,13 +90,46 @@ impl App {
             self.command_status = Some("There is no current session to fork".into());
             return;
         }
-        if self.actions.unbounded_send(Action::ForkSession).is_ok() {
+        let mid_turn = self.turns > 0 || self.remote_busy();
+        let cursor_id = if mid_turn {
+            let Some(cursor) = self
+                .last_turn_cursor
+                .as_deref()
+                .filter(|id| self.is_cursor_forkable(id))
+            else {
+                self.transcript.push(
+                    Role::Warning,
+                    "Stop the running turn before forking the session".into(),
+                );
+                return;
+            };
+            Some(cursor.to_owned())
+        } else {
+            None
+        };
+        if self
+            .actions
+            .unbounded_send(Action::ForkSession { cursor_id })
+            .is_ok()
+        {
             self.forking = true;
+            self.fork_trim_entries = mid_turn.then_some(self.committed_entries);
             self.status = "Forking";
         } else {
             self.transcript
                 .push(Role::Warning, "The agent disconnected.".into());
         }
+    }
+
+    pub(super) fn is_cursor_forkable(&self, cursor_id: &str) -> bool {
+        self.cursors
+            .get(cursor_id)
+            .is_some_and(|state| state.forkable)
+    }
+
+    pub(super) fn clear_cursors(&mut self) {
+        self.cursors.clear();
+        self.last_turn_cursor = None;
     }
 
     pub fn load_session(&mut self, id: String) {
@@ -564,6 +590,7 @@ impl App {
         let Some(state) = &self.execution else { return };
         match state.status {
             ExecutionStatus::Idle if self.turns == 0 => {
+                self.committed_entries = self.transcript.entry_count();
                 self.status = "Connected";
                 self.flush_queue();
             }
@@ -764,6 +791,9 @@ impl App {
                 unreachable!()
             };
             return Err(prompt);
+        }
+        if self.turns == 0 {
+            self.committed_entries = self.transcript.entry_count();
         }
         self.transcript.push(Role::User, displayed);
         self.prompted = true;

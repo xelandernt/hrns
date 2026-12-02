@@ -1,6 +1,8 @@
 use agent_client_protocol::v1::schema::ToolKind;
 
-use crate::acp::{Event, PermissionRequest, PlanUpdateEvent, SubagentStreamEvent};
+use crate::acp::{
+    CursorAnchorKind, CursorEvent, Event, PermissionRequest, PlanUpdateEvent, SubagentStreamEvent,
+};
 use crate::attachments::MAX_PROMPT_BYTES;
 use crate::elicitation::ElicitationState;
 use crate::mcp_types::ConsentDecision;
@@ -69,6 +71,7 @@ impl App {
                     terminal_auth,
                 };
                 self.forking = false;
+                self.fork_trim_entries = None;
                 self.auth_methods = auth_methods;
                 self.loaded = loaded;
                 if !loaded {
@@ -111,6 +114,11 @@ impl App {
                 if let Some(state) = execution {
                     self.event(Event::Execution(state));
                 }
+                self.committed_entries = if self.remote_busy() {
+                    self.transcript.last_user_entry_index().unwrap_or(0)
+                } else {
+                    self.transcript.entry_count()
+                };
                 self.ready = true;
                 self.status = "Connected";
                 self.load_waiting_sessions();
@@ -279,6 +287,17 @@ impl App {
                 execution,
             } => {
                 self.forking = false;
+                if let Some(trim_to) = self.fork_trim_entries.take() {
+                    self.transcript.truncate_entries(trim_to);
+                    if trim_to == 0 {
+                        self.prompted = false;
+                    }
+                }
+                self.committed_entries = self.transcript.entry_count();
+                self.turns = 0;
+                self.clear_approvals();
+                self.elicitations.retain(|pending| !pending.session_scoped);
+                self.clear_cursors();
                 if let Some(options) = options {
                     self.update_options(options);
                 }
@@ -331,14 +350,20 @@ impl App {
             }
             Event::SessionForkFailed(error) => {
                 self.forking = false;
+                self.fork_trim_entries = None;
                 if self.ready {
-                    self.status = "Connected";
+                    self.status = if self.turns > 0 {
+                        "Streaming"
+                    } else {
+                        "Connected"
+                    };
                     self.update_execution();
                 }
                 self.transcript
                     .push(Role::Error, format!("Could not fork session: {error}"));
                 self.flush_queue();
             }
+            Event::Cursor(cursor) => self.handle_cursor(cursor),
             Event::BtwChunk { request_id, text } => self.btw_chunk(request_id, text),
             Event::BtwNotice { request_id, notice } => self.btw_notice(request_id, notice),
             Event::BtwCost { request_id, cost } => self.btw_cost(request_id, cost),
@@ -372,7 +397,12 @@ impl App {
                     self.handle_subagent_stream(session_id, event);
                 }
             }
-            Event::UserChunk(text) => self.transcript.append(Role::User, text),
+            Event::UserChunk(text) => {
+                if !self.transcript.replaying() && self.turns == 0 && !self.remote_busy() {
+                    self.committed_entries = self.transcript.entry_count();
+                }
+                self.transcript.append(Role::User, text);
+            }
             Event::Chunk(text) => self.transcript.append(Role::Agent, text),
             Event::Thought(text) => self.transcript.append_thought(text, self.turns > 0),
             Event::CommandStatus(text) => self.command_status = Some(text),
@@ -408,6 +438,7 @@ impl App {
                 });
                 self.trim_activity();
                 if self.turns == 0 {
+                    self.committed_entries = self.transcript.entry_count();
                     self.clear_approvals();
                     self.elicitations.retain(|pending| !pending.session_scoped);
                     self.status = "Connected";
@@ -421,6 +452,9 @@ impl App {
                 self.approval_preference = None;
                 self.preparing_switch = false;
                 self.forking = false;
+                self.fork_trim_entries = None;
+                self.committed_entries = self.transcript.entry_count();
+                self.clear_cursors();
                 self.ending_current_session = false;
                 self.model_change_pending = false;
                 self.open_agents_after_delete = None;
@@ -480,6 +514,9 @@ impl App {
                 }
                 self.features = super::AgentFeatures::default();
                 self.forking = false;
+                self.fork_trim_entries = None;
+                self.committed_entries = 0;
+                self.clear_cursors();
                 self.ending_current_session = false;
                 self.approval_scope = None;
                 self.session_inputs.clear();
@@ -499,6 +536,9 @@ impl App {
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
                 self.forking = false;
+                self.fork_trim_entries = None;
+                self.committed_entries = 0;
+                self.clear_cursors();
                 self.ending_current_session = false;
                 self.model_change_pending = false;
                 self.open_agents_after_delete = None;
@@ -527,6 +567,7 @@ impl App {
                 self.transcript.retry_replay();
                 self.child_sessions.clear();
                 self.replay_plans.clear();
+                self.clear_cursors();
                 self.event(Event::Connecting);
             }
             Event::McpConsent {
@@ -604,6 +645,33 @@ impl App {
                     let _ = respond.send(crate::elicitation::ElicitationReply::AcceptUrl);
                 }
                 self.flush_queue();
+            }
+        }
+    }
+
+    fn handle_cursor(&mut self, cursor: CursorEvent) {
+        let entry = self
+            .cursors
+            .entry(cursor.cursor_id.clone())
+            .or_insert_with(|| super::CursorState {
+                anchor: cursor.anchor.unwrap_or(CursorAnchorKind::Other),
+                forkable: false,
+            });
+        if let Some(anchor) = cursor.anchor {
+            entry.anchor = anchor;
+        }
+        if let Some(forkable) = cursor.forkable {
+            entry.forkable = forkable;
+        }
+        let state = *entry;
+        if matches!(
+            state.anchor,
+            CursorAnchorKind::BeforeUserMessage | CursorAnchorKind::AfterAgentMessage
+        ) {
+            if state.forkable {
+                self.last_turn_cursor = Some(cursor.cursor_id);
+            } else if self.last_turn_cursor.as_deref() == Some(cursor.cursor_id.as_str()) {
+                self.last_turn_cursor = None;
             }
         }
     }

@@ -411,7 +411,7 @@ asyncio.run(run_workflow())
 2. [`Session.steer()`][hrns.server.acp.host.Session.steer] injects into the active turn at its next model request (via `RunContext.enqueue()`); consumed steering shares that turn's result, while unconsumed steering runs as a follow-up ahead of queued `submit()` turns.
 3. [`TurnHandle.result()`][hrns.server.acp.host.TurnHandle.result] awaits the [`TurnResult`][hrns.server.acp.host.TurnResult] under `asyncio.shield` — cancelling the waiter does not cancel execution.
 4. [`Session.clear_queue()`][hrns.server.acp.host.Session.clear_queue] discards queued follow-ups and resolves their handles with `stop_reason="cancelled"`.
-5. [`RegisteredAgent.fork_session()`][hrns.server.acp.host.RegisteredAgent.fork_session] snapshots committed state into a new independent session ID.
+5. [`RegisteredAgent.fork_session()`][hrns.server.acp.host.RegisteredAgent.fork_session] snapshots the session (including completed steps from any in-flight turn) into a new independent session ID.
 
 ## Stdio hosting (`run_acp_stdio`)
 

@@ -90,6 +90,26 @@ impl Transcript {
         }
     }
 
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn last_user_entry_index(&self) -> Option<usize> {
+        let start = self.replay_from.unwrap_or(0);
+        self.entries[start..]
+            .iter()
+            .rposition(|entry| entry.role == Role::User)
+            .map(|index| start + index)
+    }
+
+    /// Truncates the transcript to the first `len` entries (e.g. dropping an in-flight turn on `/fork`).
+    pub fn truncate_entries(&mut self, len: usize) {
+        if len < self.entries.len() {
+            self.trim(len);
+            self.follow();
+        }
+    }
+
     /// Discards everything from `from` onward, keeping the prefix intact.
     pub(super) fn trim(&mut self, from: usize) {
         self.entries.truncate(from.min(self.entries.len()));
