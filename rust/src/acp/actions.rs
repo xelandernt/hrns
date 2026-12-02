@@ -47,7 +47,11 @@ impl SessionRunner<'_> {
                     .boxed_local(),
                 );
             }
-            Action::Prompt(prompt) => self.session.send_prompt_blocks(prompt.into_blocks())?,
+            Action::Prompt { id, prompt } => self.session.send_tracked_prompt(
+                id,
+                prompt.into_blocks(),
+                self.prompt_result_tx.clone(),
+            )?,
             Action::Cancel => {
                 self.session
                     .connection()
@@ -349,6 +353,9 @@ impl SessionRunner<'_> {
                 self.non_child_sessions
                     .replace_parent(&previous_session_id, session_id.clone());
                 self.session = handle;
+                let (prompt_result_tx, prompt_result_rx) = futures::channel::mpsc::unbounded();
+                self.prompt_result_tx = prompt_result_tx;
+                self.prompt_result_rx = prompt_result_rx;
                 self.tools.clear();
                 self.child_tools.clear();
                 self.permissions.clear();

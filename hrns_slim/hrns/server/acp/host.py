@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from inspect import isawaitable
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, Literal
@@ -57,16 +57,11 @@ class TurnHandle(Generic[OutputDataT]):
     turn_id: str
     prompt: tuple[PromptContentBlock, ...]
     _future: asyncio.Future[TurnResult[OutputDataT]]
+    message_id: str = field(default_factory=lambda: f"msg_{uuid4().hex}")
 
     async def result(self) -> TurnResult[OutputDataT]:
         """Wait for the turn to finish without transferring execution ownership."""
         return await asyncio.shield(self._future)
-
-
-@dataclass(frozen=True)
-class _QueuedTurn(Generic[OutputDataT]):
-    handle: TurnHandle[OutputDataT]
-    origin: Client | None
 
 
 @dataclass(frozen=True)
@@ -92,8 +87,8 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._runtime = runtime
         self.session_id = runtime.state.session_id
         self.cwd = runtime.state.cwd
-        self._queue: deque[_QueuedTurn[OutputDataT]] = deque()
-        self._steering: deque[_QueuedTurn[OutputDataT]] = deque()
+        self._queue: deque[TurnHandle[OutputDataT]] = deque()
+        self._steering: deque[TurnHandle[OutputDataT]] = deque()
         self._joined: list[TurnHandle[OutputDataT]] = []
         self._worker: asyncio.Task[None] | None = None
         self._active: TurnHandle[OutputDataT] | None = None
@@ -182,11 +177,10 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def accept_prompt(
         self,
         prompt: str | Sequence[PromptContentBlock],
-        origin: Client | None = None,
         *,
         steer: bool = False,
     ) -> TurnHandle[OutputDataT]:
-        return await self._accept(prompt, origin, steer=steer)
+        return await self._accept(prompt, steer=steer)
 
     def has_active_subagent(self, child_session_id: str) -> bool:
         return self._runtime.has_active_subagent(child_session_id)
@@ -229,7 +223,6 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def _accept(
         self,
         prompt: str | Sequence[PromptContentBlock],
-        origin: Client | None = None,
         *,
         steer: bool = False,
     ) -> TurnHandle[OutputDataT]:
@@ -244,23 +237,28 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         )
         # Consume unobserved failures without changing what result() raises.
         handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        queued = _QueuedTurn(handle, origin)
         if (
             steer
             and self._active is not None
             and not self._runtime.commands.is_slash_command(blocks)
         ):
-            self._steering.append(queued)
+            self._steering.append(handle)
         else:
-            self._queue.append(queued)
+            self._queue.append(handle)
         self._start_worker()
         return handle
 
     def _take_steering(self) -> tuple[SteeringPrompt, ...]:
         pending = tuple(self._steering)
         self._steering.clear()
-        self._joined.extend(queued.handle for queued in pending)
-        return tuple(SteeringPrompt(queued.handle.prompt, queued.origin) for queued in pending)
+        self._joined.extend(pending)
+        return tuple(SteeringPrompt(handle.prompt, handle.message_id) for handle in pending)
+
+    def _cancel_steering(self) -> None:
+        while self._steering:
+            handle = self._steering.popleft()
+            if not handle._future.done():
+                handle._future.set_result(TurnResult("cancelled"))
 
     def _start_worker(self) -> None:
         if self._queue and self._worker is None:
@@ -269,13 +267,13 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def _drain(self) -> None:
         try:
             while self._queue and not self._closed:
-                queued = self._queue.popleft()
-                handle = queued.handle
+                handle = self._queue.popleft()
                 self._active = handle
                 self._runtime.last_output = None
-                self._runtime.prompt_origin = queued.origin
                 self._publish()
-                task = asyncio.create_task(self._runtime.execute(list(handle.prompt)))
+                task = asyncio.create_task(
+                    self._runtime.execute(list(handle.prompt), message_id=handle.message_id)
+                )
                 self._execution = task
                 try:
                     response = await task
@@ -289,11 +287,13 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 except asyncio.CancelledError:
                     self._last_outcome = "cancelled"
                     self._last_usage = None
+                    self._cancel_steering()
                     for accepted in (handle, *self._joined):
                         accepted._future.set_result(TurnResult("cancelled"))
                 except Exception as exc:
                     self._last_outcome = "error"
                     self._last_usage = None
+                    self._cancel_steering()
                     for accepted in (handle, *self._joined):
                         accepted._future.set_exception(exc)
                 finally:
@@ -304,7 +304,6 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                     self._steering.clear()
                     self._active = None
                     self._execution = None
-                    self._runtime.prompt_origin = None
                     # An idle update would let clients send local follow-ups ahead of queued work.
                     if self._closed or not self._queue:
                         self._publish()
@@ -312,7 +311,8 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             self._worker = None
 
     async def cancel(self) -> None:
-        """Cancel and await the active turn while the worker handles pending turns."""
+        """Cancel and await the active turn and any unconsumed steering messages."""
+        self._cancel_steering()
         execution, active = self._execution, self._active
         if execution is not None and active is not None:
             if not execution.cancelling():
@@ -321,12 +321,12 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
 
     async def pending_prompts(self) -> tuple[TurnHandle[OutputDataT], ...]:
         """Return handles for turns currently queued behind the active turn."""
-        return tuple(queued.handle for queued in self._queue)
+        return tuple(self._queue)
 
     async def clear_queue(self) -> None:
         """Discard all queued follow-up turns and resolve their handles as cancelled."""
         while self._queue:
-            self._queue.popleft().handle._future.set_result(TurnResult("cancelled"))
+            self._queue.popleft()._future.set_result(TurnResult("cancelled"))
 
     async def close(self) -> None:
         """Cancel active work, clear the queue, flush persistence, and release the live session."""

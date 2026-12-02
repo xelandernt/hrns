@@ -178,13 +178,14 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
         state: SessionState[AgentDepsT],
         prompt: Sequence[PromptContentBlock],
         arguments: str,
+        *,
+        message_id: str | None = None,
     ) -> schema.PromptResponse:
-        if not (
-            self._runtime.attached_client is self._runtime.prompt_origin
-            and self._runtime.prompt_origin is not None
-        ):
-            for block in prompt:
-                await self._runtime.deliver_update(updates.update_user_message(block))
+        message_id = message_id or f"msg_{uuid4().hex}"
+        for block in prompt:
+            await self._runtime.deliver_update(
+                updates.update_user_message(block, message_id=message_id)
+            )
         question = arguments.strip()
         if not question:
             await self._deliver_notice(
@@ -335,6 +336,8 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
         prompt: Sequence[PromptContentBlock],
         command: SlashCommand[AgentDepsT],
         arguments: str,
+        *,
+        message_id: str | None = None,
     ) -> tuple[schema.PromptResponse | None, str | None]:
         """Run a matched capability slash command.
 
@@ -354,7 +357,7 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
             nonlocal recorded_user
             if not recorded_user:
                 recorded_user = True
-                await self._runtime.record_user_blocks(turn, prompt)
+                await self._runtime.record_user_blocks(turn, prompt, message_id=message_id)
 
         def replace_history(messages: list[ModelMessage]) -> None:
             nonlocal new_history

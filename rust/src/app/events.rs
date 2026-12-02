@@ -16,7 +16,7 @@ impl App {
     pub fn event(&mut self, event: Event) {
         if matches!(
             &event,
-            Event::UserChunk(_)
+            Event::UserChunk { .. }
                 | Event::Chunk(_)
                 | Event::Thought(_)
                 | Event::Tool { .. }
@@ -38,6 +38,7 @@ impl App {
                 close_supported,
                 delete_supported,
                 title_supported,
+                prompt_echo_supported,
                 managed_sessions,
                 provider_editor,
                 provider_routing,
@@ -65,6 +66,7 @@ impl App {
                     close: close_supported,
                     delete: delete_supported,
                     title: title_supported,
+                    prompt_echo: prompt_echo_supported,
                     managed_sessions,
                     provider_editor,
                     provider_routing,
@@ -90,6 +92,7 @@ impl App {
                     self.transcript.show_details(show_details);
                 }
                 if session_changed {
+                    self.pending_prompts.clear();
                     self.close_btw();
                     self.child_sessions.clear();
                     self.selected_provider = None;
@@ -295,6 +298,7 @@ impl App {
                 }
                 self.committed_entries = self.transcript.entry_count();
                 self.turns = 0;
+                self.pending_prompts.clear();
                 self.clear_approvals();
                 self.elicitations.retain(|pending| !pending.session_scoped);
                 self.clear_cursors();
@@ -397,11 +401,21 @@ impl App {
                     self.handle_subagent_stream(session_id, event);
                 }
             }
-            Event::UserChunk(text) => {
-                if !self.transcript.replaying() && self.turns == 0 && !self.remote_busy() {
+            Event::UserChunk {
+                text,
+                message_id,
+                separate_block,
+            } => {
+                let replaying = self.transcript.replaying();
+                if !replaying && self.turns == 0 && !self.remote_busy() {
                     self.committed_entries = self.transcript.entry_count();
                 }
-                self.transcript.append(Role::User, text);
+                let started =
+                    self.transcript
+                        .append_user_chunk(text, message_id.clone(), separate_block);
+                if !replaying && started {
+                    self.consume_pending_echo(message_id.as_deref());
+                }
             }
             Event::Chunk(text) => self.transcript.append(Role::Agent, text),
             Event::Thought(text) => self.transcript.append_thought(text, self.turns > 0),
@@ -423,21 +437,22 @@ impl App {
                 }
             }
             Event::End {
+                prompt_id,
                 interrupted,
                 total_tokens,
+                message_id,
             } => {
                 self.transcript.finish_actions();
                 if let Some(tokens) = total_tokens {
                     self.usage.last_tokens = Some(tokens);
                 }
                 self.turns = self.turns.saturating_sub(1);
-                self.activity.push_back(if interrupted {
-                    "turn cancelled".into()
-                } else {
-                    "turn complete".into()
-                });
-                self.trim_activity();
+                if self.features.prompt_echo {
+                    let restore = interrupted && self.status == "Cancelling";
+                    self.finish_pending_prompt(prompt_id, message_id.as_deref(), restore);
+                }
                 if self.turns == 0 {
+                    self.pending_prompts.clear();
                     self.committed_entries = self.transcript.entry_count();
                     self.clear_approvals();
                     self.elicitations.retain(|pending| !pending.session_scoped);
@@ -445,6 +460,12 @@ impl App {
                     self.update_execution();
                     self.flush_queue();
                 }
+                self.activity.push_back(if interrupted {
+                    "turn cancelled".into()
+                } else {
+                    "turn complete".into()
+                });
+                self.trim_activity();
             }
             Event::Disconnected => {
                 self.transcript.finish_actions();
@@ -477,6 +498,7 @@ impl App {
                 }
                 self.ready = false;
                 self.turns = 0;
+                self.pending_prompts.clear();
                 self.execution = None;
                 self.clear_approvals();
                 self.elicitations.clear();
@@ -525,6 +547,7 @@ impl App {
                 self.providers = None;
                 self.btw = None;
                 self.selected_provider = None;
+                self.pending_prompts.clear();
                 self.clear_queue_for_switch();
                 self.refresh_completion();
             }
@@ -545,6 +568,7 @@ impl App {
                 self.ready = false;
                 self.prompted = false;
                 self.turns = 0;
+                self.pending_prompts.clear();
                 self.execution = None;
                 self.clear_approvals();
                 self.elicitations.clear();

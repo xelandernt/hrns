@@ -44,7 +44,7 @@ use crate::theme::{self, Palette};
 use crate::transcript::Transcript;
 
 use completion::{command_spans, is_local_command, queued_tail_offset, slash_command};
-use queue::{QueuedCommandOutcome, QueuedEntry};
+use queue::{PendingPrompt, QueuedCommandOutcome, QueuedEntry};
 
 pub enum LocalEffect {
     Copy(String),
@@ -313,6 +313,7 @@ struct AgentFeatures {
     close: bool,
     delete: bool,
     title: bool,
+    prompt_echo: bool,
     managed_sessions: bool,
     provider_editor: bool,
     provider_routing: bool,
@@ -372,7 +373,9 @@ pub struct App {
     command_status: Option<String>,
     ready: bool,
     turns: usize,
+    next_prompt_id: u64,
     execution: Option<ExecutionState>,
+    pending_prompts: VecDeque<PendingPrompt>,
     queue: VecDeque<QueuedEntry>,
     attachments: Vec<Attachment>,
     attachment_reads: usize,
@@ -458,7 +461,9 @@ impl App {
             command_status: None,
             ready: false,
             turns: 0,
+            next_prompt_id: 1,
             execution: None,
+            pending_prompts: VecDeque::new(),
             queue: VecDeque::new(),
             attachments: Vec::new(),
             attachment_reads: 0,

@@ -1,7 +1,20 @@
-use crate::attachments::Prompt;
+use crate::attachments::{Attachment, Prompt};
 use crate::transcript::Role;
 
 use super::{App, LocalEffect, is_local_command, slash_command};
+
+pub(super) struct PendingPrompt {
+    pub(super) id: u64,
+    pub(super) text: String,
+    pub(super) attachments: Vec<Attachment>,
+    pub(super) echoed_message_id: Option<String>,
+}
+
+impl PendingPrompt {
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+}
 
 pub(super) enum QueuedEntry {
     Prompt(Prompt),
@@ -170,5 +183,82 @@ impl App {
                 "Cleared queued items for the previous session".into(),
             );
         }
+    }
+
+    fn restore_prompt_to_draft(&mut self, text: String, attachments: Vec<Attachment>) {
+        if !text.is_empty() {
+            let current = self.draft.expanded_text().into_owned();
+            if current.is_empty() {
+                self.draft.set_text(&text);
+            } else {
+                self.draft.set_text(&format!("{current}\n{text}"));
+            }
+            self.refresh_completion();
+        }
+        for attachment in attachments {
+            if !self
+                .attachments
+                .iter()
+                .any(|existing| existing.name == attachment.name)
+            {
+                self.attachments.push(attachment);
+            }
+        }
+    }
+
+    pub(super) fn consume_pending_echo(&mut self, message_id: Option<&str>) {
+        if let Some(id) = message_id {
+            if let Some(item) = self
+                .pending_prompts
+                .iter_mut()
+                .find(|item| item.echoed_message_id.is_none())
+            {
+                item.echoed_message_id = Some(id.to_owned());
+            }
+        } else if let Some(index) = self
+            .pending_prompts
+            .iter()
+            .position(|item| item.echoed_message_id.is_none())
+        {
+            self.pending_prompts.remove(index);
+        }
+    }
+
+    pub(super) fn finish_pending_prompt(
+        &mut self,
+        prompt_id: Option<u64>,
+        message_id: Option<&str>,
+        restore_if_unconsumed: bool,
+    ) {
+        let index = prompt_id
+            .and_then(|id| self.pending_prompts.iter().position(|item| item.id == id))
+            .or_else(|| {
+                message_id.and_then(|id| {
+                    self.pending_prompts
+                        .iter()
+                        .position(|item| item.echoed_message_id.as_deref() == Some(id))
+                })
+            })
+            .or_else(|| {
+                self.pending_prompts
+                    .iter()
+                    .position(|item| item.echoed_message_id.is_none())
+            });
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(item) = self.pending_prompts.remove(index)
+            && restore_if_unconsumed
+            && item.echoed_message_id.is_none()
+        {
+            self.restore_prompt_to_draft(item.text, item.attachments);
+        }
+    }
+
+    pub(super) fn unconsumed_pending_count(&self) -> usize {
+        self.pending_prompts
+            .iter()
+            .filter(|item| item.echoed_message_id.is_none())
+            .count()
     }
 }

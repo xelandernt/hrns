@@ -166,8 +166,8 @@ impl App {
         let queue_height = area
             .height
             .saturating_sub(reserved_height)
-            .min((area.height / 4).clamp(2, 7));
-        let queue_lines = self.queued_prompt_lines(main_inner_width, queue_height, &palette);
+            .min((area.height / 4).clamp(2, 9));
+        let queue_lines = self.pending_and_queued_lines(main_inner_width, queue_height, &palette);
         let [
             transcript,
             mcp,
@@ -579,36 +579,65 @@ impl App {
         Text::from(lines)
     }
 
-    fn queued_prompt_lines(&self, width: u16, height: u16, palette: &Palette) -> Vec<Line<'_>> {
-        if self.queue.is_empty() || width < 8 || height < 2 {
+    fn pending_and_queued_lines(
+        &self,
+        width: u16,
+        height: u16,
+        palette: &Palette,
+    ) -> Vec<Line<'_>> {
+        if width < 8
+            || height < 2
+            || (self.queue.is_empty() && self.unconsumed_pending_count() == 0)
+        {
             return Vec::new();
         }
-        let height = usize::from(height);
-        let mut heading = Line::from("Queued".fg(palette.accent).bold());
-        if self.draft.text().is_empty() {
-            heading.spans.push(" · Shift+← edit".fg(palette.muted));
+        let pending_texts: Vec<&str> = self
+            .pending_prompts
+            .iter()
+            .filter(|item| item.echoed_message_id.is_none())
+            .map(super::PendingPrompt::text)
+            .collect();
+        let queued_texts: Vec<&str> = self.queue.iter().map(super::QueuedEntry::text).collect();
+        let has_pending = !pending_texts.is_empty();
+        let has_queued = !queued_texts.is_empty();
+        let total_height = usize::from(height);
+        let mut lines = Vec::new();
+        if has_pending {
+            // Reserve at least 2 rows for Queued if both sections are visible and room permits.
+            let reserve_for_queued = if has_queued && total_height >= 4 {
+                2
+            } else {
+                0
+            };
+            let pending_budget = total_height.saturating_sub(reserve_for_queued);
+            let mut heading = Line::from("Pending".fg(palette.warning).bold());
+            heading.spans.push(" · Esc cancel".fg(palette.muted));
+            render_prompt_strip_section(
+                &mut lines,
+                heading,
+                &pending_texts,
+                width,
+                pending_budget,
+                palette.warning,
+                palette,
+            );
         }
-        let mut lines = vec![heading];
-        for (index, entry) in self.queue.iter().enumerate() {
-            let remaining = height - lines.len();
-            let more = self.queue.len() - index - 1;
-            if remaining == 1 && more > 0 {
-                lines.push(Line::from(format!("+{} more", more + 1)).fg(palette.muted));
-                break;
-            }
-            let text = entry.text();
-            let limit = (remaining - usize::from(more > 0)).min(3);
-            // Leave room for the bullet and for an ellipsis on a truncated last row.
-            let rows = wrap_up_to(text, usize::from(width) - 3, limit + 1);
-            let truncated = rows.len() > limit;
-            for (row, range) in rows.into_iter().take(limit).enumerate() {
-                let marker = if row == 0 { "• " } else { "  " };
-                let mut line = Line::from(vec![marker.fg(palette.accent), Span::raw(&text[range])])
-                    .fg(palette.muted);
-                if truncated && row + 1 == limit {
-                    line.spans.push(Span::raw("…"));
+        if has_queued {
+            let remaining = total_height.saturating_sub(lines.len());
+            if remaining >= 2 {
+                let mut heading = Line::from("Queued".fg(palette.accent).bold());
+                if self.draft.text().is_empty() {
+                    heading.spans.push(" · Shift+← edit".fg(palette.muted));
                 }
-                lines.push(line);
+                render_prompt_strip_section(
+                    &mut lines,
+                    heading,
+                    &queued_texts,
+                    width,
+                    remaining,
+                    palette.accent,
+                    palette,
+                );
             }
         }
         lines
@@ -660,6 +689,47 @@ impl App {
         let left = target.x.saturating_sub(1).max(area.x);
         let right = target.right().saturating_add(1).min(area.right());
         self.viewport.follow_area = Some(Rect::new(left, target.y, right.saturating_sub(left), 1));
+    }
+}
+
+fn render_prompt_strip_section<'a>(
+    out: &mut Vec<Line<'a>>,
+    heading: Line<'a>,
+    items: &[&'a str],
+    width: u16,
+    budget: usize,
+    marker_color: ratatui::style::Color,
+    palette: &Palette,
+) {
+    if items.is_empty() || budget < 2 {
+        return;
+    }
+    let start = out.len();
+    out.push(heading);
+    for (index, text) in items.iter().enumerate() {
+        let used = out.len() - start;
+        let remaining = budget.saturating_sub(used);
+        if remaining == 0 {
+            break;
+        }
+        let more = items.len() - index - 1;
+        if remaining == 1 && more > 0 {
+            out.push(Line::from(format!("+{} more", more + 1)).fg(palette.muted));
+            break;
+        }
+        let limit = (remaining - usize::from(more > 0)).min(3);
+        // Leave room for the bullet and for an ellipsis on a truncated last row.
+        let rows = wrap_up_to(text, usize::from(width) - 3, limit + 1);
+        let truncated = rows.len() > limit;
+        for (row, range) in rows.into_iter().take(limit).enumerate() {
+            let marker = if row == 0 { "• " } else { "  " };
+            let mut line = Line::from(vec![marker.fg(marker_color), Span::raw(&text[range])])
+                .fg(palette.muted);
+            if truncated && row + 1 == limit {
+                line.spans.push(Span::raw("…"));
+            }
+            out.push(line);
+        }
     }
 }
 

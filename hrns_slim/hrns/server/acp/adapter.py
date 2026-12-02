@@ -205,7 +205,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
             is_command = await session.prepare_prompt(prompt)
-            handle = await session.accept_prompt(prompt, self._conn, steer=not is_command)
+            handle = await session.accept_prompt(prompt, steer=not is_command)
         try:
             with _store_errors():
                 result = await handle.result()
@@ -221,7 +221,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     "The provider rejected authentication. Check its credentials in /providers.",
                 ) from exc
             raise
-        return schema.PromptResponse(stop_reason=result.stop_reason, usage=result.usage)
+        return schema.PromptResponse(
+            stop_reason=result.stop_reason,
+            usage=result.usage,
+            field_meta={"hrns/prompt/messageId": handle.message_id},
+        )
 
     async def cancel(self, session_id: str, **kwargs: object) -> None:
         # Prefer an active subagent match first so historical child ids copied into a
@@ -328,6 +332,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 "hrns/session/state": True,
                 "hrns/session/activity": self._listable_store is not None,
                 "hrns/providers/manage": self._provider_editor is not None,
+                "hrns/prompt/echo": True,
             },
         )
 

@@ -110,7 +110,10 @@ pub struct Services {
 }
 
 pub enum Action {
-    Prompt(Prompt),
+    Prompt {
+        id: u64,
+        prompt: Prompt,
+    },
     Cancel,
     CancelSubagent(String),
     SetOption {
@@ -376,6 +379,7 @@ pub enum Event {
         close_supported: bool,
         delete_supported: bool,
         title_supported: bool,
+        prompt_echo_supported: bool,
         managed_sessions: bool,
         provider_editor: bool,
         provider_routing: bool,
@@ -475,15 +479,21 @@ pub enum Event {
         session_id: String,
         event: SubagentStreamEvent,
     },
-    UserChunk(String),
+    UserChunk {
+        text: String,
+        message_id: Option<String>,
+        separate_block: bool,
+    },
     Chunk(String),
     Thought(String),
     CommandStatus(String),
     Notice(NoticeEvent),
     Warning(String),
     End {
+        prompt_id: Option<u64>,
         interrupted: bool,
         total_tokens: Option<u64>,
+        message_id: Option<String>,
     },
     Error(String),
     Connecting,

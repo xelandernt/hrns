@@ -24,7 +24,7 @@ class ConnectionEvent:
 
 @dataclass(frozen=True, slots=True)
 class UserMessageReplayed:
-    """A user prompt received through replay or delivered steering."""
+    """A user prompt received from the agent via live echo or session replay."""
 
     session_id: str
     text: str

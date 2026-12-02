@@ -8,7 +8,6 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol, TypeAlias, TypeVar
 
 from acp import schema
-from acp.interfaces import Client
 from pydantic_ai import UsageLimitExceeded
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -425,4 +424,4 @@ class _ToolCallFields:
 @dataclass(frozen=True)
 class SteeringPrompt:
     prompt: tuple[PromptContentBlock, ...]
-    origin: Client | None
+    message_id: str | None = None

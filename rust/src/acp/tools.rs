@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     AvailableCommandInput, CompactionStatus, ContentBlock, Cost, CursorAnchor,
-    CursorAnchorPosition, CursorUpdate, IdleStopReason, Notice, NoticeSeverity, PlanUpdateContent,
-    SessionUpdate, StateUpdate, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolKind,
+    CursorAnchorPosition, CursorUpdate, EmbeddedResourceResource, IdleStopReason, Notice,
+    NoticeSeverity, PlanUpdateContent, SessionUpdate, StateUpdate, ToolCallContent,
+    ToolCallLocation, ToolCallStatus, ToolKind,
 };
+use percent_encoding::percent_decode_str;
 
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use crate::tool_input;
@@ -93,7 +95,13 @@ pub(super) fn text_update(
 ) -> Option<Event> {
     match update {
         SessionUpdate::UserMessageChunk(chunk) => {
-            content_text(&chunk.content).map(|text| Event::UserChunk(text.into_owned()))
+            let message_id = chunk.message_id.map(|id| id.0.to_string());
+            let separate_block = !matches!(chunk.content, ContentBlock::Text(_));
+            content_text(&chunk.content).map(|text| Event::UserChunk {
+                text: text.into_owned(),
+                message_id,
+                separate_block,
+            })
         }
         SessionUpdate::AgentMessageChunk(chunk) => {
             content_text(&chunk.content).map(|text| Event::Chunk(text.into_owned()))
@@ -400,7 +408,22 @@ pub(super) fn content_text(block: &ContentBlock) -> Option<Cow<'_, str>> {
         ContentBlock::Image(_) => Some("[image]".into()),
         ContentBlock::Audio(_) => Some("[audio]".into()),
         ContentBlock::ResourceLink(link) => Some(format!("[resource] {}", link.name).into()),
-        ContentBlock::Resource(_) => Some("[embedded resource]".into()),
+        ContentBlock::Resource(embedded) => {
+            let uri = match &embedded.resource {
+                EmbeddedResourceResource::TextResourceContents(contents) => contents.uri.as_str(),
+                EmbeddedResourceResource::BlobResourceContents(contents) => contents.uri.as_str(),
+                _ => "",
+            };
+            let label = uri
+                .rsplit('/')
+                .next()
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| percent_decode_str(segment).decode_utf8_lossy().into_owned())
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| format!("[Attachment: {}]", sanitize_single_line(name)))
+                .unwrap_or_else(|| "[embedded resource]".into());
+            Some(label.into())
+        }
         _ => None,
     }
 }

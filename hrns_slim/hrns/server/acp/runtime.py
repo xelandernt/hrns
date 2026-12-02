@@ -160,7 +160,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         self._live_history_fallback: list[ModelMessage] | None = None
         self._active_subagents: SubagentSessionRegistry | None = None
         self.interactions = Interactions()
-        self.prompt_origin: Client | None = None
         self._session_store = session_store
         self._persist_lock = asyncio.Lock()
         self._usage_limits = (
@@ -488,20 +487,21 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         return CombinedToolset(list(toolsets)) if toolsets else None
 
     async def record_user_blocks(
-        self, turn: _TurnState, prompt: Sequence[PromptContentBlock]
+        self,
+        turn: _TurnState,
+        prompt: Sequence[PromptContentBlock],
+        *,
+        message_id: str | None = None,
     ) -> str | None:
         if not prompt:
             return None
         state = self.state
-        message_id = f"msg_{uuid4().hex}"
+        message_id = message_id or f"msg_{uuid4().hex}"
         transcript_len_before = len(state.transcript) + len(turn.updates)
         history_len_before = len(state.history)
         for block in prompt:
             update = updates.update_user_message(block, message_id=message_id)
-            if self.attached_client is self.prompt_origin and self.prompt_origin is not None:
-                turn.updates.append(update)
-            else:
-                await self.send_update(turn, update)
+            await self.send_update(turn, update)
         await self._emit_cursor(
             turn,
             anchor=updates.cursor_anchor_user_message(message_id, "before"),
@@ -510,13 +510,18 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         )
         return message_id
 
-    async def execute(self, prompt: list[PromptContentBlock]) -> schema.PromptResponse:
+    async def execute(
+        self,
+        prompt: list[PromptContentBlock],
+        *,
+        message_id: str | None = None,
+    ) -> schema.PromptResponse:
         builtin = self.commands.match_builtin_command(prompt)
         if builtin is not None:
             try:
                 if builtin[0] == "btw":
                     response = await self.commands.handle_btw_command(
-                        self.state, prompt, builtin[1]
+                        self.state, prompt, builtin[1], message_id=message_id
                     )
                     await self.delivery.flush()
                     return response
@@ -524,7 +529,10 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 return schema.PromptResponse(stop_reason="cancelled")
         try:
             response = await self._run_turn(
-                self.state, prompt, prompt_blocks_to_user_content(prompt)
+                self.state,
+                prompt,
+                prompt_blocks_to_user_content(prompt),
+                message_id=message_id,
             )
             await self.delivery.flush()
             return response
@@ -541,6 +549,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         state: SessionState[AgentDepsT],
         prompt: list[PromptContentBlock],
         user_content: list[UserContent],
+        *,
+        message_id: str | None = None,
     ) -> schema.PromptResponse:
         config = state.config
         turn = _TurnState(
@@ -612,13 +622,10 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 )
                 content = self.config.with_subagent_requests(content, requested_subagents)
                 ctx.enqueue(*content)
-                steer_message_id = f"msg_{uuid4().hex}"
+                steer_message_id = pending.message_id or f"msg_{uuid4().hex}"
                 for block in pending.prompt:
                     update = updates.update_user_message(block, message_id=steer_message_id)
-                    if self.attached_client is pending.origin and pending.origin is not None:
-                        turn.updates.append(update)
-                    else:
-                        await self.send_update(turn, update)
+                    await self.send_update(turn, update)
                 await self.config.announce_skills(turn, invoked)
             return node
 
@@ -628,11 +635,11 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             if matched_command is not None:
                 command, arguments = matched_command
                 handled_response, rewritten_text = await self.commands.dispatch_slash_command(
-                    state, turn, prompt, command, arguments
+                    state, turn, prompt, command, arguments, message_id=message_id
                 )
                 if handled_response is not None:
                     return handled_response
-                await self.record_user_blocks(turn, prompt)
+                await self.record_user_blocks(turn, prompt, message_id=message_id)
                 if rewritten_text is not None:
                     user_content = [rewritten_text]
                 # A command that declared ``requires_model=False`` skipped model validation at
@@ -644,7 +651,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             else:
                 skills = await self.config.resolve_skills(prompt)
                 requested_subagents = self.config.resolve_subagents(prompt)
-                await self.record_user_blocks(turn, prompt)
+                await self.record_user_blocks(turn, prompt, message_id=message_id)
             run_input = await self.config.with_skill_instructions(state, user_content, skills)
             run_input = self.config.with_subagent_requests(run_input, requested_subagents)
             await self.config.announce_skills(turn, skills)
@@ -790,7 +797,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 self.observer.interrupted(history)
             with anyio.CancelScope(shield=True):
                 if not turn.updates:
-                    await self.record_user_blocks(turn, prompt)
+                    await self.record_user_blocks(turn, prompt, message_id=message_id)
                 # A result may have been captured before its stream event was delivered.
                 new_messages = interrupted.new_messages() if interrupted is not None else ()
                 for message in new_messages:

@@ -722,12 +722,14 @@ class AcpV2Bridge(AcpClient):
         prompt: list[BaseModel],
         **kwargs: object,
     ) -> _V2.PromptResponse:
-        # The client needs the id of the message this prompt inserted, so it is
-        # allocated per prompt rather than reused from the turn's chunk ids: a steered
-        # prompt joins the running turn but is still its own inserted message.
-        message_id = uuid.uuid4().hex
-        self._messages[(session_id, "user")] = message_id
-        await self._adapter.prompt(session_id=session_id, prompt=_content_blocks(prompt))
+        # Prefer the id the runtime assigned to this prompt's echoed UserMessageChunk;
+        # fall back to a fresh id for adapters that do not report one.
+        fallback_id = uuid.uuid4().hex
+        self._messages[(session_id, "user")] = fallback_id
+        response = await self._adapter.prompt(session_id=session_id, prompt=_content_blocks(prompt))
+        raw_meta = getattr(response, "field_meta", None)
+        assigned = raw_meta.get("hrns/prompt/messageId") if isinstance(raw_meta, dict) else None
+        message_id = assigned if isinstance(assigned, str) and assigned else fallback_id
         return _V2.PromptResponse(message_id=message_id)
 
     async def cancel_session(self, session_id: str, **kwargs: object) -> None:

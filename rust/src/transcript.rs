@@ -55,7 +55,7 @@ impl Transcript {
     }
 
     pub fn push(&mut self, role: Role, text: String) {
-        self.push_entry(role, text, false, false, false);
+        self.push_entry(role, text, None, false, false, false);
     }
 
     pub fn push_notice(&mut self, notice: NoticeEvent) {
@@ -68,13 +68,14 @@ impl Transcript {
             Some(description) => (format!("{}\n{description}", notice.title), true),
             None => (notice.title, false),
         };
-        self.push_entry(role, text, false, false, has_title);
+        self.push_entry(role, text, None, false, false, has_title);
     }
 
     fn push_entry(
         &mut self,
         role: Role,
         mut text: String,
+        id: Option<String>,
         expanded: bool,
         live: bool,
         notice_title: bool,
@@ -100,7 +101,7 @@ impl Transcript {
             detail_lines: Vec::new(),
             preview_start: None,
             shell: false,
-            id: None,
+            id,
             expanded,
             tool_status: None,
             compaction: None,
@@ -462,11 +463,29 @@ impl Transcript {
     }
 
     pub fn append(&mut self, role: Role, text: String) {
-        self.append_chunk(role, text, false, false);
+        self.append_chunk(role, text, None, false, false, false);
+    }
+
+    /// Appends a user-message chunk, starting a new entry whenever `message_id` changes.
+    /// Returns `true` when this chunk starts a new user entry (the first block of a message).
+    pub fn append_user_chunk(
+        &mut self,
+        text: String,
+        message_id: Option<String>,
+        separate_block: bool,
+    ) -> bool {
+        self.append_chunk(Role::User, text, message_id, separate_block, false, false)
     }
 
     pub fn append_thought(&mut self, text: String, live: bool) {
-        self.append_chunk(Role::Thought, text, live && self.show_thoughts, live);
+        self.append_chunk(
+            Role::Thought,
+            text,
+            None,
+            false,
+            live && self.show_thoughts,
+            live,
+        );
     }
 
     pub fn show_details(&mut self, show: bool) {
@@ -500,25 +519,44 @@ impl Transcript {
         self.measured = self.measured.min(self.actions.push(index, live));
     }
 
-    fn append_chunk(&mut self, role: Role, mut text: String, expand_new: bool, live: bool) {
+    fn append_chunk(
+        &mut self,
+        role: Role,
+        mut text: String,
+        message_id: Option<String>,
+        separate_block: bool,
+        expand_new: bool,
+        live: bool,
+    ) -> bool {
         self.output_pending |= !self.following;
         let start = self.replay_from.unwrap_or(0);
+        let same_message = |entry: &Entry| match (entry.id.as_deref(), message_id.as_deref()) {
+            (Some(existing), Some(incoming)) => existing == incoming,
+            (None, None) => true,
+            _ => false,
+        };
         if let Some(index) = self.entries.len().checked_sub(1)
             && index >= start
             && self.entries[index].role == role
+            && same_message(&self.entries[index])
             && (role != Role::Thought || self.actions.can_extend(index))
         {
             let entry = &mut self.entries[index];
             text.retain(|ch| ch == '\n' || !ch.is_control());
             let new_thought =
                 role == Role::Thought && entry.text.trim().is_empty() && !text.trim().is_empty();
+            if separate_block && !entry.text.is_empty() && !text.is_empty() {
+                entry.text.push('\n');
+            }
             entry.text.push_str(&text);
             self.measured = self.measured.min(index);
             if new_thought {
                 self.register_action(index, live);
             }
+            false
         } else {
-            self.push_entry(role, text, expand_new, live, false);
+            self.push_entry(role, text, message_id, expand_new, live, false);
+            true
         }
     }
 }

@@ -341,6 +341,14 @@ impl App {
                 left_budget,
             );
         }
+        let pending_count = self.unconsumed_pending_count();
+        if pending_count > 0 {
+            append_status_field(
+                &mut left,
+                Line::from(format!("{pending_count} pending")),
+                left_budget,
+            );
+        }
         if !self.queue.is_empty() {
             append_status_field(
                 &mut left,
@@ -618,6 +626,12 @@ impl App {
         }
         if let Some(cost) = &self.usage.cost {
             lines.push(Line::from(format!("cost {cost}")).fg(palette.muted));
+        }
+        let pending_count = self.unconsumed_pending_count();
+        if pending_count > 0 {
+            lines.push(Line::from(""));
+            lines.push(heading("Pending"));
+            lines.push(Line::from(format!("{pending_count} waiting")).fg(palette.muted));
         }
         if !self.queue.is_empty() {
             lines.push(Line::from(""));

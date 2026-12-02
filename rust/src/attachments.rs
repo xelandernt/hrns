@@ -20,6 +20,7 @@ const URI_PATH: &AsciiSet = &CONTROLS
     .add(b']')
     .add(b'`');
 
+#[derive(Clone)]
 pub struct Attachment {
     pub name: String,
     pub size: usize,

@@ -641,19 +641,35 @@ through Pydantic AI's native `RunContext.enqueue()` with its default `asap`
 priority. Ongoing tools finish before that boundary; native delivery stamps and
 persists the injected messages. Consumed steering handles share the active turn's
 result, usage, cancellation, or error.
-Messages left unconsumed at turn completion become separate follow-ups ahead of
-explicitly queued work. Idle steering starts a normal turn. ACP wire types and
-methods are unchanged.
+Messages left unconsumed at normal turn completion become separate follow-ups ahead of
+explicitly queued work. Cancelling or failing the active turn also cancels any unconsumed
+steering messages (leaving explicitly queued turns intact). Idle steering starts a
+normal turn.
+
+The runtime unconditionally echoes `user_message_chunk` (with a per-prompt `messageId`)
+when a prompt starts executing or a steering message is injected at `ModelRequestNode`,
+satisfying ACP v2's live-echo requirement and keeping v1 live transcripts chronologically
+aligned with persisted history. `initialize` advertises `_meta["hrns/prompt/echo"]: true`,
+and v1 `PromptResponse` carries `_meta["hrns/prompt/messageId"]` (which the v2 bridge
+surfaces directly as `PromptResponse.messageId`). When connected to an agent that
+advertises `hrns/prompt/echo`, the TUI holds sent messages in a `Pending` section of the
+strip above the composer (distinct from locally `/queue`d items) until the echoed
+`user_message_chunk` lands in the transcript, drops notice-only command entries cleanly
+when their `PromptResponse` arrives without an echo, restores unconsumed pending prompts
+and attachments back into the composer on `Esc` cancel, and clears pending state on
+error/disconnect/session switch. Third-party ACP v1 agents that do not advertise
+`hrns/prompt/echo` fall back to immediate local insertion.
 
 Cancelling an awaiter never cancels execution. Cancellation waits for the active
-turn to settle, and the worker starts pending turns after cancellation or an
-error. Python provides inspection and clearing for separate queued turns.
+turn to settle (cancelling unconsumed steering messages alongside it), and the worker
+starts separate queued turns after cancellation or an error. Python provides inspection
+and clearing for separate queued turns.
 Accepted prompts survive disconnect, their JSON-RPC associations do not, and no
 reconnect resubmits them. The TUI sends concurrent prompts without cancelling
 earlier request workers. `/queue <message>` holds a follow-up and staged attachments
-in the TUI until idle. A bounded preview above the composer shows queued
-message text in order until each prompt is submitted. `/edit-queue` or
-`Shift+Left` from an empty composer moves the last pending message and its
+in the TUI until idle. A bounded preview above the composer shows pending and queued
+message text in distinct sections until each prompt is inserted or submitted. `/edit-queue` or
+`Shift+Left` from an empty composer moves the last locally queued message and its
 attachments into a `/queue` draft for editing.
 
 `RegisteredAgent.cancel_session(session_id)` resolves a session through `get_session`

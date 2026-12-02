@@ -782,12 +782,26 @@ impl App {
         if self.preparing_switch || self.forking {
             return Err(prompt);
         }
-        let mut displayed = prompt.text.clone();
-        for attachment in &prompt.attachments {
-            displayed.push_str(&format!("\n[Attachment: {}]", attachment.name));
-        }
-        if let Err(error) = self.actions.unbounded_send(Action::Prompt(prompt)) {
-            let Action::Prompt(prompt) = error.into_inner() else {
+        let prompt_id = self.next_prompt_id;
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1);
+        let pending_entry = self.features.prompt_echo.then(|| super::PendingPrompt {
+            id: prompt_id,
+            text: prompt.text.clone(),
+            attachments: prompt.attachments.clone(),
+            echoed_message_id: None,
+        });
+        let displayed = (!self.features.prompt_echo).then(|| {
+            let mut displayed = prompt.text.clone();
+            for attachment in &prompt.attachments {
+                displayed.push_str(&format!("\n[Attachment: {}]", attachment.name));
+            }
+            displayed
+        });
+        if let Err(error) = self.actions.unbounded_send(Action::Prompt {
+            id: prompt_id,
+            prompt,
+        }) {
+            let Action::Prompt { prompt, .. } = error.into_inner() else {
                 unreachable!()
             };
             return Err(prompt);
@@ -795,8 +809,12 @@ impl App {
         if self.turns == 0 {
             self.committed_entries = self.transcript.entry_count();
         }
-        self.transcript.push(Role::User, displayed);
-        self.prompted = true;
+        if let Some(pending) = pending_entry {
+            self.pending_prompts.push_back(pending);
+        } else if let Some(displayed) = displayed {
+            self.transcript.push(Role::User, displayed);
+            self.prompted = true;
+        }
         self.turns += 1;
         self.transcript.follow();
         self.status = "Streaming";

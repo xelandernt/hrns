@@ -67,6 +67,10 @@ type ElicitationFuture =
 
 type McpJobFuture = LocalBoxFuture<'static, Event>;
 type AuthJobFuture = LocalBoxFuture<'static, Event>;
+type PromptResult = (
+    u64,
+    Result<agent_client_protocol::v1::schema::PromptResponse, Error>,
+);
 
 struct SessionFeatures {
     list_supported: bool,
@@ -74,6 +78,7 @@ struct SessionFeatures {
     close_supported: bool,
     delete_supported: bool,
     title_supported: bool,
+    prompt_echo_supported: bool,
     provider_editor: bool,
     provider_routing: bool,
 }
@@ -122,6 +127,20 @@ impl SessionHandle<'_> {
                     })
             }
         }
+    }
+
+    fn send_tracked_prompt(
+        &self,
+        prompt_id: u64,
+        prompt: Vec<ContentBlock>,
+        result_tx: mpsc::UnboundedSender<PromptResult>,
+    ) -> Result<(), Error> {
+        self.connection()
+            .prepare_request(PromptRequest::new(self.session_id().clone(), prompt))
+            .on_receiving_result(async move |result| {
+                let _ = result_tx.unbounded_send((prompt_id, result));
+                Ok(())
+            })
     }
 
     async fn read_update(&mut self) -> Result<SessionMessage, Error> {
@@ -338,6 +357,8 @@ struct SessionRunner<'a> {
     btw_starts: FuturesUnordered<btw::BtwStartFuture>,
     btw_cleanups: FuturesUnordered<btw::BtwCleanupFuture>,
     tools: HashMap<String, ToolState>,
+    prompt_result_tx: mpsc::UnboundedSender<PromptResult>,
+    prompt_result_rx: mpsc::UnboundedReceiver<PromptResult>,
     non_child_sessions: NonChildSessions,
     child_tools: HashMap<String, HashMap<String, ToolState>>,
     child_rx: mpsc::UnboundedReceiver<(String, agent_client_protocol::v1::Dispatch)>,
@@ -470,6 +491,7 @@ async fn run_connection(
         && meta_flag(initialized.meta.as_ref(), "hrns/providers/manage");
     let managed_sessions =
         services.managed_sessions && meta_flag(initialized.meta.as_ref(), "hrns/session/activity");
+    let prompt_echo_supported = meta_flag(initialized.meta.as_ref(), "hrns/prompt/echo");
     let caps = initialized.agent_capabilities;
     let features = SessionFeatures {
         list_supported: caps.session_capabilities.list.is_some(),
@@ -477,6 +499,7 @@ async fn run_connection(
         close_supported: caps.session_capabilities.close.is_some(),
         delete_supported: caps.session_capabilities.delete.is_some(),
         title_supported: caps.session_capabilities.title.is_some(),
+        prompt_echo_supported,
         provider_editor,
         provider_routing: !provider_editor && caps.providers.is_some(),
     };
@@ -546,6 +569,7 @@ async fn run_connection(
         meta,
     );
 
+    let (prompt_result_tx, prompt_result_rx) = mpsc::unbounded();
     let mut runner = SessionRunner {
         session: SessionHandle::Active(session),
         cwd,
@@ -568,6 +592,8 @@ async fn run_connection(
         btw_starts: FuturesUnordered::new(),
         btw_cleanups: FuturesUnordered::new(),
         tools: HashMap::new(),
+        prompt_result_tx,
+        prompt_result_rx,
         non_child_sessions,
         child_tools: HashMap::new(),
         child_rx,
@@ -796,6 +822,7 @@ fn emit_ready(
         close_supported: features.close_supported,
         delete_supported: features.delete_supported,
         title_supported: features.title_supported,
+        prompt_echo_supported: features.prompt_echo_supported,
         managed_sessions,
         provider_editor: features.provider_editor,
         provider_routing: features.provider_routing,
@@ -933,6 +960,11 @@ impl SessionRunner<'_> {
                 },
                 update = self.session.read_update().fuse() => {
                     self.handle_update(update?).await?;
+                }
+                prompt_result = self.prompt_result_rx.next().fuse() => {
+                    if let Some((prompt_id, result)) = prompt_result {
+                        self.handle_prompt_response(Some(prompt_id), result);
+                    }
                 }
                 child = self.child_rx.next().fuse() => {
                     if let Some((child_session_id, dispatch)) = child {

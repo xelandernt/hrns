@@ -28,23 +28,42 @@ use super::tools::{subagent_stream_update, text_update};
 use super::{Event, PermissionChoice, PermissionRequest, SessionRunner, elicitation_session_id};
 
 impl SessionRunner<'_> {
+    pub(super) fn handle_prompt_response(
+        &self,
+        prompt_id: Option<u64>,
+        result: Result<agent_client_protocol::v1::schema::PromptResponse, Error>,
+    ) {
+        let (interrupted, total_tokens, message_id) = match result {
+            Ok(response) => {
+                let message_id = response
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("hrns/prompt/messageId"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                (
+                    response.stop_reason == StopReason::Cancelled,
+                    response.usage.map(|usage| usage.total_tokens),
+                    message_id,
+                )
+            }
+            Err(error) => {
+                self.send_event(Event::Error(error.message));
+                (true, None, None)
+            }
+        };
+        self.send_event(Event::End {
+            prompt_id,
+            interrupted,
+            total_tokens,
+            message_id,
+        });
+    }
+
     pub(super) async fn handle_update(&mut self, update: SessionMessage) -> Result<(), Error> {
         match update {
             SessionMessage::PromptResponse(result) => {
-                let (interrupted, total_tokens) = match result {
-                    Ok(response) => (
-                        response.stop_reason == StopReason::Cancelled,
-                        response.usage.map(|usage| usage.total_tokens),
-                    ),
-                    Err(error) => {
-                        self.send_event(Event::Error(error.message));
-                        (true, None)
-                    }
-                };
-                self.send_event(Event::End {
-                    interrupted,
-                    total_tokens,
-                });
+                self.handle_prompt_response(None, result);
             }
             SessionMessage::Message(dispatch) => {
                 self.dispatch_session_message(dispatch.into_raw()).await?;
