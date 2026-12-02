@@ -208,12 +208,13 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         turn, ``spent`` includes the committed session cost and completed requests in
         the run.
         """
-        if response is None:
+        total = state.cost if spent is None else spent
+        if response is None and total is None:
             return
         self._compacted_tokens = None
         update = self._build_usage_update(
             state,
-            used_tokens=_context_tokens(response),
+            used_tokens=_context_tokens(response) if response is not None else None,
             spent=spent,
         )
         if update is None or update == self._usage_update:
@@ -221,13 +222,21 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         self._usage_update = update
         await self._runtime.deliver_update(update)
 
-    async def emit_live_usage(self, state: SessionState[AgentDepsT], run: _LiveUsage) -> None:
+    async def emit_live_usage(
+        self,
+        state: SessionState[AgentDepsT],
+        run: _LiveUsage,
+        *,
+        turn_cost: Decimal | None = None,
+    ) -> None:
         """Follow a running turn with the gauge as soon as a request has completed.
 
         Waiting for the prompt to return leaves the readout empty or stuck on the previous
         turn for the whole run, which is the longest stretch a person watches it. The run
         handle reports the requests finished so far; a custom ``AbstractAgent`` need not
         support that live view, and the end of the turn still reports the gauge then.
+        ``turn_cost`` carries spend already accumulated by earlier sub-runs in the same
+        turn (e.g. before a deferred tool-approval pause) so resuming does not drop it.
         """
         try:
             usage = run.usage
@@ -235,6 +244,8 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         except Exception:
             return
         spent = state.cost
+        if turn_cost is not None:
+            spent = (spent or Decimal(0)) + turn_cost
         if usage.cost is not None:
             spent = (spent or Decimal(0)) + usage.cost
         await self.emit_usage(state, response=response, spent=spent)

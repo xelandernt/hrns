@@ -354,6 +354,16 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
         if delivery is not None and delivery is not asyncio.current_task():
             delivery.cancel()
 
+    async def flush_post_attach(self) -> None:
+        """Wait for any pending post-attach notifications to be enqueued.
+
+        Ensures post-attach updates (such as inherited ``UsageUpdate`` on
+        ``session/fork``) are ordered ahead of the first prompt's updates.
+        """
+        post_attach = self._post_attach_task
+        if post_attach is not None and not post_attach.done():
+            await asyncio.gather(post_attach, return_exceptions=True)
+
     async def flush(self) -> None:
         """Wait until updates already queued for the attached client have been sent.
 

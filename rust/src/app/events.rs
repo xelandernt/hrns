@@ -269,7 +269,11 @@ impl App {
             }
             Event::Usage { context, cost } => {
                 self.usage.context = context;
-                self.usage.cost = cost;
+                // Preserve the last reported cost when a context-only UsageUpdate omits it;
+                // session and model switches clear `self.usage` explicitly.
+                if cost.is_some() {
+                    self.usage.cost = cost;
+                }
             }
             Event::SessionClosed(id) => {
                 self.command_status =

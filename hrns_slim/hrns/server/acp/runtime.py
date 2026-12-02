@@ -516,6 +516,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         *,
         message_id: str | None = None,
     ) -> schema.PromptResponse:
+        await self.delivery.flush_post_attach()
         builtin = self.commands.match_builtin_command(prompt)
         if builtin is not None:
             try:
@@ -743,7 +744,9 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                             # A tool call means its request completed, so the gauge can
                             # follow the turn instead of waiting for it to end.
                             if isinstance(event, (FunctionToolCallEvent, OutputToolCallEvent)):
-                                await self.events.emit_live_usage(state, stream)
+                                await self.events.emit_live_usage(
+                                    state, stream, turn_cost=usage.cost
+                                )
 
                         if self.observer is not None:
                             result = await self.observer.consume(
@@ -777,6 +780,10 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         except (asyncio.CancelledError, _TurnCancelled) as exc:
             subagent_registry.cancel_all()
             interrupted = RunCancelled.from_cancellation(exc)
+            if interrupted is not None:
+                usage += interrupted.usage
+            elif captured:
+                _accumulate_captured_usage(usage, captured, history)
             partial_history = (
                 (interrupted.all_messages() if interrupted is not None else [])
                 or captured
@@ -789,6 +796,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 if tail.state == "interrupted" and not tail.parts:
                     partial_history = partial_history[:-1]
             history = repair_messages(partial_history)
+            last_response = _last_response(history)
             # Providers don't receive the lifecycle state of a partial response.
             history.append(
                 ModelRequest(parts=[UserPromptPart("[hrns] The preceding turn was interrupted.")])
@@ -818,8 +826,12 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 await self.events.finish_outstanding_compactions(
                     turn, status="cancelled", record=True
                 )
+                if usage.cost is not None:
+                    state.cost = (state.cost or Decimal(0)) + usage.cost
+                await self.events.emit_usage(state, response=last_response)
                 state.history = history
                 await self.commit_turn(state, turn)
+                await self.delivery.flush()
             raise
         except (ModelConnectionError, UsageLimitExceeded) as exc:
             await subagent_registry.cancel_and_drain()

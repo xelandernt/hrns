@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CloseSessionRequest, ContentBlock, CreateElicitationRequest,
+    CancelNotification, CloseSessionRequest, ContentBlock, Cost, CreateElicitationRequest,
     ForkSessionRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
     TextContent,
@@ -25,6 +25,11 @@ pub(super) struct ActiveBtw {
     pub(super) request_id: u64,
     session: SessionHandle<'static>,
     cancel_requested: bool,
+    /// Cumulative cost inherited from the parent session via the fork's initial
+    /// `UsageUpdate`, subtracted from later updates so the modal displays only
+    /// the one-time `/btw` spend.
+    baseline_cost: Option<(f64, String)>,
+    saw_output: bool,
 }
 
 impl ActiveBtw {
@@ -112,6 +117,8 @@ pub(super) fn spawn_btw_start(
             request_id,
             session: handle,
             cancel_requested: false,
+            baseline_cost: None,
+            saw_output: false,
         }))
     }
     .boxed_local()
@@ -172,7 +179,7 @@ pub(super) async fn handle_btw_update(
     non_child_sessions: &NonChildSessions,
     cleanups: &mut FuturesUnordered<BtwCleanupFuture>,
 ) -> Result<(), Error> {
-    let Some(btw) = active.as_ref() else {
+    let Some(btw) = active.as_mut() else {
         return Ok(());
     };
     let request_id = btw.request_id;
@@ -200,7 +207,7 @@ pub(super) async fn handle_btw_update(
             }
         }
         SessionMessage::Message(dispatch) => {
-            dispatch_btw_message(request_id, dispatch.into_raw(), events).await?;
+            dispatch_btw_message(btw, dispatch.into_raw(), events).await?;
         }
         _ => {}
     }
@@ -208,14 +215,19 @@ pub(super) async fn handle_btw_update(
 }
 
 async fn dispatch_btw_message(
-    request_id: u64,
+    btw: &mut ActiveBtw,
     dispatch: agent_client_protocol::Dispatch,
     events: &Events,
 ) -> Result<(), Error> {
+    let request_id = btw.request_id;
     MatchDispatch::new(dispatch)
         .if_notification(async |notification: SessionNotification| {
             match notification.update {
+                SessionUpdate::UserMessageChunk(_) => {
+                    btw.saw_output = true;
+                }
                 SessionUpdate::AgentMessageChunk(chunk) => {
+                    btw.saw_output = true;
                     if let Some(text) = content_text(&chunk.content) {
                         let _ = events.unbounded_send(Event::BtwChunk {
                             request_id,
@@ -224,13 +236,35 @@ async fn dispatch_btw_message(
                     }
                 }
                 SessionUpdate::Notice(notice) => {
+                    btw.saw_output = true;
                     if let Some(notice) = parse_notice(notice) {
                         let _ = events.unbounded_send(Event::BtwNotice { request_id, notice });
                     }
                 }
                 SessionUpdate::UsageUpdate(usage) => {
-                    if let Some(cost) = usage.cost.as_ref().and_then(format_cost) {
-                        let _ = events.unbounded_send(Event::BtwCost { request_id, cost });
+                    if let Some(cost) = usage.cost.as_ref() {
+                        if !btw.saw_output && btw.baseline_cost.is_none() {
+                            if cost.amount.is_finite() {
+                                btw.baseline_cost = Some((cost.amount, cost.currency.clone()));
+                            }
+                        } else {
+                            let delta = match &btw.baseline_cost {
+                                Some((base_amount, base_currency))
+                                    if *base_currency == cost.currency
+                                        && cost.amount.is_finite() =>
+                                {
+                                    let diff = (cost.amount - base_amount).max(0.0);
+                                    Cost::new(diff, cost.currency.clone())
+                                }
+                                _ => cost.clone(),
+                            };
+                            if let Some(formatted) = format_cost(&delta) {
+                                let _ = events.unbounded_send(Event::BtwCost {
+                                    request_id,
+                                    cost: formatted,
+                                });
+                            }
+                        }
                     }
                 }
                 _ => {}
