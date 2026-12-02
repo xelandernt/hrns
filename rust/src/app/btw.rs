@@ -204,6 +204,7 @@ impl BtwModal {
                 Line::from("↑/↓ scroll · Esc cancel & close").fg(palette.muted)
             } else {
                 match &self.copy_result {
+                    #[cfg(any(windows, target_os = "macos", target_family = "wasm"))]
                     Some(Ok(CopyOutcome::Copied)) => Line::from(vec![
                         "✓ Copied".fg(palette.success).bold(),
                         " · ↑/↓ scroll · Esc/Enter/q close".fg(palette.muted),

@@ -53,6 +53,7 @@ pub enum CopyTarget {
 }
 
 pub enum CopyOutcome {
+    #[cfg(any(windows, target_os = "macos", target_family = "wasm"))]
     Copied,
     #[cfg(not(target_family = "wasm"))]
     Sent,
@@ -559,6 +560,7 @@ impl App {
                 }
             }
             CopyTarget::Command => match result {
+                #[cfg(any(windows, target_os = "macos", target_family = "wasm"))]
                 Ok(CopyOutcome::Copied) => self.command_status = Some("Copied".into()),
                 #[cfg(not(target_family = "wasm"))]
                 Ok(CopyOutcome::Sent) => {
