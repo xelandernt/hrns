@@ -23,7 +23,7 @@ use crate::acp::{
     self, Actions, ClientIoMode, Connection, Event, Events, Services, SessionConnection,
     SessionTarget,
 };
-use crate::app::{App, Key, LocalEffect, Startup};
+use crate::app::{App, CopyOutcome, Key, LocalEffect, Startup};
 use crate::attachments;
 use crate::model_options::ModelOptionsProfile;
 use crate::socket;
@@ -402,12 +402,11 @@ fn local_effect(
             let _ = requests.unbounded_send(Connection::Switch(target));
         }
         LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
-        LocalEffect::Copy(text) => {
-            if let Err(error) = copy_to_clipboard(&text) {
-                app.event(Event::Error(format!(
-                    "Could not copy to the clipboard: {error}"
-                )));
-            }
+        LocalEffect::Copy { text, target } => {
+            app.copy_finished(
+                target,
+                copy_to_clipboard(&text).map_err(|err| err.to_string()),
+            );
         }
         LocalEffect::OpenUrl(url) => {
             if !crate::elicitation::is_safe_http_url(&url) {
@@ -622,9 +621,21 @@ fn write_export_file(
     ))
 }
 
-fn copy_to_clipboard(text: &str) -> io::Result<()> {
+fn copy_to_clipboard(text: &str) -> io::Result<CopyOutcome> {
+    #[cfg(windows)]
+    if !over_ssh() {
+        return match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+            Ok(()) => Ok(CopyOutcome::Copied),
+            Err(native_error) => send_terminal_clipboard(text).map_err(|terminal_error| {
+                io::Error::other(format!(
+                    "Windows clipboard: {native_error}; terminal clipboard: {terminal_error}"
+                ))
+            }),
+        };
+    }
+
     #[cfg(target_os = "macos")]
-    if env::var_os("SSH_CONNECTION").is_none() {
+    if !over_ssh() {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
@@ -641,13 +652,25 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
         let status = child.wait()?;
         written?;
         return if status.success() {
-            Ok(())
+            Ok(CopyOutcome::Copied)
         } else {
             Err(io::Error::other(format!("pbcopy exited with {status}")))
         };
     }
 
-    crossterm::execute!(stdout(), CopyToClipboard::to_clipboard_from(text))
+    send_terminal_clipboard(text)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn over_ssh() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .any(|name| env::var_os(name).is_some())
+}
+
+fn send_terminal_clipboard(text: &str) -> io::Result<CopyOutcome> {
+    crossterm::execute!(stdout(), CopyToClipboard::to_clipboard_from(text))?;
+    Ok(CopyOutcome::Sent)
 }
 
 async fn supervise(

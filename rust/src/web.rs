@@ -23,7 +23,7 @@ use ws_stream_wasm::{WsErr, WsMessage, WsMeta};
 use crate::acp::{
     self, ClientIoMode, Connection, Event, Services, SessionConnection, SessionTarget,
 };
-use crate::app::{App, Key, LocalEffect, Startup};
+use crate::app::{App, CopyOutcome, CopyTarget, Key, LocalEffect, Startup};
 use crate::attachments::{Attachment, MAX_FILE_BYTES};
 use crate::socket;
 use crate::transcript::ACTION_FRAME_MILLIS;
@@ -240,7 +240,7 @@ fn apply_effect(
                 result: Err(message),
             });
         }
-        LocalEffect::Copy(text) => copy(app, &text),
+        LocalEffect::Copy { text, target } => copy(app, &text, target),
         LocalEffect::Export {
             path,
             default_name,
@@ -573,18 +573,27 @@ fn bind_wheel(terminal: &HtmlElement, app: Rc<RefCell<App>>) -> io::Result<Liste
     })
 }
 
-fn copy(app: &Rc<RefCell<App>>, text: &str) {
+fn copy(app: &Rc<RefCell<App>>, text: &str, target: CopyTarget) {
     let Some(window) = window() else {
+        app.borrow_mut()
+            .copy_finished(target, Err("Browser window unavailable".into()));
         return;
     };
-    let write = window.navigator().clipboard().write_text(text);
+    let navigator = window.navigator();
+    let clipboard = navigator.clipboard();
+    if clipboard.is_undefined() || clipboard.is_null() {
+        app.borrow_mut()
+            .copy_finished(target, Err("Browser clipboard unavailable".into()));
+        return;
+    }
+    let write = clipboard.write_text(text);
     let app = Rc::clone(app);
     wasm_bindgen_futures::spawn_local(async move {
-        if JsFuture::from(write).await.is_err() {
-            app.borrow_mut().event(Event::Error(
-                "Could not copy to the browser clipboard".into(),
-            ));
-        }
+        let result = JsFuture::from(write)
+            .await
+            .map(|_| CopyOutcome::Copied)
+            .map_err(|_| "Browser denied clipboard access".into());
+        app.borrow_mut().copy_finished(target, result);
     });
 }
 

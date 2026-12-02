@@ -46,8 +46,23 @@ use crate::transcript::Transcript;
 use completion::{command_spans, is_local_command, queued_tail_offset, slash_command};
 use queue::{PendingPrompt, QueuedCommandOutcome, QueuedEntry};
 
+#[derive(Clone, Copy)]
+pub enum CopyTarget {
+    Command,
+    Btw(u64),
+}
+
+pub enum CopyOutcome {
+    Copied,
+    #[cfg(not(target_family = "wasm"))]
+    Sent,
+}
+
 pub enum LocalEffect {
-    Copy(String),
+    Copy {
+        text: String,
+        target: CopyTarget,
+    },
     OpenUrl(String),
     TerminalAuth {
         request: TerminalAuthRequest,
@@ -532,6 +547,29 @@ impl App {
         self.elicitations
             .front()
             .is_some_and(|pending| pending.session_scoped)
+    }
+
+    pub fn copy_finished(&mut self, target: CopyTarget, result: Result<CopyOutcome, String>) {
+        match target {
+            CopyTarget::Btw(request_id) => {
+                if let Some(modal) = &mut self.btw
+                    && modal.request_id == request_id
+                {
+                    modal.copy_result = Some(result);
+                }
+            }
+            CopyTarget::Command => match result {
+                Ok(CopyOutcome::Copied) => self.command_status = Some("Copied".into()),
+                #[cfg(not(target_family = "wasm"))]
+                Ok(CopyOutcome::Sent) => {
+                    self.command_status = Some("Sent to terminal · try pasting".into());
+                }
+                Err(error) => self.transcript.push(
+                    crate::transcript::Role::Error,
+                    format!("Could not copy to the clipboard: {error}"),
+                ),
+            },
+        }
     }
 
     pub fn palette(&self) -> Palette {

@@ -389,7 +389,10 @@ impl App {
                         "Wait for the turn to finish before copying".into(),
                     );
                 } else if let Some(text) = self.transcript.latest_agent() {
-                    self.push_local_effect(LocalEffect::Copy(text.to_owned()));
+                    self.push_local_effect(LocalEffect::Copy {
+                        text: text.to_owned(),
+                        target: super::CopyTarget::Command,
+                    });
                 } else {
                     self.command_status = Some("No completed response to copy".into());
                 }

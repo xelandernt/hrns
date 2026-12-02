@@ -8,7 +8,7 @@ use crate::acp::{Action, NoticeEvent};
 use crate::theme::Palette;
 use crate::transcript::{Role, Transcript, wrap};
 
-use super::{App, Key, LocalEffect};
+use super::{App, CopyOutcome, CopyTarget, Key, LocalEffect};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -21,7 +21,7 @@ pub(super) struct BtwModal {
     pub(super) streaming: bool,
     pub(super) error: Option<String>,
     pub(super) cost: Option<String>,
-    pub(super) copied: bool,
+    pub(super) copy_result: Option<Result<CopyOutcome, String>>,
     pub(super) area: Rect,
 }
 
@@ -36,7 +36,7 @@ impl BtwModal {
             streaming: true,
             error: None,
             cost: None,
-            copied: false,
+            copy_result: None,
             area: Rect::default(),
         }
     }
@@ -202,15 +202,26 @@ impl BtwModal {
         if footer_height > 0 {
             let footer = if self.streaming {
                 Line::from("↑/↓ scroll · Esc cancel & close").fg(palette.muted)
-            } else if self.copied {
-                Line::from(vec![
-                    "✓ Copied".fg(palette.success).bold(),
-                    " · ↑/↓ scroll · Esc/Enter/q close".fg(palette.muted),
-                ])
-            } else if !self.answer.trim().is_empty() {
-                Line::from("c copy · ↑/↓ scroll · Esc/Enter/q close").fg(palette.muted)
             } else {
-                Line::from("Esc/Enter/q close").fg(palette.muted)
+                match &self.copy_result {
+                    Some(Ok(CopyOutcome::Copied)) => Line::from(vec![
+                        "✓ Copied".fg(palette.success).bold(),
+                        " · ↑/↓ scroll · Esc/Enter/q close".fg(palette.muted),
+                    ]),
+                    #[cfg(not(target_family = "wasm"))]
+                    Some(Ok(CopyOutcome::Sent)) => {
+                        Line::from("Sent to terminal · try pasting · Esc/Enter/q close")
+                            .fg(palette.muted)
+                    }
+                    Some(Err(error)) => Line::from(vec![
+                        "Copy failed · c retry: ".fg(palette.error).bold(),
+                        error.as_str().fg(palette.error),
+                    ]),
+                    None if !self.answer.trim().is_empty() => {
+                        Line::from("c copy · ↑/↓ scroll · Esc/Enter/q close").fg(palette.muted)
+                    }
+                    None => Line::from("Esc/Enter/q close").fg(palette.muted),
+                }
             };
             frame.render_widget(Paragraph::new(footer), footer_area);
         }
@@ -305,9 +316,12 @@ impl App {
             Key::Escape => self.close_btw(),
             Key::Enter | Key::Text('q') if !modal.streaming => self.close_btw(),
             Key::Text('c') if !modal.streaming && !modal.answer.trim().is_empty() => {
-                modal.copied = true;
-                let text = modal.answer.trim().to_owned();
-                self.push_local_effect(LocalEffect::Copy(text));
+                modal.copy_result = None;
+                let effect = LocalEffect::Copy {
+                    text: modal.answer.trim().to_owned(),
+                    target: CopyTarget::Btw(modal.request_id),
+                };
+                self.push_local_effect(effect);
             }
             Key::HistoryUp | Key::Text('k') => modal.transcript.scroll(-1),
             Key::HistoryDown | Key::Text('j') => modal.transcript.scroll(1),

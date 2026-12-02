@@ -650,7 +650,10 @@ impl App {
                 self.push_local_effect(LocalEffect::OpenUrl(url));
             }
             Outcome::CopyUrl(url) => {
-                self.push_local_effect(LocalEffect::Copy(url));
+                self.push_local_effect(LocalEffect::Copy {
+                    text: url,
+                    target: super::CopyTarget::Command,
+                });
             }
         }
     }

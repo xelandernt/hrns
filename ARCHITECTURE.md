@@ -70,9 +70,11 @@ browser advertises no client filesystem, terminal or MCP capability and serves
 no workspace callback; only its own file chooser and clipboard act on user
 input. Deployments that need those capabilities use the native client.
 
-Native clipboard actions, including provider sign-in, use the system pasteboard
-on local macOS sessions. SSH sessions and other native platforms send OSC 52
-to the terminal.
+Native clipboard actions, including `/copy` and `/btw` copy, run in the TUI client.
+Local Windows sessions use the system clipboard via `arboard` and fall back to OSC 52
+if that write fails. Local macOS sessions use `pbcopy`; SSH sessions and other native
+platforms send OSC 52 to the terminal. The TUI distinguishes a successful native or
+browser clipboard write from an unconfirmed terminal send.
 
 The shared `/attach` command stages an embedded ACP resource when the runtime
 advertises embedded context. The native frontend reads the supplied path away

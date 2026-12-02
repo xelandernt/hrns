@@ -161,7 +161,8 @@ The composer offers four live completion triggers:
 - `/thoughts` — toggle reasoning/thought blocks
 - `/plan` — toggle the agent plan pane
 - `/find <text>` — search the transcript
-- `/copy`, `/export [path]` — copy or export the transcript as Markdown
+- `/copy` — copy the latest completed reply. In `/btw`, press `c` to copy the side answer. If hrns says “Sent to terminal”, try pasting to confirm the copy.
+- `/export [path]` — export the transcript as Markdown
 - `/permissions [ask|reads|all]` — change tool approval mode for this session
 - `/yolo` — shortcut for `/permissions all` plus `/details off` for the current session
 - `/theme` — switch between dark and light themes
