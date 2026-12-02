@@ -13,7 +13,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 
 from hrns.server.capabilities import AskUser, Coder, Compaction, Plan, Skills, SubAgents
-from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings
+from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings, WorkspaceSettings
 
 from ._workspace import host_overflow_store, host_workspace, report_tool_errors
 from .approvals import require_approval
@@ -28,6 +28,7 @@ def build_agent(
     coder: Coder | None = None,
     skills: SkillsSettings | None = None,
     subagents: SubAgentsSettings | None = None,
+    workspace: WorkspaceSettings | None = None,
     model_settings: ModelSettings | None = None,
     approval: bool = True,
     _allow_unconfigured: bool = False,
@@ -50,6 +51,9 @@ def build_agent(
     :class:`~hrns.shared.config.SubAgentsSettings` to add directories or disable
     delegation.
 
+    Shell commands inherit the hrns process environment by default. Pass
+    :class:`~hrns.shared.config.WorkspaceSettings` to limit inheritance.
+
     Large tool results are saved to the workspace for bounded retrieval. Context is
     managed by :class:`~hrns.server.capabilities.Compaction` (automatic and manual
     ``/compact`` summarizing compaction).
@@ -65,7 +69,9 @@ def build_agent(
     resolved_subagents = SubAgents.from_settings(
         subagents or SubAgentsSettings(), cwd=cwd, approval=approval
     )
-    workspace = host_workspace(cwd)
+    resolved_workspace = host_workspace(
+        cwd, inherit_env=workspace.inherit_env if workspace else None
+    )
     return Agent[None, str | DeferredToolRequests](
         selected,
         deps_type=type(None),
@@ -75,12 +81,12 @@ def build_agent(
         capabilities=[
             RetryOnModelErrors[None](retry_on=(ModelConnectionError,)),
             report_tool_errors(),
-            workspace,
+            resolved_workspace,
             coder or Coder(sub_agents=False),
             # Post-execution hooks run in reverse order, so spills see the
             # result before Coder's truncation. An explicit workspace keeps
             # the dedicated result readers available alongside read_file.
-            ToolOutputLimits(store=host_overflow_store(workspace.working_dir)),
+            ToolOutputLimits(store=host_overflow_store(resolved_workspace.working_dir)),
             Compaction(),
             Plan(),
             AskUser(),

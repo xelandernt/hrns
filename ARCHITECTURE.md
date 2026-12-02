@@ -594,6 +594,17 @@ runtime handles deferred tool approvals for the parent run, and the delegated
 run has no way to request those approvals. Callers can supply a custom
 `Coder` when they manage delegation and approvals themselves.
 
+Built-in shell commands use the hrns host workspace. At agent construction, hrns passes a
+snapshot of its process environment to the workspace capability, or just the named variables
+when `[workspace].inherit_env` is configured. The platform backend adds its normal startup
+variables in either case. The setting does not affect client-owned ACP terminals or change
+the hrns process environment. Workspace capability representations redact inherited values.
+The unauthenticated `hrns serve` CLI refuses to bind to anything other than a loopback IP
+address unless the operator has explicitly configured `inherit_env` (including `[]`).
+
+The harness shares the workspace command environment with its detached shell supervisor.
+The limitation and upstream follow-up are tracked in [MAINTENANCE.md](MAINTENANCE.md#detached-shell-supervisor-environment).
+
 The built-in agent saves tool results that reach the upstream 10,000-character
 threshold under `.pydantic-ai-harness/tool-output` in its workspace. The spill
 hook runs before `Coder` truncates results. The model receives a preview and can

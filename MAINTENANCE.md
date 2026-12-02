@@ -123,4 +123,18 @@ when upgrading `pydantic-ai-slim` and `pydantic-ai-harness` (still unfixed on `m
     `hrns_slim/hrns/server/_workspace.py` uses `LocalFileOverflowStore` rooted at
     `<working_dir>/.pydantic-ai-harness/tool-output` on `win32`.
 
+## Detached shell supervisor environment
+
+When upgrading `pydantic-ai-harness`, check for a supported way to set the environment
+of the requested command separately from the detached shell launcher and supervisor.
+In `0.74.0`, they share the workspace command environment. On macOS, exporting
+`SHELLOPTS=noexec` reproduced `Shell supervisor exited with 0` before the command ran.
+An explicit `[workspace] inherit_env` allowlist that omits `SHELLOPTS` avoids the failure.
+
+Keep detached jobs and full inheritance by default until the harness offers that hook.
+Once available, keep the supervisor on the platform startup environment and apply the
+configured inheritance policy only to the requested command. Verify that detached job
+handles, logs, and exit status still work, and that proxy and CA variables still reach
+commands under both full and allowlisted inheritance.
+
 

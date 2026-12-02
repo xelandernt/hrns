@@ -185,6 +185,32 @@ class ThinkingSettings(BaseModel):
         return tuple(dict.fromkeys(value))
 
 
+class WorkspaceSettings(BaseModel):
+    """Environment inheritance for commands on the hrns host."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    inherit_env: tuple[str, ...] | None = Field(
+        default=None,
+        description=(
+            "Exact environment variable names to inherit in addition to the platform's startup "
+            "variables. Omit to inherit the full hrns process environment; use [] for startup "
+            "variables only."
+        ),
+    )
+
+    @field_validator("inherit_env")
+    @classmethod
+    def validate_inherit_env(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is not None and any(
+            not name.strip() or "=" in name or "\0" in name for name in value
+        ):
+            raise ValueError(
+                "inherit_env must contain variable names, not assignments or empty strings."
+            )
+        return value
+
+
 class SkillsSettings(BaseModel):
     """Agent Skills: where they come from and which ones this deployment exposes.
 
@@ -389,6 +415,7 @@ class HrnsConfig(BaseSettings):
         description="Reasoning-effort policy for ACP sessions.",
     )
     mcp: McpSettings = Field(default_factory=McpSettings)
+    workspace: WorkspaceSettings = Field(default_factory=WorkspaceSettings)
     skills: SkillsSettings = Field(
         default_factory=SkillsSettings,
         description="Agent Skills: discovery libraries and selection.",

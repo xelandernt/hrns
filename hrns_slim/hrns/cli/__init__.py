@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import sys
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated
 
@@ -19,6 +20,7 @@ from .common import (
     ExcludeToolOption,
     RepeatedStringOption,
     ToolOption,
+    _config,
     _namespace,
     _require_server_extra,
 )
@@ -244,6 +246,7 @@ def _agent_command(
 
 def _acp_command(
     *,
+    config: ConfigOption = None,
     model: Annotated[
         str | None, Parameter(help="Pydantic AI model id; defaults to HRNS_MODEL.")
     ] = None,
@@ -253,12 +256,14 @@ def _acp_command(
     from ..server.acp import run_acp_stdio
     from ..server.agent import build_agent
 
-    run_acp_stdio(lambda _session: build_agent(model, cwd=cwd))
+    settings = _config(_namespace(config=config))
+    run_acp_stdio(lambda _session: build_agent(model, cwd=cwd, workspace=settings.workspace))
     return EXIT_OK
 
 
 def _serve_command(
     *,
+    config: ConfigOption = None,
     model: Annotated[
         str | None, Parameter(help="Pydantic AI model id; defaults to HRNS_MODEL.")
     ] = None,
@@ -281,13 +286,23 @@ def _serve_command(
     from ..server.agent import build_agent
     from ..server.fastapi import _ACP_MESSAGE_LIMIT
 
+    settings = _config(_namespace(config=config))
+    try:
+        loopback = ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback and settings.workspace.inherit_env is None:
+        raise HrnsClientError(
+            "hrns serve requires an explicit [workspace] inherit_env allowlist when --host "
+            "is not a loopback IP address. Set inherit_env = [] to pass only startup variables."
+        )
     server = AcpServer[None]()
     workspace_root = Path(cwd).expanduser().resolve()
     if not workspace_root.is_dir():
         raise HrnsClientError("The server workspace root must be an existing directory.")
     server.add_agent(
         "agent",
-        factory=lambda session: build_agent(model, cwd=session.cwd),
+        factory=lambda session: build_agent(model, cwd=session.cwd, workspace=settings.workspace),
         workspace_root=workspace_root,
     )
 

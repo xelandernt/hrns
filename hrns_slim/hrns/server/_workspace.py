@@ -207,11 +207,27 @@ def host_workspace_backend(cwd: str | Path) -> WorkspaceBackend:
     return LocalWorkspaceBackend(cwd)
 
 
-def host_workspace(cwd: str | Path) -> LocalWorkspace[None]:
-    """Return the host workspace capability for the current platform."""
+class _CommandEnvironment(dict[str, str]):
+    """Keep inherited values out of the workspace capability's dataclass repr."""
+
+    def __repr__(self) -> str:
+        return "<redacted command environment>"
+
+
+def host_workspace(
+    cwd: str | Path, *, inherit_env: tuple[str, ...] | None = None
+) -> LocalWorkspace[None]:
+    """Return the host workspace capability with the configured command environment."""
+    # The backend adds its own startup variables. os.environ handles case-insensitive
+    # name lookup on Windows; use canonical keys there to avoid duplicate spellings.
+    if inherit_env is None:
+        env = _CommandEnvironment(os.environ)
+    else:
+        names = (name.upper() for name in inherit_env) if sys.platform == "win32" else inherit_env
+        env = _CommandEnvironment((name, os.environ[name]) for name in names if name in os.environ)
     if sys.platform == "win32":
-        return _HrnsWindowsWorkspace(cwd)
-    return LocalWorkspace[None](cwd)
+        return _HrnsWindowsWorkspace(cwd, env=env)
+    return LocalWorkspace[None](cwd, env=env)
 
 
 def host_overflow_store(working_dir: str | Path) -> OverflowStore | WorkspaceOverflowStore:

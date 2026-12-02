@@ -221,6 +221,33 @@ Each `[mcp.servers.<name>]` table sets either `command` (stdio) or `url` (HTTP/S
 
 See [Skills](../runtime/skills.md) and [Subagents](../runtime/subagents.md) for discovery precedence and file formats.
 
+### `[workspace]`: shell environment
+
+On Windows, macOS, and Linux, built-in shell commands inherit the full environment of the
+running hrns process by default. **This includes API keys and cloud credentials if they are
+present in that environment.** To limit inheritance, list the variable names commands need:
+
+```toml
+[workspace]
+inherit_env = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"]
+```
+
+The platform's startup variables (such as `PATH` and, on Windows, `SYSTEMROOT`) remain
+available in addition to the listed names. Set `inherit_env = []` to keep just the startup
+variables, or omit `inherit_env` to inherit everything. Unset variables are skipped. Names
+are case-sensitive on macOS and Linux and case-insensitive on Windows.
+
+`hrns serve` requires an explicit allowlist unless `--host` is a loopback IP address
+(such as `127.0.0.1` or `::1`). This limits inheritance; it does not authenticate clients.
+
+This controls commands on the hrns host, not commands run through an ACP client's terminal.
+Values come from the hrns process, not directly from Windows user or machine settings.
+Restart hrns after changing the setting or its launch environment. An allowlist limits what
+is passed to subprocesses; it is not a sandbox.
+
+Detached shell jobs share this environment with their supervisor. If a shell startup variable
+such as `SHELLOPTS=noexec` prevents a job from starting, use an allowlist that omits it.
+
 ## Local provider setup
 
 | Provider type | Sign-in method |

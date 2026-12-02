@@ -145,6 +145,7 @@ def run(
             cwd=session.cwd if local_daemon or cwd == "." else cwd,
             skills=settings.skills,
             subagents=settings.subagents,
+            workspace=settings.workspace,
             model_settings=ModelSettings(
                 **{
                     key: value
