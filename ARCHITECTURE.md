@@ -427,8 +427,10 @@ layouts render it as a drawer. Whenever the Plan panel is open, its footer shows
 to the transcript when closed) while `Shift+↑`/`Shift+↓` scroll the transcript.
 
 Form elicitation uses a question dock with a tab per field and a confirmation
-view for multiple questions. Harness choice fields and their `_text` companions
-share a tab and submit an ordinary ACP form response.
+view for multiple questions. Its height is based on wrapped terminal rows, and
+when the available height is capped, the view follows the focused choice.
+Harness choice fields and their `_text` companions share a tab and submit an
+ordinary ACP form response.
 
 The native client opens its local provider editor with `/providers` or
 `/provider`. The popup owns add, edit, delete, and selection. `/login` uses the

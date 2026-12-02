@@ -21,7 +21,7 @@ pub(in crate::app) use overlays::approval_preview_lines;
 pub(crate) use overlays::draw_choice_list;
 pub(crate) use overlays::draw_modal_frame;
 use overlays::{
-    draw_approval, draw_mcp_consent, draw_modal_elicitation, elicitation_lines, question_hint,
+    draw_approval, draw_mcp_consent, draw_modal_elicitation, elicitation_body, question_hint,
 };
 
 const PROMPT_MARKER_WIDTH: u16 = 2;
@@ -125,17 +125,16 @@ impl App {
             .front()
             .filter(|_| docked_elicitation)
             .map(|pending| {
-                elicitation_lines(
+                elicitation_body(
                     pending,
-                    usize::from(question_limit.saturating_sub(2)),
-                    main_area.width,
+                    question_limit.saturating_sub(2),
+                    main_inner_width.saturating_sub(4),
+                    Wrap { trim: true },
                     &palette,
                 )
             });
-        let elicitation_height = question.as_ref().map_or(0, |lines| {
-            u16::try_from(lines.len() + 2)
-                .unwrap_or(u16::MAX)
-                .min(question_limit)
+        let elicitation_height = question.as_ref().map_or(0, |body| {
+            body.height().saturating_add(2).min(question_limit)
         });
         let completion_height = self
             .completion
@@ -285,7 +284,7 @@ impl App {
         if approval_active && let Some(pending) = self.approvals.front_mut() {
             draw_approval(frame, approval.inner(gutter), pending, &palette);
         }
-        if let Some(lines) = question {
+        if let Some(body) = question {
             let mut block = Block::bordered()
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(palette.accent))
@@ -304,10 +303,9 @@ impl App {
                     .title(title)
                     .title_style(Style::default().fg(palette.accent).bold());
             }
-            frame.render_widget(
-                Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
-                elicitation.inner(gutter),
-            );
+            let area = elicitation.inner(gutter);
+            let body_height = block.inner(area).height;
+            frame.render_widget(body.into_paragraph(body_height, false).block(block), area);
         }
 
         if let Some(completion) = &self.completion {

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use agent_client_protocol::v1::schema::ToolKind;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -253,22 +255,17 @@ pub(super) fn draw_modal_elicitation(
     palette: &Palette,
 ) {
     let width = area.width.saturating_sub(2).min(84);
-    let inner_width = width.saturating_sub(4).max(1);
+    let inner_width = width.saturating_sub(4);
     let footer_height = u16::from(area.height >= 6) * 2;
-    let max_body_lines = usize::from(area.height.saturating_sub(2 + footer_height)).clamp(1, 18);
-    let lines = elicitation_lines(pending, max_body_lines, inner_width, palette);
-    let wrapped_lines: usize = lines
-        .iter()
-        .map(|line| {
-            let w = line.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(usize::from(inner_width))
-            }
-        })
-        .sum();
-    let body_height = u16::try_from(wrapped_lines.clamp(1, max_body_lines)).unwrap_or(1);
+    let max_body_lines = area.height.saturating_sub(2 + footer_height).clamp(1, 18);
+    let content = elicitation_body(
+        pending,
+        max_body_lines,
+        inner_width,
+        Wrap { trim: false },
+        palette,
+    );
+    let body_height = content.height().clamp(1, max_body_lines);
     let height = (body_height + 2 + footer_height).min(area.height);
     let title = match &pending.state {
         ElicitationState::Url(_) => " Authenticate · Open URL ",
@@ -285,13 +282,7 @@ pub(super) fn draw_modal_elicitation(
     };
     let [body, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(hint_height)]).areas(inner);
-    let scroll = wrapped_lines.saturating_sub(usize::from(body.height));
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
-        body,
-    );
+    frame.render_widget(content.into_paragraph(body.height, true), body);
     if hint_height > 0 {
         frame.render_widget(
             Paragraph::new(question_hint(&pending.state))
@@ -302,15 +293,56 @@ pub(super) fn draw_modal_elicitation(
     }
 }
 
-pub(super) fn elicitation_lines(
+pub(super) struct ElicitationBody {
+    paragraph: Paragraph<'static>,
+    rows: usize,
+    focus: Option<Range<usize>>,
+}
+
+impl ElicitationBody {
+    pub(super) fn height(&self) -> u16 {
+        u16::try_from(self.rows).unwrap_or(u16::MAX)
+    }
+
+    pub(super) fn into_paragraph(self, height: u16, show_tail: bool) -> Paragraph<'static> {
+        let height = usize::from(height);
+        let scroll = match self.focus {
+            // For an oversized choice, keep the prompt above it when its first row fits.
+            Some(focus) if focus.len() > height && focus.start < height => 0,
+            Some(focus) => focus.end.saturating_sub(height).min(focus.start),
+            None if show_tail => self.rows.saturating_sub(height),
+            None => 0,
+        };
+        self.paragraph
+            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
+    }
+}
+
+pub(super) fn elicitation_body(
     pending: &PendingElicitation,
-    limit: usize,
+    limit: u16,
     width: u16,
+    wrap: Wrap,
     palette: &Palette,
-) -> Vec<Line<'static>> {
-    match &pending.state {
-        ElicitationState::Form(state) => form_lines(state, limit, width, palette),
-        ElicitationState::Url(state) => url_lines(state, palette),
+) -> ElicitationBody {
+    let (lines, focus) = match &pending.state {
+        ElicitationState::Form(state) => form_lines(state, usize::from(limit), width, palette),
+        ElicitationState::Url(state) => (url_lines(state, palette), None),
+    };
+    // Use the same word wrapping and content width as the rendered paragraph.
+    let wrapped_rows =
+        |line: &Line<'static>| Paragraph::new(line.clone()).wrap(wrap).line_count(width);
+    let focus = focus.and_then(|index| {
+        let (before, rest) = lines.split_at_checked(index)?;
+        let start = before.iter().map(wrapped_rows).sum::<usize>();
+        Some(start..start + wrapped_rows(rest.first()?))
+    });
+    let paragraph = Paragraph::new(lines).wrap(wrap);
+    let rows = paragraph.line_count(width);
+    ElicitationBody {
+        paragraph,
+        rows,
+        focus,
     }
 }
 
@@ -339,8 +371,9 @@ fn form_lines(
     limit: usize,
     width: u16,
     palette: &Palette,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines = Vec::new();
+    let mut focus = None;
     let tabs = state.has_review();
     let current = state.current();
     if !state.form.message.is_empty()
@@ -432,11 +465,13 @@ fn form_lines(
                 let slots = available
                     .saturating_sub(1 + usize::from(field.description.is_some()))
                     .max(1);
+                let first = state.choice.saturating_sub(slots - 1);
+                let choices_start = lines.len();
                 lines.extend(
                     options
                         .chain(custom)
                         .enumerate()
-                        .skip(state.choice.saturating_sub(slots - 1))
+                        .skip(first)
                         .take(slots)
                         .map(|(index, (label, selected))| {
                             let focused = state.choice == index;
@@ -473,8 +508,11 @@ fn form_lines(
                             }
                         }),
                 );
+                let focused = choices_start + (state.choice - first);
+                focus = (focused < lines.len()).then_some(focused);
             }
             FieldKind::Boolean => {
+                focus = Some(lines.len() + state.choice);
                 lines.extend(["Yes", "No"].into_iter().enumerate().map(|(index, label)| {
                     if state.choice == index {
                         Line::from(format!("› {label}"))
@@ -522,7 +560,7 @@ fn form_lines(
     if let Some(error) = &state.error {
         lines.push(Line::from(error.clone()).fg(palette.error));
     }
-    lines
+    (lines, focus)
 }
 
 fn answer_text(value: &agent_client_protocol::v1::schema::ElicitationContentValue) -> String {
