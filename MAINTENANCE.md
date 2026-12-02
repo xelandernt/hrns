@@ -92,3 +92,35 @@ Run before releasing or merging documentation / public API changes:
 4. Confirm all relative links in `README.md` point to existing files.
 5. Run `just lint` if any Python docstrings in `hrns_slim/` were edited.
 
+## Upstream Windows bugs to track
+
+Check these upstream issues in [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai)
+when upgrading `pydantic-ai-slim` and `pydantic-ai-harness` (still unfixed on `main` /
+`2.77.0` / `0.77.0`). Once fixed upstream, remove the temporary workarounds in
+[host workspace helpers](hrns_slim/hrns/server/_workspace.py):
+
+- **`WindowsWorkspaceBackend` EDR throttling & `_SPAWN_GRACE` timeout leak**:
+  - `pydantic_ai_harness/shell/_persistent.py` (`output.emit()`) and `_jobs.py` (`job.read()`)
+    spawn a new `pwsh.exe` subprocess every ~1s while polling a foreground shell command, and
+    `pydantic_ai/workspaces/windows.py` (`_write_script`) writes a fresh `%TEMP%\pydantic-ai-*\script.ps1`
+    with a protected DACL on every `shell=True` call.
+  - On Windows hosts with endpoint protection (e.g. Trend Micro / Rapid7 / Defender), rapid
+    `.ps1` drops trigger ~5s `CreateFileW` stalls after ~35–40 iterations.
+  - `pydantic_ai/workspaces/_host.py` uses `_SPAWN_GRACE = 5.0` and re-raises a raw
+    `TimeoutError` when `timeout` (`CONTROL_TIMEOUT = 30s`) has not elapsed, aborting the ACP
+    turn (`-32603` / `Internal error`) and hitting the same stall during cleanup (`job.kill()`).
+  - **Local workaround to remove once fixed upstream:** `_HrnsWindowsWorkspaceBackend` /
+    `_HrnsWindowsWorkspace` in `hrns_slim/hrns/server/_workspace.py` intercepts
+    `_powershell.read_script(...)` polls in `_run()` and reads the requested slice of the local
+    log file directly in Python (skipping `.ps1` creation and `pwsh.exe` spawns).
+- **`WorkspaceOverflowStore._confine` fails on Windows paths**:
+  - `pydantic_ai_harness/tool_output_limits/_store.py` (`_confine`) compares
+    `workspace.realpath(path)` (Windows backslashes) against
+    `posixpath.join(real_working_dir, METADATA_DIR, SPILL_DIR) + '/'` (mixed separators),
+    causing every large `read_file` spill on Windows to fail with `PermissionError` and fall
+    back to truncation.
+  - **Local workaround to remove once fixed upstream:** `host_overflow_store()` in
+    `hrns_slim/hrns/server/_workspace.py` uses `LocalFileOverflowStore` rooted at
+    `<working_dir>/.pydantic-ai-harness/tool-output` on `win32`.
+
+

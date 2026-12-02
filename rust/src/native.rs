@@ -36,16 +36,22 @@ const HELP: &str =
        Native WebSocket authentication reads HRNS_TUI_TOKEN.
        With no transport option, starts the built-in hrns agent.";
 
-/// Motion reporting needs SGR coordinates; RXVT encoding is deprecated and some terminals report
-/// motion in it badly, so it is cleared after the capture modes are set. Re-asserting SGR (`1006h`)
-/// afterward is necessary for terminals like macOS Terminal.app that store mouse coordinate format as
-/// a single enum and reset it to legacy X10 (breaking clicks/scroll past column 95) when `?1015l` is
-/// processed. Windows consoles use the platform mouse API instead of these sequences.
+/// Motion reporting needs SGR coordinates (`?1006h`):
+/// - On Unix, `EnableMouseCapture` also sets deprecated RXVT mode (`?1015h`), so we clear `?1015l`
+///   and re-assert `?1006h` afterward (terminals like macOS Terminal.app store mouse encoding as a
+///   single enum and reset to legacy X10 when `?1015l` is processed, breaking coordinates past col 95).
+/// - On Windows, `EnableMouseCapture` uses `SetConsoleMode(ENABLE_MOUSE_INPUT)` and skips VT mouse
+///   sequences; some terminal hosts (e.g. JetBrains JediTerm via ConPTY) then emit legacy X10
+///   mouse reports that ConPTY leaks as raw key events (`[MCn2...`) into the input buffer. Writing
+///   `?1006h` requests SGR reports so ConPTY translates them into `MOUSE_EVENT` records instead,
+///   and `?1006l` resets the encoding on cleanup.
 const MOUSE_ENCODING: &str = if cfg!(windows) {
-    ""
+    "\x1b[?1006h"
 } else {
     "\x1b[?1015l\x1b[?1006h"
 };
+
+const MOUSE_ENCODING_DISABLE: &str = if cfg!(windows) { "\x1b[?1006l" } else { "" };
 
 #[derive(Clone, PartialEq, Eq)]
 enum Target {
@@ -354,12 +360,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     })();
-    let paste = crossterm::execute!(
-        stdout(),
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        DisableFocusChange
-    );
+    let paste = disable_terminal_modes();
     let restore = ratatui::try_restore();
     let _ = shutdown.unbounded_send(());
     let _ = worker.join();
@@ -476,12 +477,7 @@ fn run_terminal_auth(
             return Err("Terminal authentication is unavailable on remote connections.".into());
         }
     };
-    let _ = crossterm::execute!(
-        stdout(),
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        DisableFocusChange
-    );
+    let _ = disable_terminal_modes();
     let _ = ratatui::try_restore();
 
     let status = std::process::Command::new(command)
@@ -509,6 +505,17 @@ fn run_terminal_auth(
     } else {
         Err(format!("Terminal authentication exited with {status}"))
     }
+}
+
+fn disable_terminal_modes() -> io::Result<()> {
+    let mouse = crossterm::execute!(stdout(), DisableMouseCapture);
+    let rest = crossterm::execute!(
+        stdout(),
+        Print(MOUSE_ENCODING_DISABLE),
+        DisableBracketedPaste,
+        DisableFocusChange
+    );
+    mouse.and(rest)
 }
 
 fn prepare_export_base(app: &App, explicit: Option<&str>, default_name: &str) -> (PathBuf, bool) {

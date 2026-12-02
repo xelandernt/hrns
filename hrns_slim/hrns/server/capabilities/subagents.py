@@ -44,6 +44,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgent
 from pydantic_ai_harness.sub_agents import SubAgents as _HarnessSubAgents
 
+from hrns.server._workspace import report_tool_errors
 from hrns.shared.config.settings import SubAgentsSettings
 
 from .subagent_models import (
@@ -634,6 +635,7 @@ class SubAgents(CombinedCapability[AgentDepsT]):
             forward_deferred_calls=True,
             event_stream_handler=_dispatch_child_stream,
             shared_capabilities=[
+                report_tool_errors(),
                 _ChildModelRoutingCapability[AgentDepsT](),
                 _ChildDeferredResolutionCapability[AgentDepsT](),
             ],

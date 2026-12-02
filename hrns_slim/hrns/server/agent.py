@@ -10,12 +10,12 @@ from pydantic_ai.capabilities import RetryOnModelErrors
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceOverflowStore
+from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 
 from hrns.server.capabilities import AskUser, Coder, Compaction, Plan, Skills, SubAgents
 from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings
 
-from ._workspace import host_workspace, host_workspace_backend
+from ._workspace import host_overflow_store, host_workspace, report_tool_errors
 from .approvals import require_approval
 
 __all__ = ["build_agent"]
@@ -74,16 +74,13 @@ def build_agent(
         model_settings=model_settings,
         capabilities=[
             RetryOnModelErrors[None](retry_on=(ModelConnectionError,)),
+            report_tool_errors(),
             workspace,
             coder or Coder(sub_agents=False),
             # Post-execution hooks run in reverse order, so spills see the
             # result before Coder's truncation. An explicit workspace keeps
             # the dedicated result readers available alongside read_file.
-            ToolOutputLimits(
-                store=WorkspaceOverflowStore(
-                    workspace=host_workspace_backend(workspace.working_dir)
-                )
-            ),
+            ToolOutputLimits(store=host_overflow_store(workspace.working_dir)),
             Compaction(),
             Plan(),
             AskUser(),

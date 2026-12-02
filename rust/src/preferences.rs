@@ -168,12 +168,25 @@ fn device_state_path() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("HRNS_TUI_STATE") {
         return Some(PathBuf::from(path));
     }
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
-    Some(base.join("hrns").join("tui.json"))
+    #[cfg(windows)]
+    {
+        let dirs = directories::BaseDirs::new()?;
+        Some(
+            dirs.data_local_dir()
+                .join("hrns")
+                .join("hrns")
+                .join("tui.json"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            })?;
+        Some(base.join("hrns").join("tui.json"))
+    }
 }
 
 #[cfg(target_family = "wasm")]

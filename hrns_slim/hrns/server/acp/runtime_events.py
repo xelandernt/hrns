@@ -426,7 +426,7 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
             meta: dict[str, object] | None = None
             if isinstance(part, RetryPromptPart):
                 status, raw_output = "failed", part.model_response()
-            elif part.tool_call_id in turn.denied:
+            elif part.tool_call_id in turn.denied or part.outcome != "success":
                 status, raw_output = "failed", part.content
             elif shell_outcome is not None:
                 raw_output = part.content

@@ -251,7 +251,7 @@ pub(super) async fn delete_session(
     {
         Ok(_) => Ok(()),
         Err(error) if error.code == ErrorCode::RESOURCE_NOT_FOUND => Ok(()),
-        Err(error) => Err(error.message),
+        Err(error) => Err(request_error(&error)),
     }
 }
 
@@ -265,8 +265,13 @@ pub fn request_error(error: &Error) -> String {
     error
         .data
         .as_ref()
-        .and_then(|data| data.get("reason"))
-        .and_then(serde_json::Value::as_str)
+        .and_then(|data| {
+            data.get("reason")
+                .or_else(|| data.get("details"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
         .map(str::to_owned)
         .unwrap_or_else(|| error.message.clone())
 }
