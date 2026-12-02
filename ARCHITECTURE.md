@@ -624,7 +624,14 @@ clear older results when estimated context usage reaches its threshold.
 once for each new/restored live session, receives `SessionContext(agent_id,
 session_id, cwd)`, and returns an `AbstractAgent` directly or through an awaitable.
 The registration assigns new session IDs before invoking the factory; restoration
-uses the stored ID and cwd. Factory resolution precedes `session_config`.
+uses the stored ID and cwd. The registration validates cwd before running the agent
+factory and `session_config`; both setup hooks also wait for store authorization.
+By default the registration resolves the host directory and checks `workspace_root`.
+Sandbox registrations instead provide a side-effect-free `cwd_validator` that checks
+confinement in the workspace namespace and a `session_config` that returns a custom
+backend or ref. hrns keeps an accepted sandbox path verbatim and requires an exact
+match on ACP reconnect. These rules apply to new, restored, and forked sessions.
+See [ACP workspace paths](MAINTENANCE.md#acp-workspace-paths) for release checks.
 `RegisteredAgent` provides typed session
 handles; each `Session` owns its agent runtime, shared FIFO, turn handles, history,
 configuration, and pending decisions. Registration freezes at startup. Explicit
@@ -642,9 +649,9 @@ active ACP attachment per session. Its owner may reload and replay on the same
 connection; another connection remains rejected. Reload serializes attachment setup
 and retires the old delivery task before replay, retaining the owner's connection generation
 and pending interaction requests while refreshing its declared toolsets. Load reuses a live session or restores it once
-under the registration lock, validates stored cwd, and installs a delivery
-queue before replaying completed/current-turn updates. No network I/O is performed
-under the registration lock. Disconnect removes the attachment, documents, and
+under the registration lock, checking the attachment cwd before initializing a cold
+session. It installs a delivery queue before replaying completed/current-turn updates.
+ACP client I/O is not performed under the registration lock. Disconnect removes the attachment, documents, and
 client toolsets; accepted work survives. Close explicitly cancels and closes the
 session. The default store is separate per registration; the same store instance
 cannot be registered twice. Shared persistence requires explicit agent partitions.

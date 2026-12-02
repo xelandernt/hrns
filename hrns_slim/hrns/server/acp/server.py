@@ -31,6 +31,7 @@ def run_acp_stdio(
     session_store: SessionStore[PrincipalT] | None = None,
     model_resolver: ModelResolver | None = None,
     session_config: SessionConfigFunc[None] | None = None,
+    cwd_validator: Callable[[str], None | Awaitable[None]] | None = None,
     attachment_config: AttachmentConfigFunc[None] | None = None,
     permission_policy: PermissionPolicy | None = None,
     permission_modes: Sequence[PermissionMode] | None = None,
@@ -60,6 +61,8 @@ def run_acp_stdio(
         session_store: Persistence backend for sessions. Defaults to ``InMemorySessionStore``.
         model_resolver: Optional ``ModelResolver``.
         session_config: Per-session configuration hook returning ``AcpSessionConfig``.
+        cwd_validator: Side-effect-free validator for custom workspace paths. Raises
+            ``ValueError`` to reject a path and requires a custom workspace in ``session_config``.
         attachment_config: Per-attachment hook returning ``AcpAttachmentConfig``.
         permission_policy: Scope key factory for remembered approval decisions.
         permission_modes: Allowed ``permissions`` session config option values.
@@ -72,6 +75,7 @@ def run_acp_stdio(
         session_store=session_store,
         model_resolver=model_resolver,
         session_config=session_config,
+        cwd_validator=cwd_validator,
         attachment_config=attachment_config,
         permission_policy=permission_policy,
         permission_modes=permission_modes,

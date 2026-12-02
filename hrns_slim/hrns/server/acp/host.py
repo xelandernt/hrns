@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from inspect import isawaitable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Generic, Literal
 from uuid import uuid4
 
@@ -20,6 +20,7 @@ from pydantic_ai.messages import ModelMessage
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import WorkspaceRef
 
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
@@ -31,7 +32,13 @@ from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_per
 from .presentation import ToolCallPresenter
 from .runtime import ConfigOptions, RunObserver, SessionRuntime, SteeringPrompt
 from .runtime_types import _slice_stored_session_at_cursor
-from .session import AttachmentConfigFunc, McpServers, SessionConfigFunc, SessionContext
+from .session import (
+    AcpSessionConfig,
+    AttachmentConfigFunc,
+    McpServers,
+    SessionConfigFunc,
+    SessionContext,
+)
 from .store import DeletableSessionStore, InMemorySessionStore, SessionStore
 
 if TYPE_CHECKING:
@@ -355,6 +362,14 @@ class _RegistrationEntry(Generic[PrincipalT]):
     store: SessionStore[PrincipalT]
 
 
+def _uses_host_workspace(config: AcpSessionConfig[AgentDepsT]) -> bool:
+    workspace = config.workspace
+    if workspace is None:
+        return True
+    ref = workspace if isinstance(workspace, WorkspaceRef) else workspace.ref
+    return ref is not None and ref.provider in {"local", "windows"}
+
+
 class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     """A registered agent factory and its live sessions on an ``AcpServer``.
 
@@ -383,6 +398,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         tool_presenter: ToolCallPresenter | None,
         mcp_capabilities: schema.McpCapabilities | None,
         workspace_root: Path | None,
+        cwd_validator: Callable[[str], None | Awaitable[None]] | None,
     ) -> None:
         self._server = server
         self.agent_id = agent_id
@@ -394,6 +410,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             raise ValueError("The workspace root must be a directory")
         self.resolver = model_resolver
         self._session_config = session_config
+        self._cwd_validator = cwd_validator
         self._attachment_config = attachment_config
         self._permission_policy = permission_policy
         self._permission_modes = (
@@ -408,24 +425,44 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._views: dict[str, SessionView] = {}
         self._lock = asyncio.Lock()
 
+    async def _validate_session_cwd(self, cwd: str) -> str:
+        if self._cwd_validator is None:
+            return self.workspace_path(cwd)
+        # A custom workspace may use a different path syntax than the host.
+        if "\0" in cwd or not (
+            PurePosixPath(cwd).is_absolute() or PureWindowsPath(cwd).is_absolute()
+        ):
+            raise ValueError("Enter an absolute workspace path")
+        result = self._cwd_validator(cwd)
+        if isawaitable(result):
+            await result
+        return cwd
+
     async def _make_runtime(
-        self, context: SessionContext
-    ) -> SessionRuntime[AgentDepsT, OutputDataT]:
+        self, session_id: str, cwd: str
+    ) -> tuple[SessionRuntime[AgentDepsT, OutputDataT], AcpSessionConfig[AgentDepsT]]:
+        context = SessionContext(agent_id=self.agent_id, session_id=session_id, cwd=cwd)
         result = self._factory(context)
         agent = await result if isawaitable(result) else result
-        return SessionRuntime(
+        if self._session_config is None:
+            config = AcpSessionConfig(deps=self._deps)
+        else:
+            config_result = self._session_config(context)
+            config = await config_result if isawaitable(config_result) else config_result
+        if self._cwd_validator is not None and _uses_host_workspace(config):
+            raise ValueError("A custom cwd validator requires a custom session workspace")
+        runtime = SessionRuntime(
             agent,
-            deps=self._deps,
             agent_id=self.agent_id,
             session_store=self.store,
             model_resolver=self.resolver,
-            session_config=self._session_config,
             attachment_config=self._attachment_config,
             permission_policy=self._permission_policy,
             permission_modes=self._permission_modes,
             usage_limits=self._usage_limits,
             tool_presenter=self._tool_presenter,
         )
+        return runtime, config
 
     def _remember(
         self, runtime: SessionRuntime[AgentDepsT, OutputDataT]
@@ -445,15 +482,26 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
         """Create and persist a new live session in ``cwd``."""
         self._server._require_running()
-        context = SessionContext(
-            agent_id=self.agent_id, session_id=uuid4().hex, cwd=self.workspace_path(cwd)
-        )
-        await self.store.create(context.session_id, cwd=context.cwd, principal=principal)
-        runtime = await self._make_runtime(context)
-        await runtime.create(context.session_id, context.cwd)
+        cwd = await self._validate_session_cwd(cwd)
+        session_id = uuid4().hex
+        await self.store.create(session_id, cwd=cwd, principal=principal)
+        try:
+            runtime, config = await self._make_runtime(session_id, cwd)
+            await runtime.create(session_id, cwd, config)
+        except BaseException:
+            await self._discard_failed_session(session_id, principal)
+            raise
         return self._remember(runtime)
 
+    async def _discard_failed_session(self, session_id: str, principal: PrincipalT | None) -> None:
+        if isinstance(self.store, DeletableSessionStore):
+            try:
+                await self.store.delete(session_id, principal=principal)
+            except Exception:
+                pass
+
     def workspace_path(self, cwd: str) -> str:
+        """Validate and resolve a working directory on the hrns host."""
         path = Path(cwd)
         if not path.is_absolute():
             raise ValueError("Enter an absolute workspace path on the server")
@@ -467,6 +515,14 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             raise ValueError(f"Choose a workspace under {self._workspace_root}")
         return str(resolved)
 
+    def _check_attachment_cwd(self, cwd: str | None, session_cwd: str) -> None:
+        if cwd is None:
+            return
+        if self._cwd_validator is None:
+            cwd = self.workspace_path(cwd)
+        if cwd != session_cwd:
+            raise ValueError("session cwd does not match")
+
     async def get_session(
         self, session_id: str, *, principal: PrincipalT | None = None
     ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
@@ -474,6 +530,11 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
 
         Raises ``KeyError`` if ``session_id`` does not exist or is hidden from ``principal``.
         """
+        return await self._get_session(session_id, principal=principal)
+
+    async def _get_session(
+        self, session_id: str, *, principal: PrincipalT | None, attachment_cwd: str | None = None
+    ) -> Session[PrincipalT, AgentDepsT, OutputDataT]:
         self._server._require_running()
         async with self._lock:
             self._server._require_running()
@@ -482,13 +543,17 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             )
             if stored is None:
                 raise KeyError(session_id)
-            if session_id in self._sessions:
-                return self._sessions[session_id]
-            cwd = self.workspace_path(stored.cwd)
-            runtime = await self._make_runtime(
-                SessionContext(agent_id=self.agent_id, session_id=session_id, cwd=cwd)
-            )
-            await runtime.restore(session_id, replace(stored, cwd=cwd))
+            live = self._sessions.get(session_id)
+            if live is not None:
+                self._check_attachment_cwd(attachment_cwd, live.cwd)
+                return live
+            if self._cwd_validator is not None:
+                self._check_attachment_cwd(attachment_cwd, stored.cwd)
+            cwd = await self._validate_session_cwd(stored.cwd)
+            if self._cwd_validator is None:
+                self._check_attachment_cwd(attachment_cwd, cwd)
+            runtime, config = await self._make_runtime(session_id, cwd)
+            await runtime.restore(session_id, replace(stored, cwd=cwd), config)
             return self._remember(runtime)
 
     async def fork_session(
@@ -507,7 +572,6 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         ``ValueError`` if the cursor is unknown or not forkable.
         """
         self._server._require_running()
-        workspace = self.workspace_path(cwd)
         async with self._lock:
             self._server._require_running()
             stored = await self.store.load(
@@ -522,19 +586,14 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 snapshot = _slice_stored_session_at_cursor(stored, cursor_id)
             else:
                 snapshot = stored
+            cwd = await self._validate_session_cwd(cwd)
             new_id = uuid4().hex
-            await self.store.create(new_id, cwd=workspace, principal=principal)
+            await self.store.create(new_id, cwd=cwd, principal=principal)
             try:
-                runtime = await self._make_runtime(
-                    SessionContext(agent_id=self.agent_id, session_id=new_id, cwd=workspace)
-                )
-                await runtime.restore(new_id, replace(snapshot, cwd=workspace), persist=True)
+                runtime, config = await self._make_runtime(new_id, cwd)
+                await runtime.restore(new_id, replace(snapshot, cwd=cwd), config, persist=True)
             except BaseException:
-                if isinstance(self.store, DeletableSessionStore):
-                    try:
-                        await self.store.delete(new_id, principal=principal)
-                    except Exception:
-                        pass
+                await self._discard_failed_session(new_id, principal)
                 raise
             return self._remember(runtime)
 
@@ -651,6 +710,7 @@ class AcpServer(Generic[PrincipalT]):
         tool_presenter: ToolCallPresenter | None = None,
         mcp_capabilities: schema.McpCapabilities | None = None,
         workspace_root: Path | None = None,
+        cwd_validator: Callable[[str], None | Awaitable[None]] | None = None,
     ) -> RegisteredAgent[PrincipalT, AgentDepsT, OutputDataT]:
         """Register an agent factory under ``agent_id`` before starting the server.
 
@@ -663,7 +723,8 @@ class AcpServer(Generic[PrincipalT]):
                 separate ``InMemorySessionStore``.
             model_resolver: Optional ``ModelResolver`` for model switching, session config
                 options, and provider routing.
-            session_config: Per-session callable returning ``AcpSessionConfig``.
+            session_config: Per-session callable returning ``AcpSessionConfig``. Runs after
+                store authorization and receives the same validated cwd as the agent factory.
             attachment_config: Per-attachment callable returning ``AcpAttachmentConfig``
                 for client-provided MCP, filesystem, or terminal toolsets.
             permission_policy: Maps a ``ToolCallPermission`` to the scope key used by
@@ -673,7 +734,11 @@ class AcpServer(Generic[PrincipalT]):
             usage_limits: Optional Pydantic AI ``UsageLimits`` applied to every run.
             tool_presenter: Optional ``ToolCallPresenter`` customizing ACP tool-call UI.
             mcp_capabilities: Advertised client MCP transports (requires ``attachment_config``).
-            workspace_root: Optional directory restricting allowed session ``cwd`` paths.
+            workspace_root: Optional host directory restricting local session ``cwd`` paths.
+            cwd_validator: Side-effect-free sync or async validator for custom workspace paths.
+                Raise ``ValueError`` for an invalid path; an accepted path is kept verbatim.
+                May run before store authorization. Requires ``session_config`` to return a
+                custom workspace and cannot be combined with ``workspace_root``.
         """
         if self._started:
             raise RuntimeError("register agents before starting the server")
@@ -688,6 +753,11 @@ class AcpServer(Generic[PrincipalT]):
             raise ValueError("give each agent its own model resolver")
         if mcp_capabilities is not None and attachment_config is None:
             raise ValueError("client MCP requires attachment_config")
+        if cwd_validator is not None:
+            if workspace_root is not None:
+                raise ValueError("cwd_validator cannot be combined with workspace_root")
+            if session_config is None:
+                raise ValueError("cwd_validator requires session_config")
         registration = RegisteredAgent(
             self,
             agent_id,
@@ -703,6 +773,7 @@ class AcpServer(Generic[PrincipalT]):
             tool_presenter=tool_presenter,
             mcp_capabilities=mcp_capabilities,
             workspace_root=workspace_root,
+            cwd_validator=cwd_validator,
         )
         self._registrations[agent_id] = _RegistrationEntry(
             registration.connection, registration.close, registration._views, registration.store

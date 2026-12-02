@@ -77,7 +77,7 @@ server.mount_acp(app, prefix="/acp")  # WS /acp/coder
 
 1. Parameterize with your principal type (`AcpServer[None]()` for anonymous access, or `AcpServer[Principal]()` when using [`Authenticator`][hrns.server.fastapi.Authenticator]).
 2. Returns a typed [`RegisteredAgent`][hrns.server.acp.host.RegisteredAgent] handle you can use to start or manage sessions from Python.
-3. Optional directory boundary — `session/new` and `session/fork` reject any `cwd` outside `workspace_root`.
+3. Optional host directory boundary. A sandbox registration can supply a `cwd_validator` instead.
 4. Entering `async with server` starts the runtime; exiting cleanly cancels active turns, clears queues, and flushes persistence.
 
 Run with Uvicorn:
@@ -108,7 +108,8 @@ Each [`add_agent()`][hrns.server.acp.host.AcpServer.add_agent] call returns a ty
 | `factory` | Required | Sync or async callable `(`[`SessionContext`][hrns.server.acp.session.SessionContext]`) -> AbstractAgent` run once per live or restored session |
 | `deps` | `None` | Default Pydantic AI agent dependencies |
 | `session_store` | Separate [`InMemorySessionStore`][hrns.server.acp.store.InMemorySessionStore] | Persistence & authorization store scoped to this agent |
-| `workspace_root` | `None` | Directory restricting allowed session `cwd` paths |
+| `workspace_root` | `None` | Host directory restricting local session `cwd` paths |
+| `cwd_validator` | `None` | Side-effect-free sync or async validator for custom workspace paths, instead of host filesystem checks |
 | `model_resolver` | `None` | [`ModelResolver`][hrns.server.models.ModelResolver] for model choices, session options, and provider routing |
 | `session_config` | `None` | Per-session `(`[`SessionContext`][hrns.server.acp.session.SessionContext]`) -> `[`AcpSessionConfig`][hrns.server.acp.session.AcpSessionConfig] hook |
 | `attachment_config` | `None` | Per-attachment `(`[`AcpSession`][hrns.server.acp.session.AcpSession]`) -> `[`AcpAttachmentConfig`][hrns.server.acp.session.AcpAttachmentConfig] hook for client toolsets |
@@ -179,7 +180,16 @@ assistant = server.add_agent(
 ```
 
 1. Include `DeferredToolRequests` in `output_type` whenever the agent uses [`AskUser`][hrns.server.capabilities.ask_user.AskUser] or [`require_approval`][hrns.server.approvals.require_approval].
-2. `session_config` runs once per live session (including after restore) and is authoritative across ACP reconnects.
+2. `session_config` runs once per live session (including after restore), after store authorization. It receives the same validated `cwd` as the agent factory. By default, this is the resolved host directory.
+
+For sandbox-only paths, pass `cwd_validator` to `add_agent()` (or `run_acp_stdio()`) and
+return the matching custom backend or `WorkspaceRef` in `AcpSessionConfig(workspace=...)`.
+The validator receives the untrusted path and must raise `ValueError` if the path is
+invalid or outside the sandbox boundary. It can be sync or async, but must not provision
+resources or perform writes: it can run before `SessionStore.create()` authorizes the
+caller. Use `session_config` to provision the workspace after authorization. Do not combine
+`cwd_validator` with `workspace_root`. Send the exact same `cwd` on reconnect; hrns does
+not resolve it on the host or normalize aliases.
 
 ## Attachment hooks: client MCP, filesystem & terminal
 

@@ -92,6 +92,24 @@ Run before releasing or merging documentation / public API changes:
 4. Confirm all relative links in `README.md` point to existing files.
 5. Run `just lint` if any Python docstrings in `hrns_slim/` were edited.
 
+## ACP workspace paths
+
+When upgrading Pydantic AI's workspace API, verify `session/new`, a live reconnect and
+`session/load` after a restart, and `session/fork` with a sandbox-only path such as
+`/workspace/<task-id>`. Do not create a matching directory on the hrns host. Verify
+that a different `cwd` is rejected before restoring a cold session and that a
+path rejected by the validator does not create a session.
+
+A registration with a sandbox-only path supplies a side-effect-free `cwd_validator`
+and a `session_config` that returns a custom workspace backend or ref. The validator
+checks the untrusted path in the sandbox namespace and may run before store authorization.
+The agent factory and `session_config` must run only after authorization succeeds.
+hrns preserves the accepted sandbox path verbatim for reconnects. Without a custom
+validator, verify that the host directory, symlink, and `workspace_root` checks still
+apply and that both setup hooks receive the resolved host path. If upstream changes
+its `local` or `windows` provider IDs, update
+[ACP session hosting](hrns_slim/hrns/server/acp/host.py).
+
 ## Upstream Windows bugs to track
 
 Check these upstream issues in [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai)

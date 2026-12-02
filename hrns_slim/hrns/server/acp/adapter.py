@@ -178,19 +178,13 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.LoadSessionResponse:
         try:
             with _store_errors():
-                session = await self._registration.get_session(
-                    session_id, principal=self._principal
+                session = await self._registration._get_session(
+                    session_id, principal=self._principal, attachment_cwd=cwd
                 )
         except KeyError as exc:
             raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
-        try:
-            workspace = self._registration.workspace_path(cwd)
-        except ValueError as exc:
-            raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
-        if workspace != session.cwd:
-            raise acp.RequestError.invalid_params({"reason": "session cwd does not match"})
         response_options = session.config_options()
         meta = await session.session_meta()
         await self._attach(session, mcp_servers)

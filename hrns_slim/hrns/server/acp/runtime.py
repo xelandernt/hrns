@@ -8,7 +8,6 @@ import logging
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import replace
 from decimal import Decimal
-from inspect import isawaitable
 from typing import Generic
 from uuid import uuid4
 
@@ -102,8 +101,6 @@ from .session import (
     AcpSessionConfig,
     AttachmentConfigFunc,
     McpServers,
-    SessionConfigFunc,
-    SessionContext,
     SessionState,
     SessionUpdate,
     StoredCursor,
@@ -134,8 +131,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         self,
         agent: AbstractAgent[AgentDepsT, OutputDataT],
         *,
-        deps: AgentDepsT = None,
-        session_config: SessionConfigFunc[AgentDepsT] | None = None,
         attachment_config: AttachmentConfigFunc[AgentDepsT] | None = None,
         agent_id: str = "agent",
         permission_policy: PermissionPolicy | None = None,
@@ -147,8 +142,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
     ) -> None:
         self._agent = agent
         self.last_output: OutputDataT | None = None
-        self._deps = deps
-        self._session_config = session_config
         self.agent_id = agent_id
         self.observer: RunObserver | None = None
         self.on_state: Callable[[], None] = lambda: None
@@ -242,8 +235,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             return True
         return self._state is not None and child_session_id in self._state.subagent_updates
 
-    async def create(self, session_id: str, cwd: str) -> None:
-        config = await self._build_config(session_id, cwd)
+    async def create(self, session_id: str, cwd: str, config: AcpSessionConfig[AgentDepsT]) -> None:
         choices = self.config.model_choices()
         self._state = SessionState(
             session_id=session_id,
@@ -254,9 +246,13 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         await self.persist(self.state)
 
     async def restore(
-        self, session_id: str, stored: StoredSession, *, persist: bool = False
+        self,
+        session_id: str,
+        stored: StoredSession,
+        config: AcpSessionConfig[AgentDepsT],
+        *,
+        persist: bool = False,
     ) -> None:
-        config = await self._build_config(session_id, stored.cwd)
         self._state = SessionState(
             session_id=session_id,
             config=config,
@@ -429,14 +425,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         """Wait for any in-flight store write to finish."""
         async with self._persist_lock:
             pass
-
-    async def _build_config(self, session_id: str, cwd: str) -> AcpSessionConfig[AgentDepsT]:
-        if self._session_config is None:
-            return AcpSessionConfig(deps=self._deps)
-        result = self._session_config(
-            SessionContext(agent_id=self.agent_id, session_id=session_id, cwd=cwd)
-        )
-        return await result if isawaitable(result) else result
 
     @property
     def state(self) -> SessionState[AgentDepsT]:
