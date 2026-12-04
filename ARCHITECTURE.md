@@ -481,9 +481,10 @@ In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
 marker; local TUI commands always win on name collision, and `/agent <name>` lists
 and invokes any advertised agent command (including overlaps).
-The built-in `hrns` agent replaces `PruneToolResults` with the reusable `Compaction`
-capability (automatic `TieredCompaction` during turns plus manual `/compact [focus]`
-via `SummarizingCompaction` / `compact_now`). Both automatic and manual compaction emit
+The built-in `hrns` agent uses `Compaction` to add threshold-triggered compaction
+and `/compact [focus]` to Pydantic AI Harness's `SummarizingCompaction`. Both
+paths use Pydantic AI's public `compact_history` lifecycle to commit the rewrite
+and track the retained tail. Harness adds
 protocol-agnostic `CapabilityEvent`s (`CompactionStarted`, `CompactionSummaryChunkEvent`,
 `CompactionCompleted`, `CompactionFailed`, `CompactionCancelled`), which `SessionRuntime`
 translates into ACP `compaction_update` and `compaction_summary_chunk` updates with
@@ -1027,7 +1028,9 @@ tokens, and `cost` is the committed session estimate plus the run so far. A gaug
 to the one already sent is dropped rather than repeated for every parallel tool call.
 
 `used` is the last request's normalized input plus output tokens. Input already
-includes cached prompt tokens. `size` comes from the resolved model's profile
+includes cached prompt tokens. The gauge and compaction use Pydantic AI's context
+accounting so responses that aggregate several provider requests use the input
+count that represents context size. `size` comes from the resolved model's profile
 `context_window`, which for locally configured Copilot models can come from the
 authenticated catalog. An unknown size means no gauge: `usage_update` requires one, so
 the adapter sends nothing rather than reporting usage outside the standard field. The

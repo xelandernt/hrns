@@ -23,7 +23,7 @@ discovered ones. The agent loads one itself with ``load_capability``, or a perso
 writes ``$release-notes`` in the composer.
 
 Capabilities can also advertise ACP slash commands via ``available_commands_update``:
-this example attaches ``Compaction()`` (automatic tiered compaction plus ``/compact``)
+this example attaches ``Compaction()`` (automatic summarizing compaction plus ``/compact``)
 and ``SlashCommands`` (``/status`` handled directly on the server, and ``/review``
 expanding into a structured prompt for the model).
 
