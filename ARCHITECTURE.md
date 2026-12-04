@@ -124,6 +124,11 @@ history, transcript, subagent updates, and cursors strictly before that cursor.
 Unknown or non-forkable `cursorId` values are rejected with `-32602` (`Invalid
 params`) without falling back to forking the whole session.
 
+Pydantic AI records tool retries as tool returns with outcome `retried`. They
+answer the corresponding calls in fork and cancellation history, and the ACP
+transcript reports them as failed tool calls. Retry feedback without a tool call
+does not close a pending call.
+
 When the connected ACP server advertises both `sessionCapabilities.fork` and the
 `/btw` slash command, submitting `/btw <question>` in the TUI opens a dismissible
 modal overlay (`rust/src/app/btw.rs`) and runs the question on an ephemeral

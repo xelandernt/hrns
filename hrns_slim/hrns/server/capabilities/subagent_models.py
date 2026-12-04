@@ -19,7 +19,7 @@ from hrns.server.models import ModelResolver, ModelSetupError, SettingOption, me
 from hrns.server.providers import ProviderDisabled
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
     from .subagent_roles import _LoadedRole
 
@@ -58,7 +58,9 @@ _child_model_override: ContextVar[_ChildModelOverride | None] = ContextVar(
 
 
 @contextmanager
-def bind_subagent_model_context(context: SubAgentModelContext | None) -> Iterator[None]:
+def bind_subagent_model_context(
+    context: SubAgentModelContext | None,
+) -> Generator[None, None, None]:
     """Expose the session's :class:`ModelResolver` and parent selection to ``delegate_task``."""
     token = _model_context.set(context)
     try:

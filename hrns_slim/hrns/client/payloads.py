@@ -86,7 +86,7 @@ def normalize_permission(
     return PermissionRequest(
         session_id=session_id,
         tool_call_id=getattr(tool_call, "tool_call_id", "") or "",
-        title=str(title),
+        title=title,
         kind=str(getattr(tool_call, "kind", "") or ""),
         status=str(getattr(tool_call, "status", "") or ""),
         name=name,

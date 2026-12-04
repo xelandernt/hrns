@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -49,7 +49,7 @@ _session_store: ContextVar[_SessionBinding | None] = ContextVar("hrns_plan_store
 
 
 @contextmanager
-def bind_plan_store(store: PlanStore) -> Iterator[None]:
+def bind_plan_store(store: PlanStore) -> Generator[None, None, None]:
     """Bind an ACP session's plan store without mutating the shared agent."""
     token = _session_store.set(_SessionBinding(store))
     try:

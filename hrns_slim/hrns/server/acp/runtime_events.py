@@ -15,7 +15,6 @@ from pydantic_ai.messages import (
     ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
-    RetryPromptPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -424,9 +423,7 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
             shell_outcome = turn.shell_outcomes.pop(part.tool_call_id, None)
             content: list[updates.ToolCallContent] | None = None
             meta: dict[str, object] | None = None
-            if isinstance(part, RetryPromptPart):
-                status, raw_output = "failed", part.model_response()
-            elif part.tool_call_id in turn.denied or part.outcome != "success":
+            if part.tool_call_id in turn.denied or part.outcome != "success":
                 status, raw_output = "failed", part.content
             elif shell_outcome is not None:
                 raw_output = part.content

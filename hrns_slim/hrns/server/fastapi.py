@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -32,7 +32,7 @@ class _AcpMessageTooLarge(Exception):
 @asynccontextmanager
 async def _acp_streams(
     agent: acp.Agent,
-) -> AsyncIterator[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+) -> AsyncGenerator[tuple[asyncio.StreamReader, asyncio.StreamWriter], None]:
     """Bridge an ACP adapter to asyncio streams over a socketpair.
 
     ``acp.AgentSideConnection`` requires real asyncio streams, so the WebSocket

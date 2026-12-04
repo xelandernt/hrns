@@ -15,7 +15,6 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
-    RetryPromptPart,
     ToolCallPart,
     ToolReturnPart,
     UserContent,
@@ -159,9 +158,7 @@ def _trim_incomplete_tail(messages: Sequence[ModelMessage]) -> list[ModelMessage
                     open_calls.setdefault(part.tool_call_id, []).append(index)
             else:
                 for part in message.parts:
-                    if isinstance(part, ToolReturnPart) or (
-                        isinstance(part, RetryPromptPart) and part.tool_name is not None
-                    ):
+                    if isinstance(part, ToolReturnPart):
                         pending = open_calls.get(part.tool_call_id)
                         if pending:
                             pending.pop(0)
@@ -249,10 +246,7 @@ def _committable_history(messages: list[ModelMessage], ran_calls: set[str]) -> l
                 committed.pop()
                 continue
             break
-        if any(
-            isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name
-            for part in last.parts
-        ):
+        if any(isinstance(part, ToolReturnPart) and part.tool_name for part in last.parts):
             break
         previous = committed[-2] if len(committed) > 1 else None
         if (

@@ -22,6 +22,7 @@ dev = [
     "pyrefly>=1.4.0",
     "types-pyyaml>=6",
     "prek>=0.5.7",
+    "types-psutil>=7,<8",
 ]
 docs = [
     "mkdocstrings-python>=2.0.10",

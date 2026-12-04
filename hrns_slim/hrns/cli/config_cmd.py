@@ -107,7 +107,7 @@ def _format_config_error(exc: Exception) -> str:
         for err in exc.errors():
             loc = ".".join(str(part) for part in err.get("loc", ()))
             msg = err.get("msg", "invalid value")
-            lines.append(f"{loc}: {msg}" if loc else str(msg))
+            lines.append(f"{loc}: {msg}" if loc else msg)
         return "; ".join(lines) if lines else str(exc)
     return str(exc)
 

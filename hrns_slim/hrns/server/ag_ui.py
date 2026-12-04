@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TypeVar
@@ -115,7 +115,7 @@ class Observation:
         }
 
     @asynccontextmanager
-    async def subscribe(self) -> AsyncIterator[AsyncIterator[str]]:
+    async def subscribe(self) -> AsyncGenerator[AsyncIterator[str], None]:
         subscriber = _Subscriber(asyncio.Queue(maxsize=self._queue_size))
         replay = (
             tuple(self._prefix)

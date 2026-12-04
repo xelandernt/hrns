@@ -23,7 +23,6 @@ from pydantic_ai.messages import (
     FunctionToolResultEvent,
     PartDeltaEvent,
     PartStartEvent,
-    RetryPromptPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -348,11 +347,9 @@ class SubagentSessionRegistry:
                 shell_outcome = child.shell_outcomes.pop(part.tool_call_id, None)
                 content: list[updates.ToolCallContent] | None = None
                 meta: dict[str, object] | None = None
-                if isinstance(part, RetryPromptPart):
+                if part.tool_call_id in child.denied or part.outcome != "success":
                     result_status: schema.ToolCallStatus = "failed"
-                    raw_output: object = part.model_response()
-                elif part.tool_call_id in child.denied or part.outcome != "success":
-                    result_status, raw_output = "failed", part.content
+                    raw_output = part.content
                 elif shell_outcome is not None:
                     raw_output = part.content
                     result_status, content, meta = _shell_tool_result(shell_outcome, raw_output)

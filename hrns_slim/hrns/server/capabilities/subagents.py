@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -145,7 +145,7 @@ _active_delegation: ContextVar[_ActiveDelegation | None] = ContextVar(
 
 
 @contextmanager
-def bind_subagent_lifecycle(lifecycle: SubAgentLifecycle | None) -> Iterator[None]:
+def bind_subagent_lifecycle(lifecycle: SubAgentLifecycle | None) -> Generator[None, None, None]:
     """Bind per-delegation child session lifecycle callbacks for the current async context."""
     token = _lifecycle_handler.set(lifecycle)
     try:
@@ -155,7 +155,9 @@ def bind_subagent_lifecycle(lifecycle: SubAgentLifecycle | None) -> Iterator[Non
 
 
 @contextmanager
-def bind_subagent_event_handler(handler: SubAgentEventHandler | None) -> Iterator[None]:
+def bind_subagent_event_handler(
+    handler: SubAgentEventHandler | None,
+) -> Generator[None, None, None]:
     """Route child subagent stream events to ``handler`` for the current async context."""
     token = _event_handler.set(handler)
     try:
@@ -165,7 +167,9 @@ def bind_subagent_event_handler(handler: SubAgentEventHandler | None) -> Iterato
 
 
 @contextmanager
-def bind_subagent_deferred_handler(handler: SubAgentDeferredHandler | None) -> Iterator[None]:
+def bind_subagent_deferred_handler(
+    handler: SubAgentDeferredHandler | None,
+) -> Generator[None, None, None]:
     """Resolve child subagent deferred tool calls inline via ``handler`` for this async context.
 
     When bound (e.g. during an ACP turn), each child resolves its own approvals and

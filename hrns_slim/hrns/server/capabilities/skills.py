@@ -19,7 +19,7 @@ resolves relative paths against the process directory once, rather than per sess
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -57,7 +57,7 @@ _invoked_skills: ContextVar[frozenset[str]] = ContextVar("hrns_invoked_skills", 
 
 
 @contextmanager
-def bind_invoked_skills(skill_ids: Iterable[str]) -> Iterator[None]:
+def bind_invoked_skills(skill_ids: Iterable[str]) -> Generator[None, None, None]:
     """Make the given skills always-on for the next run.
 
     A person invoking ``$name`` expects the instructions to be in force without the
