@@ -43,3 +43,7 @@ native-install:
 check:
     @just lint
     @just build
+
+# Compare hrns, Codex CLI, and OpenCode with Inspect AI
+benchmark:
+    uv run --no-project --no-env-file --python 3.12 --no-build-package cbor2 --with-requirements benchmark/requirements.txt python benchmark/benchmark.py
