@@ -32,8 +32,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.shell import CommandFinishedEvent
 
+from ..code_mode import NestedToolCompleted
 from . import updates
-from .code_display import nested_tool_updates, tool_input
+from .code_display import nested_tool_updates, settle_nested_tool, tool_input
 from .runtime_types import (
     _shell_tool_result,
     _ShellOutcome,
@@ -304,7 +305,18 @@ class SubagentSessionRegistry:
             return
 
         async for event in events:
-            if isinstance(event, CommandFinishedEvent):
+            if isinstance(event, NestedToolCompleted):
+                for update in settle_nested_tool(
+                    event.call,
+                    event.script_id,
+                    "completed",
+                    event.output,
+                    lambda call: self._build_tool_fields(call, child.cwd),
+                    started=child.started,
+                    resulted=child.resulted,
+                ):
+                    await self._send_child(self._turn, child.session_id, update)
+            elif isinstance(event, CommandFinishedEvent):
                 if event.tool_call_id is not None:
                     child.shell_outcomes[event.tool_call_id] = _ShellOutcome(
                         pid=event.pid, exit_code=event.exit_code

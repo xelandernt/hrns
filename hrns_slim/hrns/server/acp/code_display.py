@@ -81,33 +81,52 @@ def nested_tool_updates(
     returns = metadata.get("tool_returns")
     if part.tool_name == "run_code" and isinstance(calls, dict) and isinstance(returns, dict):
         for call in calls.values():
-            if not isinstance(call, ToolCallPart) or call.tool_call_id in resulted:
+            if not isinstance(call, ToolCallPart):
                 continue
-            call_id = call.tool_call_id
-            if call_id not in started:
-                started.add(call_id)
-                fields = fields_for(call)
-                yield updates.start_tool_call(
-                    tool_call_id=call_id,
-                    title=fields.title,
-                    name=fields.name,
-                    kind=fields.kind,
-                    content=fields.content,
-                    locations=fields.locations,
-                    raw_input=bounded_jsonable(call.args),
-                    meta={CODE_CALL_META: {"script_id": part.tool_call_id}},
-                )
-            result = returns.get(call_id)
+            result = returns.get(call.tool_call_id)
             succeeded = isinstance(result, ToolReturnPart) and result.outcome == "success"
-            resulted.add(call_id)
-            yield updates.update_tool_call(
-                tool_call_id=call_id,
-                status="completed" if succeeded and call_id not in denied else "failed",
-                raw_output=bounded_jsonable(result.content)
-                if isinstance(result, ToolReturnPart)
-                else None,
+            yield from settle_nested_tool(
+                call,
+                part.tool_call_id,
+                "completed" if succeeded and call.tool_call_id not in denied else "failed",
+                result.content if isinstance(result, ToolReturnPart) else None,
+                fields_for,
+                started=started,
+                resulted=resulted,
             )
     # Retry feedback can omit the Harness nested results.
     for call_id in sorted(pending - resulted):
         resulted.add(call_id)
         yield updates.update_tool_call(tool_call_id=call_id, status="failed")
+
+
+def settle_nested_tool(
+    call: ToolCallPart,
+    script_id: str,
+    status: schema.ToolCallStatus,
+    output: object,
+    fields_for: Callable[[ToolCallPart], _ToolCallFields],
+    *,
+    started: set[str],
+    resulted: set[str],
+) -> Iterator[schema.ToolCallStart | schema.ToolCallProgress]:
+    call_id = call.tool_call_id
+    if call_id in resulted:
+        return
+    if call_id not in started:
+        started.add(call_id)
+        fields = fields_for(call)
+        yield updates.start_tool_call(
+            tool_call_id=call_id,
+            title=fields.title,
+            name=fields.name,
+            kind=fields.kind,
+            content=fields.content,
+            locations=fields.locations,
+            raw_input=bounded_jsonable(call.args),
+            meta={CODE_CALL_META: {"script_id": script_id}},
+        )
+    resulted.add(call_id)
+    yield updates.update_tool_call(
+        tool_call_id=call_id, status=status, raw_output=bounded_jsonable(output)
+    )

@@ -30,7 +30,12 @@ from .elicitation import (
     ask_user_tool_result,
     build_ask_user_schema,
 )
-from .permission import READ_ONLY_TOOL_KINDS, PermissionPolicy, ToolCallPermission
+from .permission import (
+    READ_ONLY_TOOL_KINDS,
+    PermissionPolicy,
+    ToolCallPermission,
+    default_permission_scope,
+)
 from .runtime_subagents import ActiveSubagentSession
 from .runtime_types import _ASK_USER_TOOL, _ToolCallFields, _TurnCancelled, _TurnState
 from .serialize import bounded_jsonable
@@ -362,6 +367,12 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
         child: ActiveSubagentSession | None,
         meta: dict[str, object] | None = None,
     ) -> bool | ToolDenied:
+        scope_label = (
+            "this exact call"
+            if self._permission_policy is default_permission_scope
+            else "in this session"
+        )
+
         async def ask(conn: Client) -> schema.RequestPermissionResponse:
             return await conn.request_permission(
                 session_id=session_id,
@@ -381,13 +392,17 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
                         kind="allow_once", name="Allow", option_id="allow_once"
                     ),
                     schema.PermissionOption(
-                        kind="allow_always", name="Always allow", option_id="allow_always"
+                        kind="allow_always",
+                        name=f"Always allow {scope_label}",
+                        option_id="allow_always",
                     ),
                     schema.PermissionOption(
                         kind="reject_once", name="Reject", option_id="reject_once"
                     ),
                     schema.PermissionOption(
-                        kind="reject_always", name="Always reject", option_id="reject_always"
+                        kind="reject_always",
+                        name=f"Always reject {scope_label}",
+                        option_id="reject_always",
                     ),
                 ],
             )

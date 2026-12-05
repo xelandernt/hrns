@@ -627,11 +627,14 @@ list, and search tools through `run_code`. Built-in edits and shell tools use
 direct tool calls. The Monty sandbox uses the Harness defaults, including its
 run-scoped REPL and execution limits. MCP tool names include a namespace derived
 from the server declaration so remembered approvals distinguish MCP servers.
+Client-served MCP tools use a fresh namespace on attachment because their
+server IDs are local to the connection.
 
 HRNS resolves approvals from within a script through the same ACP
 `session/request_permission` interaction it uses for direct calls. The approval
 continues to identify a specific tool call and its arguments. The script and its
-tool updates use standard ACP fields. `hrns/code_mode/call` optionally associates
+tool updates use standard ACP fields. A completed nested call keeps its status
+if a later statement makes the script fail. `hrns/code_mode/call` optionally associates
 a nested invocation with its script and an inferred source line for simple call
 sites. Harness 0.79 does not pass Monty's runtime source range to approval hooks.
 The terminal shows the marked excerpt when a single source reference can be

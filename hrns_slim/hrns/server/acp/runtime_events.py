@@ -35,8 +35,9 @@ from hrns.server.capabilities import (
     PlanUpdated,
 )
 
+from ..code_mode import NestedToolCompleted
 from . import updates
-from .code_display import nested_tool_updates, tool_input
+from .code_display import nested_tool_updates, settle_nested_tool, tool_input
 from .presentation import ToolCallPresentation, ToolCallPresenter, absolutize
 from .runtime_types import (
     _context_tokens,
@@ -377,6 +378,17 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                 else updates.update_plan_removed(_DEFAULT_PLAN_ID)
             )
             await self._runtime.send_update(turn, plan_update)
+        elif isinstance(event, NestedToolCompleted):
+            for update in settle_nested_tool(
+                event.call,
+                event.script_id,
+                "completed",
+                event.output,
+                lambda call: self.tool_call_fields(call, turn.cwd, default_kind=None),
+                started=turn.started,
+                resulted=turn.resulted,
+            ):
+                await self._runtime.send_update(turn, update)
         elif isinstance(event, CommandFinishedEvent):
             if event.tool_call_id is not None:
                 turn.shell_outcomes[event.tool_call_id] = _ShellOutcome(

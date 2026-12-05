@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from uuid import uuid4
 
 from acp.schema import AcpMcpServer, HttpMcpServer, McpServerStdio, SseMcpServer
 from pydantic_ai.tools import RunContext
@@ -112,9 +113,13 @@ def acp_mcp_toolsets(session: AcpSession) -> tuple[AbstractToolset[object], ...]
             )
         else:
             continue
-        # A reattached session can use the same label for a different server.
-        # Include the declaration in the namespace so its approvals cannot transfer.
-        server_key = sha256(server.model_dump_json().encode()).hexdigest()[:12]
+        # A tunneled server ID belongs only to its ACP attachment. A new
+        # connection can reuse the same declaration for a different server.
+        server_key = (
+            uuid4().hex[:12]
+            if isinstance(server, AcpMcpServer)
+            else sha256(server.model_dump_json().encode()).hexdigest()[:12]
+        )
         label = re.sub(r"[^a-zA-Z0-9_]", "_", server.name)[:16]
         toolsets.append(
             _NamespacedMcpTools(
