@@ -1,0 +1,7 @@
+inspect-ai==0.3.294
+inspect-evals[swe-bench]==0.30.0
+inspect-swe==0.3.4
+openai>=2
+pydantic>=2.12,<3
+pyyaml>=6,<7
+swebench==4.1.0

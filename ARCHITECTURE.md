@@ -52,6 +52,21 @@ unchanged.
 for its command implementations, so the codebase has no `argparse` dependency at
 all.
 
+## Inspect benchmark
+
+`benchmark/` is launched by `just benchmark`. The gitignored TOML config
+defines the shared Responses API endpoint, model, effort, sample IDs, limits,
+and the environment passed to the Inspect process. Inspect runs the upstream
+SWE-bench Verified scorer for all agents and uses Inspect SWE's Codex and
+OpenCode adapters.
+
+The hrns adapter launches the existing Python headless client and ACP server
+inside each task's container. Its provider points at the Inspect sandbox
+bridge. Each run resolves the latest published `hrns` release from PyPI and
+installs it in the container. The model credential stays on the Inspect host.
+The same Docker build and network policy apply to all three agents for each sample. Raw
+Inspect logs and the derived summary live under `benchmark/benchmark-results/`.
+
 ## Rust terminal preview
 
 The preview in `rust/` shares its composer, transcript and ACP v1 client across
