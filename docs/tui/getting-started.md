@@ -164,6 +164,7 @@ The composer offers four live completion triggers:
 - `/copy` — copy the latest completed reply. In `/btw`, press `c` to copy the side answer. If hrns says “Sent to terminal”, try pasting to confirm the copy.
 - `/export [path]` — export the transcript as Markdown
 - `/permissions [ask|reads|all]` — change tool approval mode for this session
+- `/code-mode [on|off]` — toggle or set Code Mode for the next turn. Expand **Run Python** to view the script.
 - `/yolo` — shortcut for `/permissions all` plus `/details off` for the current session
 - `/theme` — switch between dark and light themes
 - `/sidebar` — toggle the status sidebar (++ctrl+b++)

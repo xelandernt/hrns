@@ -287,6 +287,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/login", "Authenticate with the agent or a provider"),
     ("/provider", "Add, edit or remove a provider"),
     ("/permissions", "Show or set the approval mode"),
+    ("/code-mode", "Toggle Code Mode for the current session"),
     ("/yolo", "Auto-approve tools and collapse agent actions"),
     ("/details", "Show or collapse agent actions"),
     ("/settings", "Show or set terminal settings"),

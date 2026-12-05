@@ -612,6 +612,16 @@ impl App {
     }
 
     pub(super) fn update_options(&mut self, options: Vec<SessionConfigOption>) {
+        if self.ready
+            && let (Some(previous), Some(current)) = (
+                options::code_mode(&self.options),
+                options::code_mode(&options),
+            )
+            && previous != current
+        {
+            let mode = if current { "on" } else { "off" };
+            self.command_status = Some(format!("Code Mode {mode} · applies next turn"));
+        }
         let model_changed = options::selected_model(&options).map(|choice| &choice.value)
             != options::selected_model(&self.options).map(|choice| &choice.value);
         let model_config_changed = options::model_config_snapshot(&options)

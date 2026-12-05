@@ -62,7 +62,8 @@ impl App {
                     "Transcript  /details · /thoughts · /find <text> · /copy · /export [path] · /plan"
                         .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
-                    "Settings  /settings · /permissions · /yolo · /theme · /sidebar".to_owned(),
+                    "Settings  /settings · /permissions · /code-mode · /yolo · /theme · /sidebar"
+                        .to_owned(),
                     "Agent  /skills · /subagents · /subagent [name] · /agent <command>".to_owned(),
                     String::new(),
                     "Tab  Complete a command or argument".to_owned(),
@@ -290,6 +291,33 @@ impl App {
                         .transcript
                         .push(Role::Warning, "Use /permissions ask · reads · all".into()),
                 }
+            }
+            "/code-mode" | "/code-mode on" | "/code-mode off" => {
+                finish_draft(self);
+                let Some(current) = options::code_mode(&self.options) else {
+                    self.transcript.push(
+                        Role::Warning,
+                        "The agent did not advertise Code Mode".into(),
+                    );
+                    return QueuedCommandOutcome::Executed;
+                };
+                let enabled = match invocation.as_ref() {
+                    "/code-mode on" => true,
+                    "/code-mode off" => false,
+                    _ => !current,
+                };
+                if current == enabled {
+                    self.command_status = Some(format!("Code Mode {}", on_off(current)));
+                } else {
+                    self.set_config_by_id(&SessionConfigId::new("code_mode"), on_off(enabled));
+                }
+            }
+            text if text.starts_with("/code-mode ") => {
+                finish_draft(self);
+                self.transcript.push(
+                    Role::Warning,
+                    "Use /code-mode, /code-mode on, or /code-mode off".into(),
+                );
             }
             "/theme" => {
                 finish_draft(self);

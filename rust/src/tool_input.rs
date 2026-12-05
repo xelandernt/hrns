@@ -31,6 +31,17 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
         }
     };
     let (title, summary, detail) = match name {
+        "run_code" => {
+            let code = text(input, "code")?;
+            (
+                "Run Python",
+                count_label(code.lines().count(), "line", "lines"),
+                vec![DetailBlock::FileContent {
+                    path: "script.py".into(),
+                    content: code.to_owned(),
+                }],
+            )
+        }
         "read_file" => {
             let path = text(input, "path")?;
             let summary = [

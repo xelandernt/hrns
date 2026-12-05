@@ -54,6 +54,10 @@ impl App {
         let (command, rest) = input.split_once(' ')?;
         let prefix = rest.trim_start().to_ascii_lowercase();
         let choices: Vec<(String, String)> = match command {
+            "/code-mode" if crate::options::code_mode(&self.options).is_some() => vec![
+                ("on".into(), "Enable Code Mode next turn".into()),
+                ("off".into(), "Disable Code Mode next turn".into()),
+            ],
             "/theme" => theme::NAMES
                 .iter()
                 .map(|name| (name.to_string(), "Terminal theme".into()))
