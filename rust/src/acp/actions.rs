@@ -203,15 +203,17 @@ impl SessionRunner<'_> {
                     options
                 };
                 #[cfg(target_family = "wasm")]
-                let _ = (category, option_id);
+                let _ = category;
                 Ok(options)
             }
             Err(error) => Err(request_error(&error)),
         };
         let event = match (model_change, result) {
             (Some(change), result) => Event::ModelSelected { change, result },
-            (None, Ok(options)) => Event::Options(options),
-            (None, Err(error)) => Event::Error(error),
+            (None, result) => Event::ConfigOptionSet {
+                id: option_id,
+                result,
+            },
         };
         self.send_event(event);
     }

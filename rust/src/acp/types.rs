@@ -397,6 +397,10 @@ pub enum Event {
     },
     Execution(ExecutionState),
     Options(Vec<SessionConfigOption>),
+    ConfigOptionSet {
+        id: SessionConfigId,
+        result: Result<Vec<SessionConfigOption>, String>,
+    },
     ModelSelected {
         change: ModelChange,
         result: Result<Vec<SessionConfigOption>, String>,

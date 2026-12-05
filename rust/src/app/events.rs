@@ -148,6 +148,33 @@ impl App {
                 }
             }
             Event::ModelSelected { change, result } => self.model_selected(change, result),
+            Event::ConfigOptionSet { id, result } => {
+                let is_code_mode = id.0.as_ref() == crate::options::CODE_MODE_CONFIG_ID;
+                if is_code_mode {
+                    self.pending_code_modes.pop_front();
+                }
+                match result {
+                    Ok(options) => {
+                        self.event(Event::Options(options));
+                        if is_code_mode && self.pending_code_modes.is_empty() {
+                            self.command_status =
+                                crate::options::code_mode(&self.options).map(|enabled| {
+                                    let mode = if enabled { "on" } else { "off" };
+                                    format!("Code Mode {mode} · applies next turn")
+                                });
+                        }
+                    }
+                    Err(error) => {
+                        if is_code_mode {
+                            self.command_status = None;
+                        }
+                        self.event(Event::Error(error));
+                    }
+                }
+                if is_code_mode && !self.pending_code_modes.is_empty() {
+                    self.command_status = Some("Changing Code Mode…".into());
+                }
+            }
             Event::Options(options) => {
                 self.update_options(options);
                 if self.ready
@@ -482,6 +509,7 @@ impl App {
                 self.clear_cursors();
                 self.ending_current_session = false;
                 self.model_change_pending = false;
+                self.pending_code_modes.clear();
                 self.open_agents_after_delete = None;
                 self.agents_delete_interrupted();
                 self.agents_rename_interrupted();
@@ -568,6 +596,7 @@ impl App {
                 self.clear_cursors();
                 self.ending_current_session = false;
                 self.model_change_pending = false;
+                self.pending_code_modes.clear();
                 self.open_agents_after_delete = None;
                 self.ready = false;
                 self.prompted = false;

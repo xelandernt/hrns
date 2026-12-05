@@ -301,15 +301,25 @@ impl App {
                     );
                     return QueuedCommandOutcome::Executed;
                 };
+                let pending = self.pending_code_modes.back().copied();
+                let effective = pending.unwrap_or(current);
                 let enabled = match invocation.as_ref() {
                     "/code-mode on" => true,
                     "/code-mode off" => false,
-                    _ => !current,
+                    _ => !effective,
                 };
-                if current == enabled {
-                    self.command_status = Some(format!("Code Mode {}", on_off(current)));
-                } else {
-                    self.set_config_by_id(&SessionConfigId::new("code_mode"), on_off(enabled));
+                if effective == enabled {
+                    if pending.is_none() {
+                        self.command_status = Some(format!("Code Mode {}", on_off(current)));
+                    } else {
+                        self.command_status = Some("Changing Code Mode…".into());
+                    }
+                } else if self.set_config_by_id(
+                    &SessionConfigId::new(options::CODE_MODE_CONFIG_ID),
+                    on_off(enabled),
+                ) {
+                    self.pending_code_modes.push_back(enabled);
+                    self.command_status = Some("Changing Code Mode…".into());
                 }
             }
             text if text.starts_with("/code-mode ") => {
@@ -693,19 +703,19 @@ impl App {
         }
     }
 
-    pub(super) fn set_config_by_id(&mut self, id: &SessionConfigId, input: &str) {
+    pub(super) fn set_config_by_id(&mut self, id: &SessionConfigId, input: &str) -> bool {
         let Some(index) = self.options.iter().position(|option| option.id == *id) else {
             self.transcript.push(
                 Role::Warning,
                 "The agent did not advertise this session setting".into(),
             );
-            return;
+            return false;
         };
         let category = self.options[index]
             .category
             .clone()
             .unwrap_or(SessionConfigOptionCategory::ModelConfig);
-        self.apply_config_option(index, category, input, None);
+        self.apply_config_option(index, category, input, None)
     }
 
     pub(super) fn set_config(
@@ -744,12 +754,12 @@ impl App {
         category: SessionConfigOptionCategory,
         input: &str,
         model_change: Option<ModelChange>,
-    ) {
+    ) -> bool {
         let option = &self.options[option_index];
         let Some(value) = options::value(option, input) else {
             self.transcript
                 .push(Role::Warning, "Invalid configuration value".into());
-            return;
+            return false;
         };
         let action = Action::SetOption {
             id: option.id.clone(),
@@ -759,9 +769,11 @@ impl App {
         };
         if self.actions.unbounded_send(action).is_ok() {
             self.model_change_pending |= model_change.is_some();
+            true
         } else {
             self.transcript
                 .push(Role::Warning, "The agent disconnected.".into());
+            false
         }
     }
 }
