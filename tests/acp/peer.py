@@ -68,6 +68,22 @@ class Peer:
             self.responses[message["id"]] = message
         return message
 
+    def updates(self, session_id: object, *, since: int = 0) -> list[Message]:
+        updates = []
+        for message in self.messages[since:]:
+            if message.get("method") == "session/update":
+                assert "id" not in message, message
+                params = as_object(message["params"])
+                if params["sessionId"] == session_id:
+                    updates.append(as_object(params["update"]))
+        return updates
+
+    async def error(self, method: str, **params: object) -> Message:
+        response = await self.response(await self.request(method, **params))
+        if "error" not in response:
+            raise AssertionError(f"{method} succeeded: {response['result']!r}")
+        return as_object(response["error"])
+
     async def request(self, method: str, **params: object) -> int:
         self.next_id += 1
         await self.send(id=self.next_id, method=method, params=params)
