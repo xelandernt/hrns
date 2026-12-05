@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,7 @@ class Peer:
             "-m",
             "tests.acp.agent",
             str(workspace),
+            env={**os.environ, "PYDANTIC_AI_NO_BANNER": "1"},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
         )
@@ -43,6 +45,8 @@ class Peer:
         return cls(process, process.stdin, process.stdout)
 
     async def close(self) -> None:
+        if self.process.returncode is not None:
+            return
         self.stdin.close()
         try:
             await asyncio.wait_for(self.process.wait(), TIMEOUT)
@@ -67,6 +71,15 @@ class Peer:
             assert message["id"] not in self.responses, message
             self.responses[message["id"]] = message
         return message
+
+    async def wait_for_request(self, method: str, *, since: int = 0) -> Message:
+        async with asyncio.timeout(TIMEOUT):
+            while True:
+                for message in self.messages[since:]:
+                    if message.get("method") == method and "id" in message:
+                        return message
+                since = len(self.messages)
+                await self.receive()
 
     def updates(self, session_id: object, *, since: int = 0) -> list[Message]:
         updates = []
