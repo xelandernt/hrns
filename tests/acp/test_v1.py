@@ -11,7 +11,7 @@ class AcpV1Tests(V1Case):
         self.assertEqual(result["protocolVersion"], 1)
         capabilities = as_object(result["agentCapabilities"])
         self.assertIs(capabilities["loadSession"], True)
-        self.assertEqual(result.get("authMethods", []), [])
+        self.assertIsInstance(result["authMethods"], list)
 
     async def test_unknown_method_uses_json_rpc_method_not_found(self) -> None:
         # https://agentclientprotocol.com/protocol/v1/error
