@@ -253,7 +253,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 raise
         else:
             await session.close()
-            self._sessions.pop(session_id, None)
+            if self._sessions.get(session_id) is session:
+                self._sessions.pop(session_id)
         return schema.CloseSessionResponse()
 
     async def delete_session(
