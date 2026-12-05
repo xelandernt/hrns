@@ -35,6 +35,13 @@ from .store import (
 _logger = logging.getLogger(__name__)
 
 
+_RESOURCE_NOT_FOUND = -32002
+
+
+def _session_not_found(session_id: str) -> acp.RequestError:
+    return acp.RequestError(_RESOURCE_NOT_FOUND, "Resource not found", {"sessionId": session_id})
+
+
 @contextmanager
 def _store_errors() -> Generator[None]:
     try:
@@ -100,7 +107,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 session_id, principal=self._principal, operation=operation
             )
         if stored is None:
-            raise acp.RequestError.invalid_params({"session_id": session_id})
+            raise _session_not_found(session_id)
         return stored
 
     async def _session(
@@ -109,9 +116,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         await self._load(session_id, operation)
         session = self._sessions.get(session_id)
         if session is None or not session.is_attached_to(self._conn):
-            raise acp.RequestError.invalid_params(
-                {"session_id": session_id, "reason": "session is not attached"}
-            )
+            raise _session_not_found(session_id)
         return session
 
     async def _attach(
@@ -182,7 +187,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     session_id, principal=self._principal, attachment_cwd=cwd
                 )
         except KeyError as exc:
-            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+            raise _session_not_found(session_id) from exc
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         response_options = session.config_options()
@@ -241,9 +246,14 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         await session.cancel()
 
     async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse:
-        session = await self._session(session_id, "session/close")
-        await session.close()
-        self._sessions.pop(session_id, None)
+        try:
+            session = await self._session(session_id, "session/close")
+        except acp.RequestError as exc:
+            if exc.code != _RESOURCE_NOT_FOUND:
+                raise
+        else:
+            await session.close()
+            self._sessions.pop(session_id, None)
         return schema.CloseSessionResponse()
 
     async def delete_session(
@@ -251,13 +261,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.DeleteSessionResponse:
         if self._deletable_store is None or self._listable_store is None:
             raise acp.RequestError.method_not_found("session/delete")
-        try:
-            with _store_errors():
-                await self._registration.delete_session(
-                    session_id, owner=self._conn, principal=self._principal
-                )
-        except KeyError as exc:
-            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+        with _store_errors():
+            await self._registration.delete_session(
+                session_id, owner=self._conn, principal=self._principal
+            )
         self._sessions.pop(session_id, None)
         return schema.DeleteSessionResponse()
 
@@ -382,7 +389,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     session_id, normalized, principal=self._principal
                 )
         except KeyError as exc:
-            raise acp.RequestError.resource_not_found(session_id) from exc
+            raise _session_not_found(session_id) from exc
         return schema.SetSessionTitleResponse(title=normalized)
 
     async def set_session_mode(
@@ -426,7 +433,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     session_id, cwd=cwd, cursor_id=cursor_id, principal=self._principal
                 )
         except KeyError as exc:
-            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+            raise _session_not_found(session_id) from exc
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         try:

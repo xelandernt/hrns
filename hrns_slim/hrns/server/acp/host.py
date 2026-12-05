@@ -634,7 +634,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 session_id, principal=principal, operation="session/delete"
             )
             if stored is None:
-                raise KeyError(session_id)
+                return
             session = self._sessions.get(session_id)
             if session is not None:
                 attached = session.attached_client
