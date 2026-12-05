@@ -77,3 +77,39 @@ class InteractionsTests(V1Case):
             self.assertEqual(as_object(response["error"])["code"], -32800)
         else:
             self.assertEqual(as_object(response["result"])["stopReason"], "cancelled")
+
+    async def test_form_elicitation_scopes_the_question_to_the_session(self) -> None:
+        # https://agentclientprotocol.com/protocol/v1/elicitation#creating-an-elicitation
+        await self.initialize(elicitation={"form": {}})
+        session_id = await self.new_session()
+        request_id = await self.peer.request(
+            "session/prompt",
+            sessionId=session_id,
+            prompt=[{"type": "text", "text": "Ask a question"}],
+        )
+        elicitation = await self.peer.wait_for_request("elicitation/create")
+        params = as_object(elicitation["params"])
+        self.assertEqual(params["sessionId"], session_id)
+        self.assertEqual(params["mode"], "form")
+        self.assertNotIn("requestId", params)
+        properties = as_object(as_object(params["requestedSchema"])["properties"])
+        property_id, options = next(
+            (key, json_array(as_object(prop)["oneOf"]))
+            for key, prop in properties.items()
+            if "oneOf" in as_object(prop)
+        )
+        self.assertIn("North", [as_object(option)["const"] for option in options])
+        await self.peer.send(
+            id=elicitation["id"], result={"action": "accept", "content": {property_id: "North"}}
+        )
+        result = as_object((await self.peer.response(request_id))["result"])
+        self.assertEqual(result["stopReason"], "end_turn")
+        self.assertIn("North", message_text(self.peer.updates(session_id), "agent_message_chunk"))
+
+    async def test_form_elicitation_does_not_call_clients_without_form_support(self) -> None:
+        # https://agentclientprotocol.com/protocol/v1/elicitation#capability-negotiation
+        await self.initialize()
+        session_id = await self.new_session()
+        result = await self.prompt(session_id, "Ask a question")
+        self.assertEqual(result["stopReason"], "end_turn")
+        self.assertNotIn("elicitation/create", [msg.get("method") for msg in self.peer.messages])
