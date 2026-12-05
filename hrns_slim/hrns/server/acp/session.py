@@ -34,6 +34,7 @@ SessionUpdate: TypeAlias = (
     | schema.AgentThoughtChunk
     | schema.ToolCallStart
     | schema.ToolCallProgress
+    | schema.AgentPlanUpdate
     | schema.AgentPlanContentUpdate
     | schema.AgentPlanRemovedUpdate
     | schema.AvailableCommandsUpdate

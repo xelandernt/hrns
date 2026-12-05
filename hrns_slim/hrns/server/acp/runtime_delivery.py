@@ -110,8 +110,13 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
             ]
             if len(filtered) != len(update.content):
                 return update.model_copy(update={"content": filtered or None})
-        if isinstance(update, (schema.AgentPlanContentUpdate, schema.AgentPlanRemovedUpdate)):
-            return update if self.supports_plan_updates() else None
+        if not self.supports_plan_updates():
+            if isinstance(update, schema.AgentPlanContentUpdate):
+                if isinstance(update.plan, schema.PlanUpdateItems):
+                    return schema.AgentPlanUpdate(entries=update.plan.entries)
+                return None
+            if isinstance(update, schema.AgentPlanRemovedUpdate):
+                return schema.AgentPlanUpdate(entries=[])
         if self.supports_compaction_updates():
             return update
         if isinstance(update, schema.SessionUpdateCompactionSummaryChunk):
