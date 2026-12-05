@@ -1,0 +1,86 @@
+"""A raw newline-delimited JSON-RPC peer shared by the ACP version suites."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+Message = dict[str, object]
+TIMEOUT = 8
+
+
+def as_object(value: object) -> Message:
+    if not isinstance(value, dict):
+        raise AssertionError(f"Expected a JSON object, received {value!r}")
+    return value
+
+
+class Peer:
+    def __init__(
+        self,
+        process: asyncio.subprocess.Process,
+        stdin: asyncio.StreamWriter,
+        stdout: asyncio.StreamReader,
+    ) -> None:
+        self.process = process
+        self.stdin = stdin
+        self.stdout = stdout
+        self.messages: list[Message] = []
+        self.responses: dict[object, Message] = {}
+        self.next_id = 0
+
+    @classmethod
+    async def start(cls, workspace: Path) -> "Peer":
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "tests.acp.agent",
+            str(workspace),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        assert process.stdin is not None and process.stdout is not None
+        return cls(process, process.stdin, process.stdout)
+
+    async def close(self) -> None:
+        self.stdin.close()
+        try:
+            await asyncio.wait_for(self.process.wait(), TIMEOUT)
+        except TimeoutError:
+            self.process.kill()
+            await self.process.wait()
+            raise
+
+    async def send(self, **fields: object) -> None:
+        self.stdin.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
+        await self.stdin.drain()
+
+    async def receive(self) -> Message:
+        line = await self.stdout.readline()
+        if not line:
+            raise AssertionError(f"HRNS closed stdout. Recent traffic: {self.messages[-5:]!r}")
+        message = as_object(json.loads(line))
+        assert message.get("jsonrpc") == "2.0", message
+        self.messages.append(message)
+        if "id" in message and "method" not in message:
+            assert ("result" in message) != ("error" in message), message
+            assert message["id"] not in self.responses, message
+            self.responses[message["id"]] = message
+        return message
+
+    async def request(self, method: str, **params: object) -> int:
+        self.next_id += 1
+        await self.send(id=self.next_id, method=method, params=params)
+        return self.next_id
+
+    async def response(self, request_id: int) -> Message:
+        async with asyncio.timeout(TIMEOUT):
+            while request_id not in self.responses:
+                await self.receive()
+        return self.responses[request_id]
+
+    async def call(self, method: str, **params: object) -> Message:
+        response = await self.response(await self.request(method, **params))
+        if "error" in response:
+            raise AssertionError(f"{method} returned {response['error']!r}")
+        return as_object(response["result"])

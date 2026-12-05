@@ -18,15 +18,18 @@ docs-build:
     uv run --group docs zensical build --clean
 # apply automatic formatting and lint fixes
 fix:
-    uv run ruff format hrns_slim examples scripts
+    uv run ruff format hrns_slim examples scripts tests
     uv run ruff check . --fix
     just --format
 # verify formatting, lint, and types without changing files
 lint:
-    uv run ruff format --check hrns_slim examples scripts
+    uv run ruff format --check hrns_slim examples scripts tests
     uv run ruff check .
-    uv run pyrefly check hrns_slim examples scripts --no-progress-bar
+    uv run pyrefly check hrns_slim examples scripts tests --no-progress-bar
     just --fmt --check
+# run the ACP runtime conformance suite
+test:
+    uv run --locked python -m unittest discover -v
 # A wheel built from the unpacked sdist has no git history, so uv-dynamic-versioning
 # falls back to `fallback-version` and pins the sibling packages to the wrong version.
 # Build the sdist and the wheel from the source tree in separate invocations.
