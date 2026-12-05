@@ -19,6 +19,27 @@ class AcpV1Tests(V1Case):
         response = await self.peer.response(await self.peer.request("session/unknown"))
         self.assertEqual(as_object(response["error"])["code"], -32601)
 
+    async def test_requests_before_initialization_are_rejected(self) -> None:
+        # https://agentclientprotocol.com/protocol/v1/error#requests-before-initialization
+        error = await self.peer.error("session/new", **self.setup_params)
+        self.assertEqual(error["code"], -32600)
+        self.assertEqual((await self.initialize())["protocolVersion"], 1)
+
+    async def test_unknown_session_uses_resource_not_found(self) -> None:
+        # https://agentclientprotocol.com/protocol/v1/error#unknown-sessions
+        await self.initialize()
+        missing = "never-created"
+        cases = {
+            "session/load": self.setup_params,
+            "session/prompt": {"prompt": [{"type": "text", "text": "Missing session"}]},
+            "session/set_config_option": {"configId": "permissions", "value": "all"},
+        }
+        for method, params in cases.items():
+            with self.subTest(method=method):
+                error = await self.peer.error(method, sessionId=missing, **params)
+                data = as_object(error["data"])
+                self.assertEqual((error["code"], data.get("sessionId")), (-32002, missing), error)
+
     async def test_v1_session_list_filters_and_reports_unique_ids(self) -> None:
         # https://agentclientprotocol.com/protocol/v1/session-list#listing-sessions
         self.assertIsInstance((await self.session_capabilities())["list"], dict)
@@ -112,6 +133,26 @@ class AcpV1Tests(V1Case):
         self.assertIsInstance((await self.session_capabilities())["list"], dict)
         error = await self.peer.error("session/list", cursor="invalid cursor")
         self.assertEqual(error["code"], -32602)
+
+    async def test_session_list_follows_opaque_pagination_cursors(self) -> None:
+        # https://agentclientprotocol.com/protocol/v1/session-list#pagination
+        self.assertIsInstance((await self.session_capabilities())["list"], dict)
+        # One more than the page size used by the local store fixture.
+        created = [await self.new_session() for _ in range(101)]
+        page = await self.peer.call("session/list")
+        cursors: set[str] = set()
+        listed = []
+        while True:
+            listed.extend(as_object(row)["sessionId"] for row in json_array(page["sessions"]))
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                break
+            assert isinstance(cursor, str), page
+            self.assertNotIn(cursor, cursors)
+            cursors.add(cursor)
+            page = await self.peer.call("session/list", cursor=cursor)
+        self.assertTrue(cursors)
+        self.assertCountEqual(listed, created)
 
     async def test_title_on_closed_session_is_returned_by_list(self) -> None:
         # https://agentclientprotocol.com/rfds/session-set-title#notifications-and-sessionlist
@@ -209,20 +250,36 @@ class AcpV1Tests(V1Case):
             as_object(option)["id"]: as_object(option)
             for option in json_array(created["configOptions"])
         }
-        options = json_array(before["permissions"]["options"])
-        selection = next(
-            as_object(option)["value"]
-            for option in options
-            if as_object(option)["value"] != before["permissions"]["currentValue"]
-        )
-        changed = await self.peer.call(
-            "session/set_config_option",
-            sessionId=created["sessionId"],
-            configId="permissions",
-            value=selection,
-        )
-        expected = before | {"permissions": before["permissions"] | {"currentValue": selection}}
-        self.assertEqual(
-            {as_object(option)["id"]: option for option in json_array(changed["configOptions"])},
-            expected,
-        )
+        selections = {
+            "permissions": json_array(before["permissions"]["options"]),
+            "model": [
+                option
+                for group in json_array(before["model"]["options"])
+                for option in json_array(as_object(group)["options"])
+            ],
+        }
+        for config_id, options in selections.items():
+            with self.subTest(config_id=config_id):
+                value = next(
+                    as_object(option)["value"]
+                    for option in options
+                    if as_object(option)["value"] != before[config_id]["currentValue"]
+                )
+                changed = await self.peer.call(
+                    "session/set_config_option",
+                    sessionId=created["sessionId"],
+                    configId=config_id,
+                    value=value,
+                )
+                after = {
+                    as_object(option)["id"]: as_object(option)
+                    for option in json_array(changed["configOptions"])
+                }
+                self.assertEqual(after[config_id]["currentValue"], value)
+                other = "model" if config_id == "permissions" else "permissions"
+                self.assertEqual(after[other]["currentValue"], before[other]["currentValue"])
+                loaded = await self.peer.call(
+                    "session/load", sessionId=created["sessionId"], **self.setup_params
+                )
+                self.assertEqual(changed["configOptions"], loaded["configOptions"])
+                before = after

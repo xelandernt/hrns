@@ -32,12 +32,16 @@ class Peer:
 
     @classmethod
     async def start(cls, workspace: Path) -> "Peer":
+        env = {
+            key: value for key, value in os.environ.items() if not key.upper().startswith("HRNS_")
+        }
+        env["PYDANTIC_AI_NO_BANNER"] = "1"
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "tests.acp.agent",
             str(workspace),
-            env={**os.environ, "PYDANTIC_AI_NO_BANNER": "1"},
+            env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
         )
@@ -45,8 +49,6 @@ class Peer:
         return cls(process, process.stdin, process.stdout)
 
     async def close(self) -> None:
-        if self.process.returncode is not None:
-            return
         self.stdin.close()
         try:
             await asyncio.wait_for(self.process.wait(), TIMEOUT)
@@ -54,6 +56,8 @@ class Peer:
             self.process.kill()
             await self.process.wait()
             raise
+        if self.process.returncode != 0:
+            raise AssertionError(f"HRNS exited with status {self.process.returncode}")
 
     async def send(self, **fields: object) -> None:
         self.stdin.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
@@ -72,12 +76,16 @@ class Peer:
             self.responses[message["id"]] = message
         return message
 
-    async def wait_for_request(self, method: str, *, since: int = 0) -> Message:
+    async def wait_for_request(self, method: str, *, pending: int, since: int) -> Message:
         async with asyncio.timeout(TIMEOUT):
             while True:
                 for message in self.messages[since:]:
                     if message.get("method") == method and "id" in message:
                         return message
+                if pending in self.responses:
+                    raise AssertionError(
+                        f"Expected {method} before the response, received {self.responses[pending]!r}"
+                    )
                 since = len(self.messages)
                 await self.receive()
 

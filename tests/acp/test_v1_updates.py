@@ -26,7 +26,7 @@ class UpdatesTests(V1Case):
         self.assertEqual([row["planId"] for row in removed], [plan["planId"]])
 
     async def test_plan_without_opt_in_falls_back_to_legacy_checklist(self) -> None:
-        # https://agentclientprotocol.com/rfds/plan-operations#capability-negotiation
+        # https://agentclientprotocol.com/protocol/v1/agent-plan#plan-operations
         await self.initialize()
         session_id = await self.new_session()
         await self.prompt(session_id, "Write a plan")
@@ -91,6 +91,22 @@ class UpdatesTests(V1Case):
         start = len(self.peer.messages)
         await self.peer.call("session/load", sessionId=parent, **self.setup_params)
         self.assertEqual(self.check_child_order(parent, start), child)
+
+    async def test_child_updates_are_gated_live_and_in_replay(self) -> None:
+        # https://agentclientprotocol.com/rfds/subagents#capability-negotiation
+        await self.initialize()
+        parent = await self.new_session()
+        await self.prompt(parent, "Delegate work")
+        await self.peer.call("session/load", sessionId=parent, **self.setup_params)
+        for message in self.peer.messages:
+            if message.get("method") != "session/update":
+                continue
+            params = as_object(message["params"])
+            self.assertEqual(params["sessionId"], parent)
+            self.assertNotIn(
+                as_object(params["update"])["sessionUpdate"],
+                {"subagent_update", "session_message", "session_message_chunk"},
+            )
 
     def check_child_order(self, parent: str, since: int) -> str:
         child: str | None = None

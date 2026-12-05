@@ -78,13 +78,15 @@ class ProvidersTests(V1Case):
         if "primary:api-key" not in ids:
             return  # The agent may offer a different authentication flow.
         request = await self.peer.request("authenticate", methodId="primary:api-key")
-        forms = []
+        credential_forms = []
         async with asyncio.timeout(TIMEOUT):
             while request not in self.peer.responses:
                 message = await self.peer.receive()
                 if message.get("method") == "elicitation/create":
                     params = as_object(message["params"])
                     if params.get("mode") == "form":
-                        forms.append(params)
+                        props = as_object(as_object(params["requestedSchema"])["properties"])
+                        if "api_key" in props or "api key" in str(params["message"]).lower():
+                            credential_forms.append(params)
                     await self.peer.send(id=message["id"], result={"action": "cancel"})
-        self.assertEqual(forms, [], "ACP form elicitation must never collect API keys")
+        self.assertEqual(credential_forms, [], "ACP form elicitation must never collect API keys")

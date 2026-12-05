@@ -613,6 +613,17 @@ ACP's own `fs/*` and `terminal/*` are the same kind of opt-in: the client's
 `run_command`. `examples/fastapi_app.py` wires both; the default `hrns agent` does
 not, so its `Coder` works on the server workspace instead of the client's.
 
+## ACP runtime conformance tests
+
+Run `just test` from the repository root. The tests launch the production ACP stdio server
+with a deterministic model, a temporary session store, and local peers for client requests.
+They send raw JSON-RPC so the client SDK cannot normalize the messages being checked.
+The subprocess fixture and JSON-RPC peer are shared. The `test_v1*.py` modules and v1
+request helpers describe version-specific behavior. Assertions cite the
+[ACP v1 specification](https://agentclientprotocol.com/protocol/v1/overview) and the
+applicable [ACP RFDs](https://agentclientprotocol.com/rfds/about). The conformance
+baseline was reviewed against [ACP revision 69b215b](https://github.com/agentclientprotocol/agent-client-protocol/tree/69b215b69a45d4fad91a767aefe0cd3cbda7b8bb/docs).
+
 ## Built-in coding agent
 
 `build_agent()` uses `Coder(sub_agents=False)` by default. The ACP prompt

@@ -6,12 +6,15 @@ from .v1 import V1Case, json_array, message_text
 
 class InteractionsTests(V1Case):
     async def permission_prompt(self, session_id: str) -> tuple[int, Message]:
+        start = len(self.peer.messages)
         request_id = await self.peer.request(
             "session/prompt",
             sessionId=session_id,
             prompt=[{"type": "text", "text": "Run permission tool"}],
         )
-        permission = await self.peer.wait_for_request("session/request_permission")
+        permission = await self.peer.wait_for_request(
+            "session/request_permission", pending=request_id, since=start
+        )
         self.assertNotIn(request_id, self.peer.responses)
         self.assertEqual(as_object(permission["params"])["sessionId"], session_id)
         return request_id, permission
@@ -82,12 +85,15 @@ class InteractionsTests(V1Case):
         # https://agentclientprotocol.com/protocol/v1/elicitation#creating-an-elicitation
         await self.initialize(elicitation={"form": {}})
         session_id = await self.new_session()
+        start = len(self.peer.messages)
         request_id = await self.peer.request(
             "session/prompt",
             sessionId=session_id,
             prompt=[{"type": "text", "text": "Ask a question"}],
         )
-        elicitation = await self.peer.wait_for_request("elicitation/create")
+        elicitation = await self.peer.wait_for_request(
+            "elicitation/create", pending=request_id, since=start
+        )
         params = as_object(elicitation["params"])
         self.assertEqual(params["sessionId"], session_id)
         self.assertEqual(params["mode"], "form")
