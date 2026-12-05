@@ -10,7 +10,13 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
-from hrns.server.acp import SessionContext, run_acp_stdio
+from hrns.server.acp import (
+    AcpAttachmentConfig,
+    AcpSession,
+    SessionContext,
+    acp_mcp_toolsets,
+    run_acp_stdio,
+)
 from hrns.server.approvals import require_approval
 from hrns.server.local_sessions import LocalSessionStore
 from hrns.server.model_resolver import RuntimeModelResolver
@@ -19,21 +25,31 @@ from hrns.server.providers import ProviderConfig
 from hrns.shared.config.settings import HrnsConfig, ProviderEntry
 
 
-async def stream(messages: list[ModelMessage], _: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+async def stream(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
     last = messages[-1]
-    if isinstance(last, ModelRequest) and any(
-        isinstance(part, UserPromptPart)
-        and part.content in ("Run permission tool", ["Run permission tool"])
-        for part in last.parts
-    ):
-        yield {0: DeltaToolCall(name="permission_tool", json_args="{}")}
-        return
     if isinstance(last, ModelRequest):
         for part in last.parts:
-            if isinstance(part, ToolReturnPart) and part.tool_name == "permission_tool":
+            if isinstance(part, UserPromptPart):
+                if part.content in ("Run permission tool", ["Run permission tool"]):
+                    yield {0: DeltaToolCall(name="permission_tool", json_args="{}")}
+                    return
+                if part.content in ("Run MCP tool", ["Run MCP tool"]):
+                    tool = next(
+                        (tool.name for tool in info.function_tools if tool.name == "echo"), None
+                    )
+                    if tool:
+                        yield {0: DeltaToolCall(name=tool, json_args='{"text": "wire value"}')}
+                        return
+            if isinstance(part, ToolReturnPart) and part.tool_name in {"permission_tool", "echo"}:
                 yield str(part.content)
                 return
     yield "Fixture reply"
+
+
+def attachment_config(session: AcpSession) -> AcpAttachmentConfig[None]:
+    return AcpAttachmentConfig(toolsets=acp_mcp_toolsets(session))
 
 
 def factory(_: SessionContext) -> Agent[None, str]:
@@ -98,6 +114,8 @@ if __name__ == "__main__":
         factory,
         session_store=LocalSessionStore(Path(sys.argv[1]) / "sessions.sqlite3"),
         model_resolver=resolver,
+        attachment_config=attachment_config,
+        mcp_capabilities=schema.McpCapabilities(acp=True, http=True, sse=True),
         _auth_methods=auth.methods,
         _authenticate=auth.authenticate,
     )
