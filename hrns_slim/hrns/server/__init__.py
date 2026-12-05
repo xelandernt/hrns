@@ -7,9 +7,11 @@ if TYPE_CHECKING:
 
 from .acp import AcpServer, RegisteredAgent, Session, TurnHandle, TurnResult, run_acp_stdio
 from .agent import build_agent
+from .api_key_login import ApiKeyLogin
 
 __all__ = [
     "AcpServer",
+    "ApiKeyLogin",
     "HrnsServer",
     "RegisteredAgent",
     "Session",

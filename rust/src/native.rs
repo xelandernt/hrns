@@ -886,7 +886,7 @@ async fn connect_websocket(
     target: SessionTarget,
     actions: &mut Actions,
     events: Events,
-    services: Services,
+    mut services: Services,
 ) -> Result<(), String> {
     let mut request = url
         .into_client_request()
@@ -896,6 +896,9 @@ async fn connect_websocket(
         return Err("Use wss:// for remote ACP connections".into());
     }
     if let Some(token) = token {
+        if services.remote {
+            services.api_key_login = acp::key_login::RemoteApiKeyLogin::new(url, token);
+        }
         let mut header = format!("Bearer {token}")
             .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
             .map_err(|_| "Invalid ACP bearer token")?;

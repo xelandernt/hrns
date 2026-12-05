@@ -106,6 +106,8 @@ pub struct Services {
     pub managed_sessions: bool,
     pub terminal_auth: bool,
     #[cfg(not(target_family = "wasm"))]
+    pub(crate) api_key_login: Option<super::key_login::RemoteApiKeyLogin>,
+    #[cfg(not(target_family = "wasm"))]
     pub model_options_profile: Option<crate::model_options::ModelOptionsProfile>,
 }
 
@@ -159,6 +161,7 @@ pub enum Action {
     Authenticate {
         method_id: String,
     },
+    SubmitApiKey(ApiKeyLoginSubmission),
     CancelAuthenticate,
     #[cfg(not(target_family = "wasm"))]
     McpAuthenticate {
@@ -244,10 +247,34 @@ pub struct TerminalAuthRequest {
     pub env: HashMap<String, String>,
 }
 
+pub(crate) const API_KEY_LOGIN_META: &str = "hrns/providers/api-key-login";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub struct ApiKeyEndpoint {
+    pub provider_id: String,
+    pub path: String,
+}
+
+impl ApiKeyEndpoint {
+    pub(crate) fn from_method(method: &AuthMethodAgent) -> Option<Self> {
+        let endpoint = method.meta.as_ref()?.get(API_KEY_LOGIN_META)?;
+        serde_json::from_value(endpoint.clone()).ok()
+    }
+}
+
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub struct ApiKeyLoginSubmission {
+    pub method_id: String,
+    pub endpoint: ApiKeyEndpoint,
+    pub key: String,
+}
+
 /// Reply sent from the TUI back to `open_session_with_auth` after an `AUTH_REQUIRED` prompt.
-#[derive(Clone, Debug)]
 pub enum AuthChoice {
     Agent(AuthMethodAgent),
+    ApiKey(ApiKeyLoginSubmission),
     TerminalFinished(Result<(), String>),
     Cancelled,
 }

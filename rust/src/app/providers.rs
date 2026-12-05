@@ -8,7 +8,8 @@ use futures::channel::oneshot;
 
 use super::{App, Key, LocalEffect};
 use crate::acp::{
-    Action, AuthChoice, ModelChange, ProviderEdit, ProviderInfo, TerminalAuthRequest,
+    Action, ApiKeyEndpoint, ApiKeyLoginSubmission, AuthChoice, ModelChange, ProviderEdit,
+    ProviderInfo, TerminalAuthRequest,
 };
 use crate::composer::Composer;
 use crate::options;
@@ -145,6 +146,17 @@ enum Screen {
         index: usize,
         query: String,
         required: Option<oneshot::Sender<AuthChoice>>,
+    },
+    ApiKeyInput {
+        method_id: String,
+        method_name: String,
+        endpoint: ApiKeyEndpoint,
+        key: String,
+        required: Option<oneshot::Sender<AuthChoice>>,
+    },
+    SubmittingApiKey {
+        method_id: String,
+        method_name: String,
     },
     Authenticating {
         method_name: String,
@@ -301,6 +313,14 @@ impl Dialog {
             Screen::Edit(form) => {
                 if let Some(input) = form.focused_input() {
                     insert(input, text);
+                }
+            }
+            Screen::ApiKeyInput { key, .. } => {
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    if key.len() + ch.len_utf8() > 4096 {
+                        break;
+                    }
+                    key.push(ch);
                 }
             }
             Screen::AuthMethods { query, index, .. } => {
@@ -613,6 +633,16 @@ impl App {
                 });
             }
             AuthMethod::Agent(agent) => {
+                if let Some(endpoint) = ApiKeyEndpoint::from_method(&agent) {
+                    self.providers = Some(Dialog::new(Screen::ApiKeyInput {
+                        method_id: agent.id.0.to_string(),
+                        method_name,
+                        endpoint,
+                        key: String::new(),
+                        required,
+                    }));
+                    return;
+                }
                 let method_id = agent.id.0.to_string();
                 if let Some(respond) = required {
                     let _ = respond.send(AuthChoice::Agent(agent));
@@ -639,10 +669,17 @@ impl App {
     }
 
     pub(super) fn auth_completed(&mut self, method_id: String, result: Result<(), String>) {
-        let dialog_active = self
+        let remote_api_key = self
             .providers
             .as_ref()
-            .is_some_and(|dialog| matches!(dialog.screen, Screen::Authenticating { .. }));
+            .is_some_and(|dialog| {
+                matches!(&dialog.screen, Screen::SubmittingApiKey { method_id: pending, .. } if pending == &method_id)
+            });
+        let dialog_active = remote_api_key
+            || self
+                .providers
+                .as_ref()
+                .is_some_and(|dialog| matches!(dialog.screen, Screen::Authenticating { .. }));
         match result {
             Ok(()) => {
                 let provider_prefix = method_id.split_once(':').map(|(provider, _)| provider);
@@ -656,6 +693,10 @@ impl App {
                 self.command_status = Some(format!("Signed in ({label})."));
                 if dialog_active {
                     self.providers = None;
+                }
+                if remote_api_key && self.ready {
+                    self.event(crate::acp::Event::Connecting);
+                    self.push_local_effect(LocalEffect::Reconnect);
                 }
             }
             Err(error) => {
@@ -672,7 +713,7 @@ impl App {
         let Some(dialog) = &mut self.providers else {
             return;
         };
-        if dialog.saving {
+        if dialog.saving || matches!(dialog.screen, Screen::SubmittingApiKey { .. }) {
             return;
         }
         if matches!(key, Key::Escape) {
@@ -697,6 +738,10 @@ impl App {
                     Screen::AuthMethods {
                         required: Some(respond),
                         ..
+                    }
+                    | Screen::ApiKeyInput {
+                        required: Some(respond),
+                        ..
                     } => {
                         let _ = respond.send(AuthChoice::Cancelled);
                     }
@@ -709,7 +754,54 @@ impl App {
             return;
         }
         match &mut dialog.screen {
-            Screen::Loading | Screen::Authenticating { .. } => {}
+            Screen::Loading | Screen::Authenticating { .. } | Screen::SubmittingApiKey { .. } => {}
+            Screen::ApiKeyInput { key: secret, .. } => match key {
+                Key::Enter if secret.trim().is_empty() => {
+                    dialog.error = Some("Enter an API key.".into());
+                }
+                Key::Enter => {
+                    if let Some(Dialog {
+                        screen:
+                            Screen::ApiKeyInput {
+                                method_id,
+                                method_name,
+                                endpoint,
+                                key,
+                                required,
+                            },
+                        ..
+                    }) = self.providers.take()
+                    {
+                        let submission = ApiKeyLoginSubmission {
+                            method_id: method_id.clone(),
+                            endpoint,
+                            key,
+                        };
+                        let sent = if let Some(respond) = required {
+                            respond.send(AuthChoice::ApiKey(submission)).is_ok()
+                        } else {
+                            self.actions
+                                .unbounded_send(Action::SubmitApiKey(submission))
+                                .is_ok()
+                        };
+                        if sent {
+                            self.providers = Some(Dialog::new(Screen::SubmittingApiKey {
+                                method_id,
+                                method_name,
+                            }));
+                        }
+                    }
+                }
+                Key::Text(ch) if !ch.is_control() && secret.len() + ch.len_utf8() <= 4096 => {
+                    secret.push(ch);
+                    dialog.error = None;
+                }
+                Key::Backspace => {
+                    secret.pop();
+                    dialog.error = None;
+                }
+                _ => {}
+            },
             Screen::List {
                 items,
                 index,

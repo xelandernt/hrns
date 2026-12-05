@@ -144,6 +144,13 @@ impl SessionRunner<'_> {
                     .boxed_local(),
                 );
             }
+            Action::SubmitApiKey(submission) => {
+                let services = self.services.clone();
+                self.auth_jobs.push(
+                    async move { super::submit_remote_key(&services, submission).await }
+                        .boxed_local(),
+                );
+            }
             Action::CancelAuthenticate => {
                 if let Some(handle) = self.auth_cancel.take() {
                     let _ = handle.cancel();

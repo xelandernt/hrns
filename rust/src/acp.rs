@@ -1,5 +1,7 @@
 mod actions;
 mod btw;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod key_login;
 mod messages;
 mod rpc;
 mod tools;
@@ -42,16 +44,17 @@ use crate::mcp_types::{AcpMcpRequest, AcpMcpResponse};
 pub use rpc::request_error;
 pub use tools::{ToolDisplay, status_label};
 pub use types::{
-    Action, Actions, AgentCommand, AuthChoice, ClientIoMode, CompactionEvent, CompactionPhase,
-    ConnectTarget, Connection, CursorAnchorKind, CursorEvent, Event, Events, ExecutionState,
-    ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest,
-    PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo, Services, SessionActivity,
-    SessionConnection, SessionPage, SessionTarget, SubagentEvent, SubagentPhase,
-    SubagentStreamEvent, TerminalAuthRequest, session_activity,
+    Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, AuthChoice, ClientIoMode,
+    CompactionEvent, CompactionPhase, ConnectTarget, Connection, CursorAnchorKind, CursorEvent,
+    Event, Events, ExecutionState, ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel,
+    PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo,
+    Services, SessionActivity, SessionConnection, SessionPage, SessionTarget, SubagentEvent,
+    SubagentPhase, SubagentStreamEvent, TerminalAuthRequest, session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
 use tools::ToolState;
+use types::API_KEY_LOGIN_META;
 
 type PermissionFuture = LocalBoxFuture<
     'static,
@@ -486,7 +489,34 @@ async fn run_connection(
     #[cfg(not(target_family = "wasm"))] provider: crate::mcp::Provider,
 ) -> Result<(), Error> {
     let initialized = initialize_connection(&connection, &services).await?;
-    let auth_methods = initialized.auth_methods;
+    let auth_methods = initialized
+        .auth_methods
+        .into_iter()
+        .filter(|method| match method {
+            AuthMethod::Agent(agent)
+                if agent
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.contains_key(API_KEY_LOGIN_META)) =>
+            {
+                ApiKeyEndpoint::from_method(agent).is_some_and(|endpoint| {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        services
+                            .api_key_login
+                            .as_ref()
+                            .is_some_and(|login| login.submission_url(&endpoint).is_some())
+                    }
+                    #[cfg(target_family = "wasm")]
+                    {
+                        let _ = endpoint;
+                        false
+                    }
+                })
+            }
+            _ => true,
+        })
+        .collect::<Vec<_>>();
     let provider_editor = services.local_provider_management
         && meta_flag(initialized.meta.as_ref(), "hrns/providers/manage");
     let managed_sessions =
@@ -532,6 +562,7 @@ async fn run_connection(
         &caps,
         mcp_servers.clone(),
         &auth_methods,
+        &services,
         actions,
         &events,
     )
@@ -634,6 +665,15 @@ async fn initialize_connection(
     } else {
         capabilities
     };
+    #[cfg(not(target_family = "wasm"))]
+    let capabilities = if services.api_key_login.is_some() {
+        capabilities.meta(Map::from_iter([(
+            API_KEY_LOGIN_META.into(),
+            Value::Bool(true),
+        )]))
+    } else {
+        capabilities
+    };
     connection
         .send_request(
             InitializeRequest::new(ProtocolVersion::V1)
@@ -650,12 +690,31 @@ fn meta_flag(meta: Option<&Map<String, Value>>, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+async fn submit_remote_key(services: &Services, submission: ApiKeyLoginSubmission) -> Event {
+    #[cfg(not(target_family = "wasm"))]
+    let result = if let Some(login) = &services.api_key_login {
+        login.submit(submission.endpoint, submission.key).await
+    } else {
+        Err("API-key sign-in requires an authenticated HTTPS connection".into())
+    };
+    #[cfg(target_family = "wasm")]
+    let result = {
+        let _ = services;
+        Err("Remote API-key sign-in is unavailable in this client".into())
+    };
+    Event::Authenticated {
+        method_id: submission.method_id,
+        result,
+    }
+}
+
 async fn open_session_with_auth<'a>(
     connection: &'a ConnectionTo<Agent>,
     target: SessionTarget,
     caps: &AgentCapabilities,
     mcp_servers: Vec<McpServer>,
     auth_methods: &[AuthMethod],
+    services: &Services,
     actions: &mut Actions,
     events: &Events,
 ) -> Result<
@@ -683,6 +742,15 @@ async fn open_session_with_auth<'a>(
                         // On error, loop back to re-prompt the user via the auth picker.
                         // On Ok(()), retry opening the session immediately.
                         if outcome.is_err() {
+                            continue;
+                        }
+                    }
+                    AuthChoice::ApiKey(submission) => {
+                        let event = submit_remote_key(services, submission).await;
+                        let succeeded =
+                            matches!(&event, Event::Authenticated { result: Ok(()), .. });
+                        let _ = events.unbounded_send(event);
+                        if !succeeded {
                             continue;
                         }
                     }
