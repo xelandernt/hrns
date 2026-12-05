@@ -263,9 +263,7 @@ def _command_profiles(args: SimpleNamespace) -> int:
 
 async def _command_login(args: SimpleNamespace) -> int:
     _require_server_extra()
-    from getpass import getpass
-
-    from ..server.provider_login import ProviderLogin, login_methods
+    from ..server.provider_login import ProviderLogin, login_methods, read_terminal_api_key
 
     settings = _config(args)
     name = args.provider or settings.provider
@@ -282,7 +280,7 @@ async def _command_login(args: SimpleNamespace) -> int:
         if response not in {str(index + 1) for index in range(len(methods))}:
             raise HrnsClientError("Choose one of the available sign-in methods.")
         method = methods[int(response) - 1]
-    key = getpass("API key: ") if method == "api-key" else None
+    key = read_terminal_api_key() if method == "api-key" else None
     login = ProviderLogin()
     previous_url = None
     try:

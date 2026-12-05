@@ -57,16 +57,17 @@ def parse_auth_method_id(method_id: str) -> tuple[str, LoginMethod] | None:
 
 def build_auth_method(
     provider_name: str,
-    entry: ProviderEntry,
     method: LoginMethod,
     *,
     terminal_supported: bool,
-) -> schema.AuthMethodAgent | schema.TerminalAuthMethod:
+) -> schema.AuthMethodAgent | schema.TerminalAuthMethod | None:
     """Build an ACP ``AuthMethod`` descriptor for one provider sign-in method."""
+    if method == "api-key" and not terminal_supported:
+        return None
     label, description = _METHOD_LABELS[method]
     identifier = auth_method_id(provider_name, method)
     name = f"{provider_name} · {label}"
-    if method == "aws-sso" and terminal_supported:
+    if terminal_supported and method in ("api-key", "aws-sso"):
         return schema.TerminalAuthMethod(
             id=identifier,
             name=name,
@@ -310,51 +311,13 @@ async def authenticate_provider(
         )
     account = login_account(name, entry)
     elicitation = capabilities.elicitation if capabilities is not None else None
-    supports_form = elicitation is not None and elicitation.form is not None
     supports_url = elicitation is not None and elicitation.url is not None
 
     match method:
         case "api-key":
-            if not supports_form:
-                raise acp.RequestError.invalid_params(
-                    {
-                        "reason": (
-                            "This client does not support form elicitation. "
-                            f"Run `hrns login {name}` in a terminal instead."
-                        )
-                    }
-                )
-            key_schema = schema.ElicitationSchema(
-                title=f"Sign in to {name}",
-                description="Save an API key in the OS keyring.",
-                properties={
-                    "api_key": schema.ElicitationStringPropertySchema(
-                        title="API key",
-                        description=f"Enter the API key for {name}.",
-                        field_meta={"hrns/secret": True},
-                    )
-                },
-                required=["api_key"],
+            raise acp.RequestError.invalid_params(
+                {"reason": f"Run `hrns login {name}` in a terminal to set an API key."}
             )
-            response = await conn.create_elicitation(
-                message=f"Enter the API key for {name}.",
-                mode=schema.ElicitationFormRequestMode(
-                    request_id=request_id,
-                    requested_schema=key_schema,
-                ),
-            )
-            if isinstance(response, schema.CancelElicitationResponse):
-                raise acp.RequestError.request_cancelled({"reason": "Sign-in cancelled."})
-            if not isinstance(response, schema.AcceptElicitationResponse):
-                raise acp.RequestError.invalid_params({"reason": "Sign-in declined."})
-            raw_key = (response.content or {}).get("api_key")
-            key = raw_key.strip() if isinstance(raw_key, str) else ""
-            if not key:
-                raise acp.RequestError.invalid_params({"reason": "Enter an API key."})
-            try:
-                await asyncio.to_thread(_save_secret, account, key)
-            except ProviderLoginError as exc:
-                raise acp.RequestError.internal_error({"reason": str(exc)}) from exc
 
         case "copilot":
             if entry.base_url:
@@ -494,8 +457,26 @@ async def _run_url_elicitation(
         await asyncio.gather(work_task, elicit_task, return_exceptions=True)
 
 
+def read_terminal_api_key() -> str:
+    """Read an API key only when the terminal can suppress echo."""
+    from getpass import GetPassWarning, getpass
+    from warnings import catch_warnings, simplefilter
+
+    with catch_warnings():
+        simplefilter("error", GetPassWarning)
+        try:
+            return getpass("API key: ")
+        except (EOFError, GetPassWarning) as exc:
+            raise ProviderLoginError("API-key sign-in requires an interactive terminal.") from exc
+
+
 async def run_terminal_login(name: str, entry: ProviderEntry, method: LoginMethod) -> None:
     """Run an interactive terminal login for ``AuthMethodTerminal`` invocation."""
+    if method not in login_methods(entry.provider_id(name)):
+        raise ProviderLoginError("This sign-in method is unavailable for the provider.")
+    if method == "api-key":
+        await ProviderLogin().start(name, entry, method, read_terminal_api_key())
+        return
     if method == "aws-sso":
         await _aws_login(entry, sso=True, interactive=True)
         return

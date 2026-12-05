@@ -188,6 +188,7 @@ def run(
         )
 
         def adapter():
+            resolver.refresh_api_keys_on_connect()
             connection = registration.connection()
             connection._provider_editor = None if env_only else resolver.provider_editor()
             connection._auth_methods_provider = auth_methods_provider

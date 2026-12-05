@@ -422,6 +422,10 @@ fn local_effect(
         }
         LocalEffect::TerminalAuth { request, respond } => {
             let outcome = run_terminal_auth(active_transport, &request, terminal);
+            if outcome.is_ok() {
+                app.event(Event::Connecting);
+                let _ = requests.unbounded_send(Connection::Reconnect);
+            }
             if let Some(sender) = respond {
                 let _ = sender.send(acp::AuthChoice::TerminalFinished(outcome.clone()));
             }
