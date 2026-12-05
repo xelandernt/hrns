@@ -613,6 +613,30 @@ ACP's own `fs/*` and `terminal/*` are the same kind of opt-in: the client's
 `run_command`. `examples/fastapi_app.py` wires both; the default `hrns agent` does
 not, so its `Coder` works on the server workspace instead of the client's.
 
+## Code Mode
+
+The built-in HRNS server advertises the independent ACP `code_mode` select option.
+`code_mode = true` in its configuration, or `HRNS_CODE_MODE=true`, sets the initial
+value for new sessions. The session snapshot saves its own value. A resumed or
+forked session takes the saved value, and each turn captures it once for the
+main agent and its delegates. An embedding can opt into this setting with
+`AcpSessionConfig.code_mode_default`.
+
+The Pydantic AI Harness `CodeMode` capability exposes MCP and built-in file read,
+list, and search tools through `run_code`. Built-in edits and shell tools use
+direct tool calls. The Monty sandbox uses the Harness defaults, including its
+run-scoped REPL and execution limits. MCP tool names include a namespace derived
+from the server declaration so remembered approvals distinguish MCP servers.
+
+HRNS resolves approvals from within a script through the same ACP
+`session/request_permission` interaction it uses for direct calls. The approval
+continues to identify a specific tool call and its arguments. The script and its
+tool updates use standard ACP fields. `hrns/code_mode/call` optionally associates
+a nested invocation with its script and an inferred source line for simple call
+sites. Harness 0.79 does not pass Monty's runtime source range to approval hooks.
+The terminal shows the marked excerpt when a single source reference can be
+identified and keeps the approval scoped to the invocation ID in all cases.
+
 ## Built-in coding agent
 
 `build_agent()` uses `Coder(sub_agents=False)` by default. The ACP prompt

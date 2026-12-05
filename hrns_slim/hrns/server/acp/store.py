@@ -51,6 +51,7 @@ class StoredSession:
     setting_selections: dict[str, str] = field(default_factory=dict[str, str])
     #: Server-owned permission mode; revalidated against the live allowed modes on load.
     permission_mode: PermissionMode = "ask"
+    code_mode: bool = False
     plan: tuple[PlanItem, ...] = ()
     #: Skill ids a person invoked in this session, so ``session/load`` restores them.
     skills: tuple[str, ...] = ()

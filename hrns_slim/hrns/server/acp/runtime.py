@@ -61,6 +61,7 @@ from hrns.server.capabilities import (
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
+from ..code_mode import bind_code_mode, code_mode_for_run, current_code_script
 from ..models import ModelResolver, merge_settings
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
@@ -242,6 +243,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             config=config,
             cwd=cwd,
             model=choices[0].model_id if choices else None,
+            code_mode=bool(config.code_mode_default),
         )
         await self.persist(self.state)
 
@@ -266,6 +268,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             model=stored.model,
             setting_selections=dict(stored.setting_selections),
             permission_mode=stored.permission_mode,
+            code_mode=stored.code_mode,
             plan=PlanStore(items=stored.plan),
             invoked_skills=set(stored.skills),
             title=stored.title,
@@ -293,6 +296,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             model=state.model,
             setting_selections=dict(state.setting_selections),
             permission_mode=state.permission_mode,
+            code_mode=state.code_mode,
             plan=state.plan.items,
             skills=tuple(sorted(state.invoked_skills)),
             title=state.title,
@@ -542,6 +546,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         message_id: str | None = None,
     ) -> schema.PromptResponse:
         config = state.config
+        code_mode = config.code_mode_default is not None and state.code_mode
         turn = _TurnState(
             session_id=state.session_id,
             cwd=state.cwd,
@@ -666,6 +671,14 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     turn, state, call_id_path, requests
                 )
 
+            async def handle_code_approval(
+                _ctx: RunContext[AgentDepsT], /, *, requests: DeferredToolRequests
+            ) -> DeferredToolResults | None:
+                if current_code_script() is None:
+                    return None
+                return await self.approvals.resolve_approvals(turn, state, requests)
+
+            code_approval = Hooks[AgentDepsT](deferred_tool_calls=handle_code_approval)
             while True:
                 result = None
                 native_run_id = uuid4().hex
@@ -705,6 +718,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     bind_subagent_deferred_handler(handle_subagent_deferred),
                     bind_subagent_lifecycle(subagent_registry),
                     bind_subagent_model_context(subagent_models),
+                    bind_code_mode(code_mode),
                     capture_run_messages() as captured,
                 ):
                     self._live_history = captured
@@ -716,7 +730,11 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                         deferred_tool_results=deferred_results,
                         output_type=output_type,
                         deps=config.deps,
-                        capabilities=[*(config.capabilities or ()), steering],
+                        capabilities=[
+                            *(config.capabilities or ()),
+                            *([code_mode_for_run, code_approval] if code_mode else []),
+                            steering,
+                        ],
                         toolsets=[
                             *(config.toolsets or ()),
                             DynamicToolset(self._client_toolset, per_run_step=True),

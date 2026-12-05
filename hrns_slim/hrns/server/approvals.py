@@ -9,6 +9,8 @@ from pydantic_ai.capabilities import PrepareTools
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness.tool_output_limits import GREP_TOOL_RESULT_KIND, READ_TOOL_RESULT_KIND
 
+from .code_mode import RUN_CODE_KIND
+
 __all__ = ["READ_ONLY_TOOLS", "require_approval"]
 
 #: Tools that may run without asking. Everything else is marked ``unapproved``
@@ -38,6 +40,7 @@ _TOOL_RESULT_KINDS = frozenset(
         READ_TOOL_RESULT_KIND.id,
         GREP_TOOL_RESULT_KIND.id,
         ToolKind("compaction", "prune_tool_result").id,
+        RUN_CODE_KIND,
     }
 )
 

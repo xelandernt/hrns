@@ -404,6 +404,7 @@ class HrnsConfig(BaseSettings):
         description="Name of the active provider entry.",
     )
     model: str = ""
+    code_mode: bool = Field(default=False, description="Start new sessions in Code Mode.")
     providers: dict[str, ProviderEntry] = Field(
         default_factory=dict,
         description="Named provider entries; names are unique and colon-free.",

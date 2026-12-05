@@ -85,6 +85,8 @@ class AcpSessionConfig(Generic[AgentDepsT]):
     capabilities: Sequence[AbstractCapability[AgentDepsT]] | None = None
     toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None
     workspace: WorkspaceBackend | WorkspaceRef | None = None
+    #: Initial Code Mode setting for new sessions. ``None`` leaves the option unavailable.
+    code_mode_default: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -140,6 +142,7 @@ class SessionState(Generic[AgentDepsT]):
     setting_selections: dict[str, str] = field(default_factory=dict[str, str])
     # Server-owned session permission mode, changed via the ``permissions`` config option.
     permission_mode: PermissionMode = "ask"
+    code_mode: bool = False
     plan: PlanStore = field(default_factory=PlanStore)
     # Skills a person invoked with ``$name`` in this session. Kept for the session's
     # lifetime so the instructions stay in force and the bundled-file gate stays open.

@@ -20,7 +20,9 @@ from pydantic_ai.toolsets import (
 )
 from pydantic_ai_harness.ask_user import AskUserRequest as HarnessAskUserRequest
 
+from ..code_mode import current_code_script
 from . import updates
+from .code_display import script_call_details
 from .elicitation import (
     ASK_USER_UNAVAILABLE,
     ask_user_message,
@@ -140,6 +142,40 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
                 )
             )
         for call in requests.approvals:
+            script = current_code_script()
+            fields = self._runtime.events.tool_call_fields(call, target_cwd, default_kind="execute")
+            script_meta: dict[str, object] | None = None
+            if script is not None:
+                excerpt, script_meta = script_call_details(script, call)
+                if excerpt:
+                    fields = _ToolCallFields(
+                        title=fields.title,
+                        name=fields.name,
+                        kind=fields.kind,
+                        content=[*(fields.content or ()), *excerpt],
+                        locations=fields.locations,
+                    )
+                if call.tool_call_id not in started:
+                    turn.code_calls.setdefault((target_session_id, script.tool_call_id), set()).add(
+                        call.tool_call_id
+                    )
+                    update = updates.start_tool_call(
+                        tool_call_id=call.tool_call_id,
+                        title=fields.title,
+                        name=fields.name,
+                        kind=fields.kind,
+                        status="pending",
+                        content=fields.content,
+                        locations=fields.locations,
+                        raw_input=bounded_jsonable(call.args),
+                        meta=script_meta,
+                    )
+                    started.add(call.tool_call_id)
+                    announced_status[call.tool_call_id] = "pending"
+                    if child is None:
+                        await self._runtime.send_update(turn, update)
+                    else:
+                        await self._runtime.send_child_update(turn, child.session_id, update)
             scope = self._permission_policy(
                 ToolCallPermission(
                     tool_name=call.tool_name,
@@ -161,7 +197,6 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
                 results.approvals[call.tool_call_id] = ToolDenied("Rejected by the client.")
                 denied.add(call.tool_call_id)
                 continue
-            fields = self._runtime.events.tool_call_fields(call, target_cwd, default_kind="execute")
             if self._auto_approved_by_mode(state, fields):
                 results.approvals[call.tool_call_id] = True
                 if (
@@ -191,6 +226,7 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
                 fields,
                 session_id=target_session_id,
                 child=child,
+                meta=script_meta,
             )
             results.approvals[call.tool_call_id] = decision
             if isinstance(decision, ToolDenied):
@@ -324,6 +360,7 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
         *,
         session_id: str,
         child: ActiveSubagentSession | None,
+        meta: dict[str, object] | None = None,
     ) -> bool | ToolDenied:
         async def ask(conn: Client) -> schema.RequestPermissionResponse:
             return await conn.request_permission(
@@ -337,6 +374,7 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
                     content=fields.content,
                     locations=fields.locations,
                     raw_input=bounded_jsonable(call.args),
+                    field_meta=meta,
                 ),
                 options=[
                     schema.PermissionOption(

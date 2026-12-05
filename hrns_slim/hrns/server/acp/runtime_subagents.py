@@ -33,6 +33,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.shell import CommandFinishedEvent
 
 from . import updates
+from .code_display import nested_tool_updates, tool_input
 from .runtime_types import (
     _shell_tool_result,
     _ShellOutcome,
@@ -339,11 +340,20 @@ class SubagentSessionRegistry:
                         status=status,
                         content=fields.content,
                         locations=fields.locations,
-                        raw_input=bounded_jsonable(call.args),
+                        raw_input=tool_input(call),
                     ),
                 )
             elif isinstance(event, FunctionToolResultEvent):
                 part = event.part
+                for update in nested_tool_updates(
+                    part,
+                    lambda call: self._build_tool_fields(call, child.cwd),
+                    started=child.started,
+                    resulted=child.resulted,
+                    denied=child.denied,
+                    pending=self._turn.code_calls.pop((child.session_id, part.tool_call_id), set()),
+                ):
+                    await self._send_child(self._turn, child.session_id, update)
                 shell_outcome = child.shell_outcomes.pop(part.tool_call_id, None)
                 content: list[updates.ToolCallContent] | None = None
                 meta: dict[str, object] | None = None

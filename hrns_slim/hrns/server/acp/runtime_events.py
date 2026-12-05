@@ -36,6 +36,7 @@ from hrns.server.capabilities import (
 )
 
 from . import updates
+from .code_display import nested_tool_updates, tool_input
 from .presentation import ToolCallPresentation, ToolCallPresenter, absolutize
 from .runtime_types import (
     _context_tokens,
@@ -415,11 +416,20 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                     status=status,
                     content=fields.content,
                     locations=fields.locations,
-                    raw_input=bounded_jsonable(call.args),
+                    raw_input=tool_input(call),
                 ),
             )
         elif isinstance(event, FunctionToolResultEvent):
             part = event.part
+            for update in nested_tool_updates(
+                part,
+                lambda call: self.tool_call_fields(call, turn.cwd, default_kind=None),
+                started=turn.started,
+                resulted=turn.resulted,
+                denied=turn.denied,
+                pending=turn.code_calls.pop((turn.session_id, part.tool_call_id), set()),
+            ):
+                await self._runtime.send_update(turn, update)
             shell_outcome = turn.shell_outcomes.pop(part.tool_call_id, None)
             content: list[updates.ToolCallContent] | None = None
             meta: dict[str, object] | None = None

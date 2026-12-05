@@ -35,7 +35,7 @@ from typing import Protocol
 
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DynamicCapability
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
@@ -47,6 +47,7 @@ from pydantic_ai_harness.sub_agents import SubAgents as _HarnessSubAgents
 from hrns.server._workspace import report_tool_errors
 from hrns.shared.config.settings import SubAgentsSettings
 
+from ..code_mode import code_mode_for_run
 from .subagent_models import (
     _EFFORT_DEFAULT,
     LIST_MODELS_TOOL_NAME,
@@ -642,6 +643,7 @@ class SubAgents(CombinedCapability[AgentDepsT]):
                 report_tool_errors(),
                 _ChildModelRoutingCapability[AgentDepsT](),
                 _ChildDeferredResolutionCapability[AgentDepsT](),
+                DynamicCapability[AgentDepsT](code_mode_for_run, id="hrns.child_code_mode"),
             ],
         )
         super().__init__(
