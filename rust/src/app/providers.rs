@@ -1,3 +1,4 @@
+mod api_key_input;
 mod render;
 
 use agent_client_protocol::v1::schema::{
@@ -14,6 +15,8 @@ use crate::acp::{
 use crate::composer::Composer;
 use crate::options;
 use crate::transcript::Role;
+
+use api_key_input::insert_api_key;
 
 const TYPES: [&str; 5] = [
     "openai-compatible",
@@ -152,12 +155,14 @@ enum Screen {
         method_name: String,
         endpoint: ApiKeyEndpoint,
         key: String,
+        input_too_long: bool,
         required: Option<oneshot::Sender<AuthChoice>>,
     },
     SubmittingApiKey {
         method_id: String,
         method_name: String,
     },
+    ApiKeyInterrupted,
     Authenticating {
         method_name: String,
     },
@@ -305,6 +310,15 @@ impl Dialog {
         }
     }
 
+    pub(super) fn owns_credential_input(&self) -> bool {
+        matches!(
+            self.screen,
+            Screen::ApiKeyInput { .. }
+                | Screen::SubmittingApiKey { .. }
+                | Screen::ApiKeyInterrupted
+        )
+    }
+
     pub(super) fn paste(&mut self, text: &str) {
         if self.saving {
             return;
@@ -315,13 +329,12 @@ impl Dialog {
                     insert(input, text);
                 }
             }
-            Screen::ApiKeyInput { key, .. } => {
-                for ch in text.chars().filter(|ch| !ch.is_control()) {
-                    if key.len() + ch.len_utf8() > 4096 {
-                        break;
-                    }
-                    key.push(ch);
-                }
+            Screen::ApiKeyInput {
+                key,
+                input_too_long,
+                ..
+            } => {
+                insert_api_key(key, input_too_long, &mut self.error, text);
             }
             Screen::AuthMethods { query, index, .. } => {
                 query.extend(text.chars().filter(|ch| !ch.is_control()));
@@ -571,6 +584,10 @@ impl App {
         methods: Vec<AuthMethod>,
         respond: oneshot::Sender<AuthChoice>,
     ) {
+        if self.owns_credential_input() {
+            let _ = respond.send(AuthChoice::Cancelled);
+            return;
+        }
         self.providers = Some(Dialog::new(Screen::AuthMethods {
             methods,
             index: 0,
@@ -639,6 +656,7 @@ impl App {
                         method_name,
                         endpoint,
                         key: String::new(),
+                        input_too_long: false,
                         required,
                     }));
                     return;
@@ -754,10 +772,19 @@ impl App {
             return;
         }
         match &mut dialog.screen {
-            Screen::Loading | Screen::Authenticating { .. } | Screen::SubmittingApiKey { .. } => {}
-            Screen::ApiKeyInput { key: secret, .. } => match key {
+            Screen::Loading
+            | Screen::Authenticating { .. }
+            | Screen::SubmittingApiKey { .. }
+            | Screen::ApiKeyInterrupted => {}
+            Screen::ApiKeyInput {
+                key: secret,
+                input_too_long,
+                ..
+            } => match key {
                 Key::Enter if secret.trim().is_empty() => {
-                    dialog.error = Some("Enter an API key.".into());
+                    if dialog.error.is_none() {
+                        dialog.error = Some("Enter an API key.".into());
+                    }
                 }
                 Key::Enter => {
                     if let Some(Dialog {
@@ -768,6 +795,7 @@ impl App {
                                 endpoint,
                                 key,
                                 required,
+                                ..
                             },
                         ..
                     }) = self.providers.take()
@@ -792,12 +820,17 @@ impl App {
                         }
                     }
                 }
-                Key::Text(ch) if !ch.is_control() && secret.len() + ch.len_utf8() <= 4096 => {
-                    secret.push(ch);
-                    dialog.error = None;
+                Key::Text(ch) if !ch.is_control() => {
+                    insert_api_key(
+                        secret,
+                        input_too_long,
+                        &mut dialog.error,
+                        ch.encode_utf8(&mut [0; 4]),
+                    );
                 }
                 Key::Backspace => {
                     secret.pop();
+                    *input_too_long = false;
                     dialog.error = None;
                 }
                 _ => {}

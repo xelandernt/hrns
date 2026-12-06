@@ -39,19 +39,25 @@ impl App {
             ),
             area,
         );
+        let credential_input = self.owns_credential_input();
         if let Some(picker) = &self.picker
             && picker.is_agents()
+            && !credential_input
         {
             self.viewport.clear_geometry();
             self.plan_panel.clear_geometry();
             self.draw_agents(frame, area, picker, &palette);
             return;
         }
-        let consent_active = !self.mcp_consent.is_empty();
-        let modal_elicitation = !consent_active && self.has_modal_elicitation();
-        let docked_elicitation = !consent_active && self.has_docked_elicitation();
-        let approval_active =
-            !self.approvals.is_empty() && !consent_active && self.elicitations.is_empty();
+        let consent_active = !credential_input && !self.mcp_consent.is_empty();
+        let modal_elicitation =
+            !credential_input && !consent_active && self.has_modal_elicitation();
+        let docked_elicitation =
+            !credential_input && !consent_active && self.has_docked_elicitation();
+        let approval_active = !credential_input
+            && !self.approvals.is_empty()
+            && !consent_active
+            && self.elicitations.is_empty();
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
         let in_subagent_view = self.child_sessions.active_view_id().is_some();
 
@@ -502,10 +508,15 @@ impl App {
         if modal_elicitation && let Some(pending) = self.elicitations.front() {
             draw_modal_elicitation(frame, area, pending, &palette);
         }
-        if !awaiting_input && let Some(popup) = &self.providers {
+        if (credential_input || !awaiting_input)
+            && let Some(popup) = &self.providers
+        {
             popup.draw(frame, area, self.selected_provider.as_ref(), &palette);
         }
-        if !awaiting_input && let Some(picker) = &self.picker {
+        if !credential_input
+            && !awaiting_input
+            && let Some(picker) = &self.picker
+        {
             self.draw_picker(frame, area, picker, &palette);
         }
         if !awaiting_input

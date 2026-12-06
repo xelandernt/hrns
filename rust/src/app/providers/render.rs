@@ -31,7 +31,7 @@ impl Dialog {
             Screen::AuthMethods { .. }
             | Screen::Authenticating { .. }
             | Screen::SubmittingApiKey { .. } => " Authenticate ",
-            Screen::ApiKeyInput { .. } => " API key ",
+            Screen::ApiKeyInput { .. } | Screen::ApiKeyInterrupted => " API key ",
             _ => " Providers ",
         };
         let width = area.width.saturating_sub(2).min(88);
@@ -279,6 +279,7 @@ impl Dialog {
                 ],
                 "Enter submit · Esc cancel",
             ),
+            Screen::ApiKeyInterrupted => (Vec::new(), "Esc close"),
             Screen::SubmittingApiKey { method_name, .. } => (
                 vec![Line::from(format!("Saving API key ({method_name})…"))],
                 "",

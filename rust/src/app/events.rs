@@ -490,7 +490,11 @@ impl App {
                     Err("Disconnected from the agent".into()),
                 );
                 self.replay_plans.clear();
-                self.providers = None;
+                if !self
+                    .interrupt_api_key_login("API-key sign-in ended when the connection closed.")
+                {
+                    self.providers = None;
+                }
                 if let Some(modal) = &mut self.btw
                     && modal.streaming
                 {
@@ -548,7 +552,11 @@ impl App {
                 self.session_inputs.clear();
                 self.session_details.clear();
                 self.auth_methods.clear();
-                self.providers = None;
+                if !self
+                    .interrupt_api_key_login("API-key sign-in ended when the connection closed.")
+                {
+                    self.providers = None;
+                }
                 self.btw = None;
                 self.selected_provider = None;
                 self.pending_prompts.clear();
@@ -556,6 +564,7 @@ impl App {
                 self.refresh_completion();
             }
             Event::Connecting => {
+                self.interrupt_api_key_login("API-key sign-in ended when the connection changed.");
                 #[cfg(not(target_family = "wasm"))]
                 {
                     self.mcp_authentication = None;

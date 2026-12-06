@@ -326,7 +326,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             and client_capabilities is not None
             and (client_capabilities.field_meta or {}).get(API_KEY_LOGIN_META) is True
         ):
-            auth_methods.extend(await self._api_key_login_methods())
+            try:
+                async with asyncio.timeout(2):
+                    auth_methods.extend(await self._api_key_login_methods())
+            except Exception:
+                _logger.warning("Remote API-key provider discovery failed")
         return schema.InitializeResponse(
             protocol_version=negotiated_version,
             agent_capabilities=schema.AgentCapabilities(

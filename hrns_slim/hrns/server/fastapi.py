@@ -142,10 +142,11 @@ def mount_acp_routes(
     api_key_login: ApiKeyLogin[PrincipalT] | None = None,
 ) -> None:
     path = prefix.rstrip("/") + "/{agent_id}"
+    key_login_route = f"hrns-api-key-login:{path}"
     if api_key_login is not None:
         if authenticate is None:
             raise ValueError("API-key sign-in requires an ACP authenticator")
-        _mount_api_key_login(server, app, path, authenticate, api_key_login)
+        _mount_api_key_login(server, app, path, key_login_route, authenticate, api_key_login)
 
     @app.websocket(path)
     async def acp_endpoint(websocket: WebSocket, agent_id: str) -> None:
@@ -165,7 +166,8 @@ def mount_acp_routes(
             and websocket.url.scheme == "wss"
             and isinstance(adapter, PydanticAIACPAgent)
         ):
-            submit_path = websocket.url.path.rstrip("/") + "/api-key-login"
+            root = websocket.scope.get("root_path", "").rstrip("/")
+            submit_path = root + str(app.url_path_for(key_login_route, agent_id=agent_id))
 
             adapter._api_key_login_methods = partial(
                 api_key_login_methods, login, principal, agent_id, submit_path
@@ -177,10 +179,11 @@ def _mount_api_key_login(
     server: AcpServer[PrincipalT],
     app: FastAPI,
     path: str,
+    route_name: str,
     authenticate: Authenticator[PrincipalT],
     login: ApiKeyLogin[PrincipalT],
 ) -> None:
-    @app.post(path + "/api-key-login", include_in_schema=False)
+    @app.post(path + "/api-key-login", name=route_name, include_in_schema=False)
     async def submit_key(request: Request, agent_id: str) -> Response:
         if request.url.scheme != "https":
             return Response(status_code=403)

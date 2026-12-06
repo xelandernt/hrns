@@ -1003,8 +1003,10 @@ The TUI masks input and sends `{"providerId": "...", "apiKey": "..."}` in the
 HTTPS POST body with the same bearer authentication used for the WebSocket.
 The server rechecks provider access and calls the host's storage policy.
 HTTP 204 means the key was saved. The TUI reconnects to refresh the agent's state
-after a successful update from an open session.
-
+after a successful update from an open session. Credential entry keeps input focus
+while other ACP prompts are queued, and a connection interruption discards any
+unsubmitted key. Provider discovery during initialization is bounded and fails
+independently of the ACP connection.
 
 ## Session settings
 
