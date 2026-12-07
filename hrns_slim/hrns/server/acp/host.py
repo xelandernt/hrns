@@ -338,7 +338,8 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def close(self) -> None:
         """Cancel active work, clear the queue, flush persistence, and release the live session."""
         async with self._registration._lock:
-            await self._close()
+            if self._registration.active_session(self.session_id) is self:
+                await self._close()
 
     async def _close(self) -> None:
         self._closed = True
@@ -634,7 +635,7 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 session_id, principal=principal, operation="session/delete"
             )
             if stored is None:
-                raise KeyError(session_id)
+                return
             session = self._sessions.get(session_id)
             if session is not None:
                 attached = session.attached_client

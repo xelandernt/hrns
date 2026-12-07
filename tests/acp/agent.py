@@ -1,0 +1,177 @@
+"""Run the production ACP server with a deterministic model."""
+
+import json
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+from acp import schema
+from acp.interfaces import Client
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+
+from hrns.server.acp import (
+    AcpAttachmentConfig,
+    AcpSession,
+    SessionContext,
+    acp_mcp_toolsets,
+    run_acp_stdio,
+)
+from hrns.server.acp.mcp import _ORIGINAL_TOOL_NAME
+from hrns.server.approvals import require_approval
+from hrns.server.capabilities import AskUser, Compaction, Plan, SubAgents
+from hrns.server.local_sessions import LocalSessionStore
+from hrns.server.model_resolver import RuntimeModelResolver
+from hrns.server.models import ResolvedModel
+from hrns.server.providers import ProviderConfig
+from hrns.shared.config.settings import HrnsConfig, ProviderEntry
+
+TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
+    "Run permission tool": ("permission_tool", {}),
+    "Run MCP tool": ("echo", {"text": "wire value"}),
+    "Write a plan": (
+        "write_plan",
+        {
+            "items": [
+                {"content": "Check ACP frames", "priority": "high", "status": "in_progress"},
+            ]
+        },
+    ),
+    "Clear the plan": ("write_plan", {"items": []}),
+    "Delegate work": ("delegate_task", {"agent_name": "self", "task": "Do fixture work"}),
+    "Ask a question": (
+        "ask_user_question",
+        {
+            "questions": [
+                {
+                    "question": "Which direction?",
+                    "header": "Direction",
+                    "options": [
+                        {"label": "North", "description": "Choose north"},
+                        {"label": "South", "description": "Choose south"},
+                    ],
+                },
+            ]
+        },
+    ),
+}
+
+
+async def stream(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    echo_name = next(
+        (
+            tool.name
+            for tool in info.function_tools
+            if (tool.metadata or {}).get(_ORIGINAL_TOOL_NAME) == "echo"
+        ),
+        "echo",
+    )
+    last = messages[-1]
+    if isinstance(last, ModelRequest):
+        for part in last.parts:
+            if isinstance(part, UserPromptPart):
+                content = part.content
+                if isinstance(content, str):
+                    text = content
+                else:
+                    text = next((item for item in content if isinstance(item, str)), "")
+                if text in TOOL_CALLS:
+                    name, args = TOOL_CALLS[text]
+                    if name == "echo":
+                        name = echo_name
+                    if any(tool.name == name for tool in info.function_tools):
+                        yield {0: DeltaToolCall(name=name, json_args=json.dumps(args))}
+                        return
+                if text == "Do fixture work":
+                    yield "Child fixture reply"
+                    return
+            if isinstance(part, ToolReturnPart) and part.tool_name in {
+                "permission_tool",
+                echo_name,
+                "ask_user_question",
+            }:
+                yield str(part.content)
+                return
+    yield "Fixture reply"
+
+
+def attachment_config(session: AcpSession) -> AcpAttachmentConfig[None]:
+    return AcpAttachmentConfig(toolsets=acp_mcp_toolsets(session))
+
+
+def factory(session: SessionContext) -> Agent[None, str]:
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        name="acp_conformance",
+        capabilities=[
+            require_approval(),
+            Plan(),
+            AskUser(),
+            Compaction(keep_messages=2),
+            SubAgents(cwd=session.cwd),
+        ],
+    )
+
+    @agent.tool_plain
+    def permission_tool() -> str:
+        """Return a fixed string after permission is granted."""
+        return "Tool executed"
+
+    return agent
+
+
+class FixtureResolver(RuntimeModelResolver):
+    def _api_key(self, name: str, entry: ProviderEntry) -> str:
+        # Keep setup checks independent of environment secrets and the OS keyring.
+        return "fixture-key"
+
+    def _build_model(
+        self, model_id: str, config: ProviderConfig | None, *, extended: bool
+    ) -> ResolvedModel:
+        return ResolvedModel(model=FunctionModel(stream_function=stream))
+
+
+class Authentication:
+    def __init__(self, resolver: RuntimeModelResolver) -> None:
+        self.resolver = resolver
+
+    def methods(self, terminal: bool) -> list[schema.AuthMethodAgent | schema.TerminalAuthMethod]:
+        return self.resolver.auth_methods(terminal_supported=terminal)
+
+    async def authenticate(
+        self,
+        method: str,
+        client: Client,
+        capabilities: schema.ClientCapabilities | None,
+        request_id: int | str,
+    ) -> None:
+        await self.resolver.authenticate_method(
+            method, conn=client, capabilities=capabilities, request_id=request_id
+        )
+
+
+if __name__ == "__main__":
+    resolver = FixtureResolver(
+        HrnsConfig(
+            provider="primary",
+            model="fixture",
+            providers={
+                "primary": ProviderEntry(type="openai", custom_models=["fixture"]),
+                "secondary": ProviderEntry(type="openai", custom_models=["fixture"]),
+                "aws": ProviderEntry(type="bedrock"),
+            },
+        )
+    )
+    auth = Authentication(resolver)
+    run_acp_stdio(
+        factory,
+        session_store=LocalSessionStore(Path(sys.argv[1]) / "sessions.sqlite3"),
+        model_resolver=resolver,
+        attachment_config=attachment_config,
+        mcp_capabilities=schema.McpCapabilities(acp=True, http=True, sse=True),
+        _auth_methods=auth.methods,
+        _authenticate=auth.authenticate,
+    )

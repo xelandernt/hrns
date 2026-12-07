@@ -278,7 +278,8 @@ ACP authentication: if `session/new` or `session/load` returns `auth_required`
 `AuthMethod` (`authenticate` for `agent` methods; suspending the TUI to invoke the
 agent command with `args`/`env` for `terminal` methods on native stdio/local
 connections where `clientCapabilities.auth.terminal` is advertised), and retries
-opening the session. `/login` opens the same picker on demand for any ACP agent.
+opening the session. After terminal authentication the native client reconnects
+before retrying. `/login` opens the same picker on demand for any ACP agent.
 
 Both frontends keep one action queue for the process lifetime and can retry the
 transport after a disconnect. `Ctrl-R`, or the `/reconnect` command, starts
@@ -640,6 +641,17 @@ sites. Harness 0.79 does not pass Monty's runtime source range to approval hooks
 The terminal shows the marked excerpt when a single source reference can be
 identified and keeps the approval scoped to the invocation ID in all cases.
 
+## ACP runtime conformance tests
+
+Run `just test` from the repository root. The tests launch the production ACP stdio server
+with a deterministic model, a temporary session store, and local peers for client requests.
+They send raw JSON-RPC so the client SDK cannot normalize the messages being checked.
+The subprocess fixture and JSON-RPC peer are shared. The `test_v1*.py` modules and v1
+request helpers describe version-specific behavior. Assertions cite the
+[ACP v1 specification](https://agentclientprotocol.com/protocol/v1/overview) and the
+applicable [ACP RFDs](https://agentclientprotocol.com/rfds/about). The conformance
+baseline was reviewed against [ACP revision 69b215b](https://github.com/agentclientprotocol/agent-client-protocol/tree/69b215b69a45d4fad91a767aefe0cd3cbda7b8bb/docs).
+
 ## Built-in coding agent
 
 `build_agent()` uses `Coder(sub_agents=False)` by default. The ACP prompt
@@ -940,14 +952,16 @@ so agents may expose boolean config options alongside selects.
 The built-in agent advertises `hrns/providers/manage` and exposes configured
 provider sign-ins via standard ACP `initialize.authMethods` (`<provider>:<method>`).
 The native client enables `_hrns/providers/list`, `_hrns/providers/save`, and
-`_hrns/providers/remove` for persistent local TOML provider CRUD, while all
-provider sign-in runs over standard ACP `authenticate`: API key entry uses
-request-scoped `elicitation.form`, Copilot device flow and Codex OAuth use
-request-scoped `elicitation.url` with `elicitation/complete`, and AWS SSO uses
-`AuthMethod::Terminal` (`--terminal-login <id>`) when the client advertises
-`clientCapabilities.auth.terminal` (falling back to server-side execution
-otherwise). Saving provider settings and authenticating are separate operations.
-Edits and successful sign-ins refresh ACP model options for open sessions.
+`_hrns/providers/remove` for persistent local TOML provider CRUD. API-key entry uses
+`AuthMethod::Terminal` (`--terminal-login <id>`) with hidden input. Clients without
+terminal support can use `hrns login <provider>` on the agent host. Copilot
+device flow and Codex OAuth use request-scoped `elicitation.url` with
+`elicitation/complete`. AWS SSO uses terminal authentication when the client
+advertises `clientCapabilities.auth.terminal`, with server-side execution
+available otherwise. The native client reconnects after terminal sign-in, and
+the local daemon drops cached API-key lookups on a new connection so it reads
+any replacement keys from the OS keyring. Saving provider settings and
+authenticating are separate operations.
 `ModelResolver`, `SettingOption`, `ModelChoice`, `ResolvedModel`,
 `ModelSetupError`, and provider registry types (`ProviderDisabled`,
 `ProviderRegistry`, `InMemoryProviderRegistry`) live under `hrns.server.models`

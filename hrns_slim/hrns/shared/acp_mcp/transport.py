@@ -61,7 +61,6 @@ class AcpMcpClientTransport(ClientTransport):
         self._channel = channel
         self._server_id = server_id
         self._name = name or server_id
-        self._active: dict[str, asyncio.Event] = {}
 
     @property
     def name(self) -> str:
@@ -96,40 +95,31 @@ class AcpMcpClientTransport(ClientTransport):
         incoming: MemoryObjectReceiveStream[SessionMessage | Exception],
         outgoing: MemoryObjectSendStream[SessionMessage | Exception],
     ) -> None:
+        # MCP client sessions each number their own JSON-RPC requests.
+        active: dict[int | str, asyncio.Event] = {}
         async with anyio.create_task_group() as tg:
             async for item in incoming:
                 if isinstance(item, Exception):
                     continue
                 message = item.message
                 if isinstance(message, JSONRPCRequest):
-                    tg.start_soon(self._handle_request, message, outgoing)
-                elif isinstance(message, JSONRPCNotification):
-                    self._handle_notification(message)
-                # Responses from the MCP client are not expected: the client
-                # session does not answer server-initiated requests in the
-                # stateless binding.
-
-    def _handle_notification(self, message: JSONRPCNotification) -> None:
-        """Translate MCP's request cancellation into the ACP request signal."""
-        if message.method != "notifications/cancelled":
-            return
-        params = message.params or {}
-        request_id = params.get("requestId")
-        if request_id is None:
-            return
-        signal = self._active.get(str(request_id))
-        if signal is not None:
-            signal.set()
+                    signal = asyncio.Event()
+                    active[message.id] = signal
+                    tg.start_soon(self._handle_request, message, outgoing, active, signal)
+                elif isinstance(message, JSONRPCNotification) and (
+                    message.method == "notifications/cancelled"
+                ):
+                    request_id = (message.params or {}).get("requestId")
+                    if isinstance(request_id, (int, str)) and (signal := active.get(request_id)):
+                        signal.set()
 
     async def _handle_request(
         self,
         request: JSONRPCRequest,
         outgoing: MemoryObjectSendStream[SessionMessage | Exception],
+        active: dict[int | str, asyncio.Event],
+        signal: asyncio.Event,
     ) -> None:
-        request_id = str(request.id)
-        signal = asyncio.Event()
-        self._active[request_id] = signal
-
         def on_notification(notification: McpNotification) -> None:
             if notification.params is None:
                 return
@@ -144,7 +134,7 @@ class AcpMcpClientTransport(ClientTransport):
                     )
                 )
             except anyio.WouldBlock:
-                logger.warning("dropped MCP notification for %s: stream is full", request_id)
+                logger.warning("dropped MCP notification for %s: stream is full", request.id)
 
         try:
             try:
@@ -153,11 +143,7 @@ class AcpMcpClientTransport(ClientTransport):
                     self._server_id,
                     request.method,
                     _json_object(request.params),
-                    McpRequestOptions(
-                        request_id=request_id,
-                        signal=signal,
-                        on_notification=on_notification,
-                    ),
+                    McpRequestOptions(signal=signal, on_notification=on_notification),
                 )
             except RequestError as exc:
                 response: JSONRPCResponse | JSONRPCError = JSONRPCError(
@@ -179,7 +165,7 @@ class AcpMcpClientTransport(ClientTransport):
             except (anyio.ClosedResourceError, anyio.BrokenResourceError):
                 return
         finally:
-            self._active.pop(request_id, None)
+            active.pop(request.id, None)
 
 
 def _response_for(

@@ -485,6 +485,9 @@ impl App {
         let mut synced = Vec::new();
         for item in items {
             for method_kind in &item.login_methods {
+                if method_kind == "api-key" && !self.features.terminal_auth {
+                    continue;
+                }
                 let id = format!("{}:{method_kind}", item.id);
                 if let Some(existing) = self
                     .auth_methods
@@ -494,7 +497,9 @@ impl App {
                     synced.push(existing.clone());
                 } else {
                     let name = format!("{} · {}", item.id, method_kind_label(method_kind));
-                    let method = if method_kind == "aws-sso" && self.features.terminal_auth {
+                    let terminal = self.features.terminal_auth
+                        && matches!(method_kind.as_str(), "api-key" | "aws-sso");
+                    let method = if terminal {
                         AuthMethod::Terminal(
                             AuthMethodTerminal::new(id.clone(), name)
                                 .args(vec!["--terminal-login".into(), id]),
