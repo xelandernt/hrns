@@ -44,6 +44,7 @@ from .store import DeletableSessionStore, InMemorySessionStore, SessionStore
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
+    from ..api_key_login import ApiKeyLogin
     from ..fastapi import Authenticator
     from .adapter import PydanticAIACPAgent
 
@@ -807,6 +808,7 @@ class AcpServer(Generic[PrincipalT]):
         *,
         prefix: str = "/acp",
         authenticate: Authenticator[PrincipalT] | None = None,
+        api_key_login: ApiKeyLogin[PrincipalT] | None = None,
     ) -> None:
         """Mount ACP WebSocket endpoints onto a FastAPI application.
 
@@ -817,7 +819,11 @@ class AcpServer(Generic[PrincipalT]):
             prefix: Route prefix for ACP WebSocket endpoints.
             authenticate: Optional async callback resolving an ``HTTPConnection`` to a
                 principal, or ``None`` to admit anonymous connections.
+            api_key_login: Optional host policy for direct HTTPS API-key sign-in.
+                Requires an authenticator that accepts both WebSocket and HTTP requests.
         """
         from ..fastapi import mount_acp_routes
 
-        mount_acp_routes(self, app, prefix=prefix, authenticate=authenticate)
+        mount_acp_routes(
+            self, app, prefix=prefix, authenticate=authenticate, api_key_login=api_key_login
+        )

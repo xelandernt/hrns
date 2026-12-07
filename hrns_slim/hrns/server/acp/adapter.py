@@ -18,6 +18,7 @@ from pydantic_ai.tools import AgentDepsT
 from hrns.shared.acp_mcp import McpOverAcpCaller, SdkAcpChannel, mcp_envelope
 
 from .._types import PrincipalT
+from ..api_key_login import API_KEY_LOGIN_META, API_KEY_LOGIN_METHOD_SUFFIX
 from .content import PromptContentBlock
 from .host import RegisteredAgent, Session
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
@@ -61,6 +62,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> None:
         self._provider_management_lock = asyncio.Lock()
         self._auth_lock = asyncio.Lock()
+        self._api_key_login_methods: (
+            Callable[[], Awaitable[Sequence[schema.AuthMethodAgent]]] | None
+        ) = None
         self._prompt_admission = asyncio.Lock()
         self._remember_model: Callable[[str], Awaitable[None]] | None = None
         self._provider_editor: (
@@ -317,6 +321,16 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             if self._auth_methods_provider is not None
             else []
         )
+        if (
+            self._api_key_login_methods is not None
+            and client_capabilities is not None
+            and (client_capabilities.field_meta or {}).get(API_KEY_LOGIN_META) is True
+        ):
+            try:
+                async with asyncio.timeout(2):
+                    auth_methods.extend(await self._api_key_login_methods())
+            except Exception:
+                _logger.warning("Remote API-key provider discovery failed")
         return schema.InitializeResponse(
             protocol_version=negotiated_version,
             agent_capabilities=schema.AgentCapabilities(
@@ -521,6 +535,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self, method_id: str, **kwargs: object
     ) -> schema.AuthenticateResponse | None:
         """Authenticate a configured provider via ACP auth-methods and elicitation."""
+        if self._api_key_login_methods is not None and method_id.endswith(
+            API_KEY_LOGIN_METHOD_SUFFIX
+        ):
+            raise acp.RequestError.invalid_params({"reason": "Submit the API key over HTTPS."})
         handler = self._authenticate_handler
         if handler is None:
             return schema.AuthenticateResponse()

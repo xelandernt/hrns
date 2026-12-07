@@ -1013,6 +1013,28 @@ are scoped to the provider entry, type, and base URL. A login attempt runs in
 the runtime and exposes progress and public browser or device instructions to
 the client. Bedrock uses boto3's credential chain and the AWS CLI's SSO cache.
 
+### Remote provider API-key sign-in
+
+A FastAPI host can pass an `ApiKeyLogin` policy and an authenticator to
+`AcpServer.mount_acp()`. The policy lists eligible providers for a principal
+and agent, and saves the submitted key using the host's credential store.
+The authenticator runs on both the ACP WebSocket and the HTTPS request.
+The unauthenticated `hrns serve` command does not enable this flow.
+
+The native TUI opts in with `clientCapabilities._meta["hrns/providers/api-key-login"]: true`
+when connected over WSS with bearer authentication. Eligible auth descriptors include
+`_meta["hrns/providers/api-key-login"]` with `providerId` and an absolute URL path.
+The client joins the path to the HTTPS origin of the configured WSS endpoint and rejects
+a different origin or a redirect. ACP carries endpoint discovery only.
+The TUI masks input and sends `{"providerId": "...", "apiKey": "..."}` in the
+HTTPS POST body with the same bearer authentication used for the WebSocket.
+The server rechecks provider access and calls the host's storage policy.
+HTTP 204 means the key was saved. The TUI reconnects to refresh the agent's state
+after a successful update from an open session. Credential entry keeps input focus
+while other ACP prompts are queued, and a connection interruption discards any
+unsubmitted key. Provider discovery during initialization is bounded and fails
+independently of the ACP connection.
+
 ## Session settings
 
 Settings are the same object's second surface, because they have the same owner as models

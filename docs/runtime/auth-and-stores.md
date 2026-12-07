@@ -225,6 +225,35 @@ ORDER BY updated_at DESC, session_id
 LIMIT :page_size
 ```
 
+## Enable API-key sign-in for remote TUI clients
+
+Opt in when mounting ACP with an authenticator that accepts the client's bearer
+credentials on both WebSocket and HTTPS requests.
+
+```python
+from hrns.server import ApiKeyLogin
+
+server.mount_acp(
+    app,
+    authenticate=authenticate,
+    api_key_login=ApiKeyLogin(
+        list_providers=list_key_providers,
+        save_key=save_provider_key,
+    ),
+)
+```
+
+`list_key_providers(principal, agent_id)` returns the provider IDs that the user
+can update. `save_provider_key(principal, agent_id, provider_id, api_key)` receives
+the key as a Pydantic `SecretStr` and stores it using the host's credential storage
+policy. Both callbacks are async. Check authorization in the save callback if
+permissions can change between listing providers and saving the key.
+
+Connect the native TUI to the agent over WSS using bearer authentication, then
+run `/login` and select a provider. The TUI sends the key in an authenticated
+HTTPS POST to the same origin. On a reverse-proxied deployment, configure the
+ASGI server to recognize HTTPS and WSS from trusted proxy headers.
+
 ## Serve the browser client with ACP authentication
 
 When hosting the Ratzilla browser client (`hrns-web.zip` or `@xelandernt/hrns-tui`), serve it over

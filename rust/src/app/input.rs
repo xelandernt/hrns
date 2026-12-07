@@ -13,6 +13,12 @@ use super::{App, Key, LocalEffect, MCP_CONSENT_CHOICES, ScrollBar, ScrollDrag};
 
 impl App {
     pub fn paste(&mut self, text: &str) {
+        if let Some(dialog) = &mut self.providers
+            && dialog.owns_credential_input()
+        {
+            dialog.paste(text);
+            return;
+        }
         if self.picker.as_ref().is_some_and(picker::Picker::is_agents) {
             self.agents_paste(text);
             return;
@@ -61,6 +67,9 @@ impl App {
     }
 
     pub fn pointer_scroll(&mut self, position: Position, rows: i32) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         if let Some(modal) = &mut self.btw {
             if modal.area.contains(position) {
                 modal.transcript.scroll(rows);
@@ -142,6 +151,9 @@ impl App {
     }
 
     pub fn pointer_down(&mut self, position: Position) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         if self.child_sessions.active_view_id().is_some() {
             if let Some(bar) = self
                 .viewport
@@ -235,6 +247,9 @@ impl App {
     }
 
     pub fn pointer_drag(&mut self, position: Position) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         let Some(drag) = self.viewport.scroll_drag else {
             return false;
         };
@@ -275,6 +290,9 @@ impl App {
     }
 
     pub fn pointer_up(&mut self, position: Position) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         let drag = self.viewport.scroll_drag.take();
         if let Some(ScrollDrag::PlanResize { initial_width, .. }) = drag
             && self.preferences.sidebar_width != initial_width
@@ -428,6 +446,10 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: Key) -> bool {
+        if self.owns_credential_input() {
+            self.provider_key(key);
+            return true;
+        }
         if self.agents_action_key(key) {
             return true;
         }
