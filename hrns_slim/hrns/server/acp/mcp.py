@@ -18,7 +18,6 @@ from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 
-from ..code_mode import MCP_SERVER_METADATA
 from .session import AcpSession
 
 __all__ = ["acp_mcp_toolsets"]
@@ -29,7 +28,6 @@ _MAX_TOOL_NAME_LENGTH = 64
 
 @dataclass
 class _NamespacedMcpTools(WrapperToolset[object]):
-    server_name: str
     prefix: str
 
     async def get_tools(self, ctx: RunContext[object]) -> dict[str, ToolsetTool[object]]:
@@ -45,7 +43,6 @@ class _NamespacedMcpTools(WrapperToolset[object]):
                 name=name,
                 metadata={
                     **(tool.tool_def.metadata or {}),
-                    MCP_SERVER_METADATA: self.server_name,
                     _ORIGINAL_TOOL_NAME: original_name,
                 },
             )
@@ -124,7 +121,6 @@ def acp_mcp_toolsets(session: AcpSession) -> tuple[AbstractToolset[object], ...]
         toolsets.append(
             _NamespacedMcpTools(
                 MCPToolset(transport, id=server.name),
-                server_name=server.name,
                 prefix=f"mcp_{label}_{server_key}_",
             )
         )

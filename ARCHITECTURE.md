@@ -623,10 +623,18 @@ forked session takes the saved value, and each turn captures it once for the
 main agent and its delegates. An embedding can opt into this setting with
 `AcpSessionConfig.code_mode_default`.
 
-The Pydantic AI Harness `CodeMode` capability exposes MCP and built-in file read,
-list, and search tools through `run_code`. Built-in edits and shell tools use
-direct tool calls. The Monty sandbox uses the Harness defaults, including its
-run-scoped REPL and execution limits. MCP tool names include a namespace derived
+The TUI saves the confirmed `/code-mode` selection per connection on the device.
+It applies that preference to newly created sessions through the advertised ACP
+option before the session is ready for prompts. Loaded and forked sessions use
+their stored values. The status bar shows the session's confirmed Code Mode state.
+
+The Pydantic AI Harness `CodeMode` capability exposes task tools through `run_code`,
+including file reads and edits, shell commands, MCP tools, planning, and delegation.
+`ask_user_question`, `load_capability`, and `search_tools` stay directly callable.
+Tools whose sandbox names collide with Python builtins also stay directly callable.
+Pydantic AI Harness also keeps provider-native tools and framework-required direct
+tools outside the script. The Monty sandbox uses the Harness defaults, including
+its run-scoped REPL and execution limits. MCP tool names include a namespace derived
 from the server declaration so remembered approvals distinguish MCP servers.
 Client-served MCP tools use a fresh namespace on attachment because their
 server IDs are local to the connection.
@@ -636,10 +644,15 @@ HRNS resolves approvals from within a script through the same ACP
 continues to identify a specific tool call and its arguments. The script and its
 tool updates use standard ACP fields. A completed nested call keeps its status
 if a later statement makes the script fail. `hrns/code_mode/call` optionally associates
-a nested invocation with its script and an inferred source line for simple call
-sites. Harness 0.79 does not pass Monty's runtime source range to approval hooks.
-The terminal shows the marked excerpt when a single source reference can be
-identified and keeps the approval scoped to the invocation ID in all cases.
+a nested invocation with its script and inferred source ranges for direct calls.
+Harness 0.80 does not pass Monty's runtime source range to approval hooks.
+The TUI resolves the parent script from the tool-call update for the same ACP
+session. The approval view shows the numbered source and the pending invocation
+in independently scrollable panes. It highlights every candidate when several
+direct calls match the pending tool and indicates when the source is unavailable
+or truncated by the transport. In a short terminal it reserves room for tool
+details and requires a visible tool preview before confirming Allow. The approval
+stays scoped to the nested invocation ID.
 
 ## ACP runtime conformance tests
 

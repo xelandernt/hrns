@@ -302,16 +302,6 @@ impl App {
         let model = model.map_or_else(Line::default, |model| {
             Line::from(model.fg(palette.accent).bold())
         });
-        let model_budget = width.saturating_sub(command_status.map_or(0, |text| text.width() + 2));
-        let model_width = match model.width() {
-            size if size <= model_budget => size,
-            _ => 0,
-        };
-        let left_budget = if model_width > 0 {
-            width.saturating_sub(model_width + 2)
-        } else {
-            width
-        };
         let status_color = match self.status {
             "Connected" => palette.success,
             "Disconnected" => palette.error,
@@ -319,6 +309,26 @@ impl App {
             _ => palette.accent,
         };
         let mut left = Line::from(vec!["● ".fg(status_color), self.status.fg(status_color)]);
+        let left_reserve = left
+            .width()
+            .max(command_status.map_or(0, UnicodeWidthStr::width));
+        let primary_budget = width.saturating_sub(left_reserve + 2);
+        let mut right = Line::default();
+        if let Some(enabled) = options::code_mode(&self.options) {
+            let mode = if enabled { "on" } else { "off" };
+            append_status_field(
+                &mut right,
+                Line::from(vec!["Code Mode ".into(), mode.fg(palette.accent)]),
+                primary_budget,
+            );
+        }
+        append_status_field(&mut right, model, primary_budget);
+        let primary_width = right.width();
+        let left_budget = if primary_width > 0 {
+            width.saturating_sub(primary_width + 2)
+        } else {
+            width
+        };
         if let Some(text) = command_status
             && !append_status_field(&mut left, Line::from(text.fg(palette.accent)), left_budget)
         {
@@ -371,9 +381,7 @@ impl App {
                 _ => None,
             })
             .unwrap_or("—");
-        let mut right = Line::default();
-        let budget = width.saturating_sub(left.width() + 2).max(model_width);
-        append_status_field(&mut right, model, budget);
+        let budget = width.saturating_sub(left.width() + 2).max(primary_width);
         if model_ready {
             for field in [
                 self.token_usage(),

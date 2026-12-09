@@ -183,6 +183,17 @@ pub struct PermissionChoice {
     pub kind: PermissionOptionKind,
 }
 
+pub struct ApprovalScript {
+    pub source: Option<String>,
+    pub call_sites: Vec<ScriptCallSite>,
+    pub inferred: bool,
+}
+
+pub struct ScriptCallSite {
+    pub line: usize,
+    pub end_line: usize,
+}
+
 pub struct PermissionRequest {
     pub session_id: String,
     pub tool_call_id: String,
@@ -191,6 +202,7 @@ pub struct PermissionRequest {
     pub detail: String,
     pub detail_blocks: Vec<DetailBlock>,
     pub shell: bool,
+    pub script: Option<ApprovalScript>,
     pub options: Vec<PermissionChoice>,
     pub respond: oneshot::Sender<Option<usize>>,
 }

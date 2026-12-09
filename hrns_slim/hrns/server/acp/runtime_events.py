@@ -387,6 +387,7 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                 lambda call: self.tool_call_fields(call, turn.cwd, default_kind=None),
                 started=turn.started,
                 resulted=turn.resulted,
+                shell_outcome=turn.shell_outcomes.pop(event.call.tool_call_id, None),
             ):
                 await self._runtime.send_update(turn, update)
         elif isinstance(event, CommandFinishedEvent):

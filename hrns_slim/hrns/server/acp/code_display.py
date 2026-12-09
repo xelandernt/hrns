@@ -10,7 +10,7 @@ from acp import schema
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
 from . import updates
-from .runtime_types import _ToolCallFields
+from .runtime_types import _shell_tool_result, _ShellOutcome, _ToolCallFields
 from .serialize import MAX_RAW_FIELD_CHARS, bounded_jsonable, bounded_shell_output
 
 CODE_CALL_META = "hrns/code_mode/call"
@@ -32,38 +32,39 @@ def script_call_details(
         return content, {CODE_CALL_META: info}
 
     # Harness does not forward Monty's source position to the approval handler.
-    # Identify a simple direct call when its name occurs only once as a Python
-    # identifier. An alias or repeated reference is ambiguous, including across feeds.
+    # Infer candidate sites from direct calls. A non-call reference may alias
+    # the tool, so the sites in this feed may not account for the invocation.
     name = re.sub(r"\W", "_", call.tool_name)
     try:
         syntax = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return content, {CODE_CALL_META: info}
-    references = [
-        node for node in ast.walk(syntax) if isinstance(node, ast.Name) and node.id == name
-    ]
-    if len(references) == 1:
-        reference = references[0]
-        call_site = next(
-            (
-                node
-                for node in ast.walk(syntax)
-                if isinstance(node, ast.Call) and node.func is reference
-            ),
-            None,
+    reference_count = 0
+    call_sites: list[tuple[int, int]] = []
+    for node in ast.walk(syntax):
+        if isinstance(node, ast.Name) and node.id == name:
+            reference_count += 1
+        elif (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+        ):
+            call_sites.append((node.lineno, node.end_lineno or node.lineno))
+    if not call_sites or len(call_sites) != reference_count:
+        return content, {CODE_CALL_META: info}
+
+    candidates = sorted(set(call_sites))
+    if len(candidates) > 1:
+        info.update(candidates=candidates, inferred=True)
+    else:
+        ((first, last),) = candidates
+        info.update(line=first, end_line=last, inferred=True)
+        lines = source.splitlines()[first - 1 : min(last, first + 3)]
+        excerpt = "\n".join(
+            f"{'→' if number == first else ' '} {number}  {line[:240]}"
+            for number, line in enumerate(lines, first)
         )
-        if call_site is not None:
-            first = call_site.lineno
-            last = call_site.end_lineno or first
-            info.update(line=first, end_line=last, inferred=True)
-            lines = source.splitlines()[first - 1 : min(last, first + 3)]
-            excerpt = "\n".join(
-                f"{'→' if number == first else ' '} {number}  {line[:240]}"
-                for number, line in enumerate(lines, first)
-            )
-            if last >= first + 4:
-                excerpt += "\n  …"
-            content.append(updates.tool_text_content(f"Possible Python call site\n{excerpt}"))
+        if last >= first + 4:
+            excerpt += "\n  …"
+        content.append(updates.tool_text_content(f"Possible Python call site\n{excerpt}"))
     return content, {CODE_CALL_META: info}
 
 
@@ -109,6 +110,7 @@ def settle_nested_tool(
     *,
     started: set[str],
     resulted: set[str],
+    shell_outcome: _ShellOutcome | None = None,
 ) -> Iterator[schema.ToolCallStart | schema.ToolCallProgress]:
     call_id = call.tool_call_id
     if call_id in resulted:
@@ -127,6 +129,12 @@ def settle_nested_tool(
             meta={CODE_CALL_META: {"script_id": script_id}},
         )
     resulted.add(call_id)
+    content = meta = None
+    raw_output = bounded_jsonable(output)
+    if shell_outcome is not None and status == "completed":
+        status, content, meta = _shell_tool_result(shell_outcome, output)
+        if call.tool_name == "shell" and isinstance(output, str):
+            raw_output = bounded_shell_output(output)
     yield updates.update_tool_call(
-        tool_call_id=call_id, status=status, raw_output=bounded_jsonable(output)
+        tool_call_id=call_id, status=status, content=content, raw_output=raw_output, meta=meta
     )

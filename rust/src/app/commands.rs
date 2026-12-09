@@ -310,6 +310,7 @@ impl App {
                 };
                 if effective == enabled {
                     if pending.is_none() {
+                        self.remember_code_mode(enabled);
                         self.command_status = Some(format!("Code Mode {}", on_off(current)));
                     } else {
                         self.command_status = Some("Changing Code Mode…".into());

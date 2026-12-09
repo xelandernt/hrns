@@ -21,8 +21,9 @@ use agent_client_protocol::v1::schema::{
     ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
     ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
     LoadSessionRequest, McpServer, NewSessionRequest, NoticeCapabilities, PlanCapabilities,
-    PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption,
-    SessionConfigOptionsCapabilities, SessionCursorsCapabilities, SessionId, SubagentCapabilities,
+    PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigOptionsCapabilities,
+    SessionCursorsCapabilities, SessionId, SetSessionConfigOptionRequest, SubagentCapabilities,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -44,12 +45,13 @@ use crate::mcp_types::{AcpMcpRequest, AcpMcpResponse};
 pub use rpc::request_error;
 pub use tools::{ToolDisplay, status_label};
 pub use types::{
-    Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, AuthChoice, ClientIoMode,
-    CompactionEvent, CompactionPhase, ConnectTarget, Connection, CursorAnchorKind, CursorEvent,
-    Event, Events, ExecutionState, ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel,
-    PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo,
-    Services, SessionActivity, SessionConnection, SessionPage, SessionTarget, SubagentEvent,
-    SubagentPhase, SubagentStreamEvent, TerminalAuthRequest, session_activity,
+    Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, ApprovalScript,
+    AuthChoice, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget, Connection,
+    CursorAnchorKind, CursorEvent, Event, Events, ExecutionState, ExecutionStatus, ModelChange,
+    NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent,
+    ProviderEdit, ProviderInfo, Services, SessionActivity, SessionConnection, SessionPage,
+    SessionTarget, SubagentEvent, SubagentPhase, SubagentStreamEvent, TerminalAuthRequest,
+    session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -577,6 +579,35 @@ async fn run_connection(
         profile
             .restore(session.connection(), session.session_id(), options, &events)
             .await
+    } else {
+        options
+    };
+
+    let options = if !loaded
+        && let Some(enabled) = crate::preferences::code_mode_default(&services.approval_scope)
+        && let Some(current) = crate::options::code_mode(&options)
+        && current != enabled
+    {
+        let request = SetSessionConfigOptionRequest::new(
+            session.session_id().clone(),
+            SessionConfigId::new(crate::options::CODE_MODE_CONFIG_ID),
+            SessionConfigOptionValue::value_id(if enabled { "on" } else { "off" }),
+        );
+        match session
+            .connection()
+            .send_request(request)
+            .block_task()
+            .await
+        {
+            Ok(response) => response.config_options,
+            Err(error) => {
+                let _ = events.unbounded_send(Event::Warning(format!(
+                    "Could not apply the saved Code Mode default: {}",
+                    request_error(&error)
+                )));
+                options
+            }
+        }
     } else {
         options
     };

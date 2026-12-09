@@ -7,15 +7,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Hooks, SetToolMetadata
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs, WrapToolExecuteHandler
 from pydantic_ai.messages import CapabilityEvent, ToolCallPart, ToolReturn
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolDenied
 
 _enabled: ContextVar[bool] = ContextVar("hrns_code_mode_enabled", default=False)
-_script: ContextVar[ToolCallPart | None] = ContextVar("hrns_code_script", default=None)
-_READ_TOOLS = frozenset({"read_file", "list_files", "grep"})
-MCP_SERVER_METADATA = "hrns_mcp_server"
+_script: ContextVar[tuple[str | None, ToolCallPart] | None] = ContextVar(
+    "hrns_code_script", default=None
+)
+_DIRECT_TOOLS = frozenset({"ask_user_question", "load_capability", "search_tools"})
 RUN_CODE_KIND = "code_mode.run_code"
 
 
@@ -27,7 +28,8 @@ class NestedToolCompleted(CapabilityEvent, namespace="hrns.code_mode", name="too
 
 
 def current_code_script() -> ToolCallPart | None:
-    return _script.get()
+    active = _script.get()
+    return active[1] if active is not None else None
 
 
 @contextmanager
@@ -44,12 +46,17 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
         return None
 
     from pydantic_ai_harness import CodeMode
+    from pydantic_ai_harness._code_tools import BUILTIN_NAMES, sanitize_tool_name
+    from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
 
     def select(_ctx: RunContext[AgentDepsT], tool: ToolDefinition) -> bool:
-        return tool.name in _READ_TOOLS or MCP_SERVER_METADATA in (tool.metadata or {})
+        return tool.name not in _DIRECT_TOOLS and sanitize_tool_name(tool.name) not in BUILTIN_NAMES
+
+    def executes_code(ctx: RunContext[AgentDepsT], tool: ToolDefinition) -> bool:
+        return select(ctx, tool) and "code_arg_name" in (tool.metadata or {})
 
     async def track_script(
-        _ctx: RunContext[AgentDepsT],
+        ctx: RunContext[AgentDepsT],
         /,
         *,
         call: ToolCallPart,
@@ -59,7 +66,7 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
     ) -> object:
         if tool_def.tool_kind != RUN_CODE_KIND:
             return await handler(args)
-        token = _script.set(call)
+        token = _script.set((ctx.run_id, call))
         try:
             return await handler(args)
         finally:
@@ -74,15 +81,16 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
         args: ValidatedToolArgs,
         result: object,
     ) -> object:
-        script = current_code_script()
+        active = _script.get()
         if (
-            script is not None
+            active is not None
+            and active[0] == ctx.run_id
             and tool_def.tool_kind != RUN_CODE_KIND
             and not isinstance(result, ToolDenied)
         ):
             await ctx.emit(
                 NestedToolCompleted(
-                    script_id=script.tool_call_id,
+                    script_id=active[1].tool_call_id,
                     call=call,
                     output=result.return_value if isinstance(result, ToolReturn) else result,
                 )
@@ -92,6 +100,7 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
     return CombinedCapability[AgentDepsT](
         [
             CodeMode[AgentDepsT](tools=select),
+            SetToolMetadata[AgentDepsT](tools=executes_code, **{FOLD_INTO_CODE_MODE: True}),
             Hooks[AgentDepsT](tool_execute=track_script, after_tool_execute=report_completed),
         ]
     )

@@ -414,6 +414,9 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
                 return ToolDenied("Rejected by the client.")
             if self._auto_approved_by_mode(state, fields):
                 return True
+            if meta is not None:
+                # The client links this approval to the parent script's tool-call update.
+                await self._runtime.delivery.flush()
             response = await self._await_interaction_locked(ask, child=child)
             outcome = response.outcome
             if isinstance(outcome, schema.DeniedOutcome):

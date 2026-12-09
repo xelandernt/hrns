@@ -190,6 +190,8 @@ impl App {
     pub(super) fn session_switch_blocker(&self) -> Option<&'static str> {
         if self.preparing_switch || self.forking || (self.transcript.replaying() && !self.ready) {
             Some("Wait for the current session to connect")
+        } else if !self.features.managed_sessions && !self.pending_code_modes.is_empty() {
+            Some("Wait for the Code Mode change to finish")
         } else if self.attachment_reads > 0 {
             Some("Wait for the attachment to finish loading")
         } else if !self.can_switch() {
@@ -573,6 +575,17 @@ impl App {
 
     pub(super) fn save_preferences(&mut self) {
         self.push_local_effect(LocalEffect::SavePreferences(self.preferences.clone()));
+    }
+
+    pub(super) fn remember_code_mode(&mut self, enabled: bool) {
+        if let Some(scope) = &self.approval_scope
+            && let Err(error) = crate::preferences::save_code_mode_default(scope, enabled)
+        {
+            self.transcript.push(
+                Role::Warning,
+                format!("Could not save the Code Mode default ({error})"),
+            );
+        }
     }
 
     pub(super) fn trim_activity(&mut self) {

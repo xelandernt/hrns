@@ -164,10 +164,14 @@ The composer offers four live completion triggers:
 - `/copy` — copy the latest completed reply. In `/btw`, press `c` to copy the side answer. If hrns says “Sent to terminal”, try pasting to confirm the copy.
 - `/export [path]` — export the transcript as Markdown
 - `/permissions [ask|reads|all]` — change tool approval mode for this session
-- `/code-mode [on|off]` — toggle or set Code Mode for the next turn. Expand **Run Python** to view the script.
+- `/code-mode [on|off]` — set Code Mode for the next turn and save the default for new sessions on this connection and device. The status bar shows **Code Mode on** or **Code Mode off**. Expand **Run Python** to view the script.
 - `/yolo` — shortcut for `/permissions all` plus `/details off` for the current session
 - `/theme` — switch between dark and light themes
 - `/sidebar` — toggle the status sidebar (++ctrl+b++)
+
+When a tool inside `run_code` needs approval, the TUI shows the script and the
+pending tool together. Press ++tab++ to switch panes and ++page-up++ or
+++page-down++ to scroll. The approval choices stay below the previews.
 - `/skills`, `/subagents`, `/subagents roles`, `/subagent [name]` — browse skills and drill into child subagent transcripts
 - `/agent <command>` — invoke an agent-advertised slash command whose name collides with a local TUI command
 - `/help` — show all local and agent-advertised commands

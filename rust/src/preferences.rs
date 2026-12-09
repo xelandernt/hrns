@@ -38,16 +38,8 @@ impl ApprovalKey {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn save(&self, mode: ApprovalMode) -> Result<(), String> {
-        use std::io::Write;
-
         let path = self.path().ok_or("Missing device state directory")?;
-        let dir = path.parent().ok_or("Missing approval state directory")?;
-        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
-        file.write_all(mode.label().as_bytes())
-            .map_err(|error| error.to_string())?;
-        file.persist(path).map_err(|error| error.to_string())?;
-        Ok(())
+        write_device_setting(&path, mode.label())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -74,6 +66,72 @@ impl ApprovalKey {
     fn storage_key(&self) -> String {
         format!("hrns.tui.approvals.v1.{}", self.0)
     }
+}
+
+pub fn code_mode_default(scope: &str) -> Option<bool> {
+    match read_code_mode(scope).as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+fn code_mode_key(scope: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(scope.as_bytes()))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn code_mode_path(scope: &str) -> std::path::PathBuf {
+    let mut directory = path().into_os_string();
+    directory.push(".code-mode");
+    std::path::PathBuf::from(directory).join(code_mode_key(scope))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn read_code_mode(scope: &str) -> Option<String> {
+    std::fs::read_to_string(code_mode_path(scope)).ok()
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn save_code_mode_default(scope: &str, enabled: bool) -> Result<(), String> {
+    write_device_setting(&code_mode_path(scope), if enabled { "on" } else { "off" })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_device_setting(path: &std::path::Path, value: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let directory = path.parent().ok_or("Missing device state directory")?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    file.write_all(value.as_bytes())
+        .map_err(|error| error.to_string())?;
+    file.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn code_mode_storage_key(scope: &str) -> String {
+    format!("hrns.tui.code-mode.v1.{}", code_mode_key(scope))
+}
+
+#[cfg(target_family = "wasm")]
+fn read_code_mode(scope: &str) -> Option<String> {
+    storage()?
+        .get_item(&code_mode_storage_key(scope))
+        .ok()
+        .flatten()
+}
+
+#[cfg(target_family = "wasm")]
+pub fn save_code_mode_default(scope: &str, enabled: bool) -> Result<(), String> {
+    storage()
+        .ok_or("Browser storage unavailable")?
+        .set_item(
+            &code_mode_storage_key(scope),
+            if enabled { "on" } else { "off" },
+        )
+        .map_err(|_| "Browser storage rejected the Code Mode default".into())
 }
 
 impl ApprovalMode {

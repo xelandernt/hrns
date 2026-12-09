@@ -105,7 +105,7 @@ class SubAgentLifecycle(Protocol):
     async def on_start(
         self,
         *,
-        tool_call_id: str,
+        call: ToolCallPart,
         agent_name: str,
         task: str,
         description: str | None,
@@ -537,7 +537,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             child_task: asyncio.Task[object] = asyncio.create_task(run_child())
             try:
                 await lifecycle.on_start(
-                    tool_call_id=call.tool_call_id,
+                    call=call,
                     agent_name=agent_name,
                     task=task_text,
                     description=info.description if info is not None and info.description else None,

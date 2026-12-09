@@ -32,8 +32,10 @@ adapter. It targets ACP 1.x (protocol version 1) and powers both
 ## Session config options
 
 The built-in server advertises `code_mode` as an `off` / `on` select. Set it
-through `session/set_config_option` to change how the next turn calls MCP and
-built-in read tools. Nested tool approvals use `session/request_permission`.
+through `session/set_config_option` to route task tools such as shell, file edits,
+and MCP through `run_code` on the next turn. `ask_user_question`, `load_capability`,
+and `search_tools` stay directly callable. Nested tool approvals use
+`session/request_permission`.
 
 When a [`ModelResolver`](models-and-providers.md) is registered:
 

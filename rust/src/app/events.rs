@@ -150,11 +150,18 @@ impl App {
             Event::ModelSelected { change, result } => self.model_selected(change, result),
             Event::ConfigOptionSet { id, result } => {
                 let is_code_mode = id.0.as_ref() == crate::options::CODE_MODE_CONFIG_ID;
-                if is_code_mode {
-                    self.pending_code_modes.pop_front();
-                }
+                let requested = if is_code_mode {
+                    self.pending_code_modes.pop_front()
+                } else {
+                    None
+                };
                 match result {
                     Ok(options) => {
+                        if let Some(enabled) = requested
+                            && crate::options::code_mode(&options) == Some(enabled)
+                        {
+                            self.remember_code_mode(enabled);
+                        }
                         self.event(Event::Options(options));
                         if is_code_mode && self.pending_code_modes.is_empty() {
                             self.command_status =
@@ -763,7 +770,12 @@ impl App {
             session_label,
             selected: 0,
             detail_scroll: 0,
+            script_scroll: None,
+            script_focused: false,
+            detail_height: 0,
+            script_height: 0,
             preview_cache: None,
+            script_cache: None,
         });
     }
 

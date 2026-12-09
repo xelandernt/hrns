@@ -214,13 +214,19 @@ struct PendingApproval {
     session_label: Option<String>,
     selected: usize,
     detail_scroll: usize,
+    script_scroll: Option<usize>,
+    script_focused: bool,
+    detail_height: usize,
+    script_height: usize,
     preview_cache: Option<ApprovalPreviewCache>,
+    script_cache: Option<ApprovalPreviewCache>,
 }
 
 struct ApprovalPreviewCache {
     width: usize,
     is_light: bool,
     lines: Vec<ratatui::text::Line<'static>>,
+    call_row: usize,
 }
 
 impl PendingApproval {
@@ -240,6 +246,7 @@ impl PendingApproval {
                 width,
                 is_light: palette.is_light,
                 lines,
+                call_row: 0,
             });
         }
         self.preview_cache
@@ -287,7 +294,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/login", "Authenticate with the agent or a provider"),
     ("/provider", "Add, edit or remove a provider"),
     ("/permissions", "Show or set the approval mode"),
-    ("/code-mode", "Toggle Code Mode for the current session"),
+    (
+        "/code-mode",
+        "Toggle Code Mode and save the connection default",
+    ),
     ("/yolo", "Auto-approve tools and collapse agent actions"),
     ("/details", "Show or collapse agent actions"),
     ("/settings", "Show or set terminal settings"),
