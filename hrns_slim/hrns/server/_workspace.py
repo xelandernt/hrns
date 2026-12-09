@@ -214,6 +214,31 @@ class _CommandEnvironment(dict[str, str]):
         return "<redacted command environment>"
 
 
+def _ensure_bundled_bin_on_path(env: _CommandEnvironment) -> None:
+    """Append the current Python environment's scripts directory to ``PATH`` when needed.
+
+    Dependencies such as ``ripgrep`` (pulled in by ``pydantic-ai-harness[coder]``) install
+    their binaries alongside ``sys.executable``. When ``hrns`` is invoked by full path from an
+    unactivated virtualenv (e.g. ``/opt/hrns-benchmark/venv/bin/hrns`` or an ACP client config),
+    that directory is not on ``PATH`` and ``grep``/``list_files`` fall back to a slow POSIX
+    shell search. Appending preserves any user-installed tools earlier on ``PATH``.
+    """
+    bin_dir = Path(sys.executable).parent
+    if not bin_dir.is_dir():
+        return
+    bin_str = str(bin_dir)
+    path_key = "PATH"
+    if sys.platform == "win32":
+        existing_key = next((key for key in env if key.upper() == "PATH"), None)
+        path_key = existing_key or "PATH"
+    current = env.get(path_key) or os.environ.get("PATH", "")
+    entries = current.split(os.pathsep) if current else []
+    normalized = os.path.normcase(os.path.normpath(bin_str))
+    if any(os.path.normcase(os.path.normpath(entry)) == normalized for entry in entries if entry):
+        return
+    env[path_key] = f"{current}{os.pathsep}{bin_str}" if current else bin_str
+
+
 def host_workspace(
     cwd: str | Path, *, inherit_env: tuple[str, ...] | None = None
 ) -> LocalWorkspace[None]:
@@ -225,6 +250,7 @@ def host_workspace(
     else:
         names = (name.upper() for name in inherit_env) if sys.platform == "win32" else inherit_env
         env = _CommandEnvironment((name, os.environ[name]) for name in names if name in os.environ)
+    _ensure_bundled_bin_on_path(env)
     if sys.platform == "win32":
         return _HrnsWindowsWorkspace(cwd, env=env)
     return LocalWorkspace[None](cwd, env=env)
