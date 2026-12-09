@@ -39,8 +39,8 @@ hrns = "latest"
 # hrns_repo = "https://github.com/xelandernt/hrns.git"
 # Specific semver (e.g. "0.175.0") or "latest" / "auto"
 codex = "0.175.0"
-# Specific semver (e.g. "1.18.15") or "latest" / "stable" / "auto"
-opencode = "1.18.15"
+# Specific semver (e.g. "2.4.6") or "latest" / "stable" / "auto"
+opencode = "2.4.6"
 
 [env]
 DEEPSEEK_API_KEY = ""

@@ -346,15 +346,23 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
         def instructions(_ctx: RunContext[AgentDepsT]) -> str | None:
-            if _active_delegation.get() is not None or _model_context.get() is None:
+            if _active_delegation.get() is not None:
                 return None
-            return (
-                f"To run a sub-agent on a different model or reasoning effort, pass optional "
-                f"`model` (a configured `provider:model` id) and/or `effort` to "
-                f"`{self._tool_name}`. Call `{LIST_MODELS_TOOL_NAME}` first if you need to check "
-                "which models and effort levels are configured. Omit both to inherit your "
-                "current model and effort (or the role's configured default)."
-            )
+            parts = [
+                f"Do not spawn sub-agents with `{self._tool_name}` unless the user, AGENTS.md, "
+                "or a skill explicitly asks for delegation, or the work genuinely needs isolated "
+                "parallel investigation; a sub-agent starts from a fresh context and re-explores "
+                "the repository, multiplying latency and cost."
+            ]
+            if _model_context.get() is not None:
+                parts.append(
+                    f"When delegating on a different model or reasoning effort, pass optional "
+                    f"`model` (a configured `provider:model` id) and/or `effort` to "
+                    f"`{self._tool_name}`. Call `{LIST_MODELS_TOOL_NAME}` first if you need to "
+                    "check which models and effort levels are configured. Omit both to inherit "
+                    "your current model and effort (or the role's configured default)."
+                )
+            return " ".join(parts)
 
         return instructions
 

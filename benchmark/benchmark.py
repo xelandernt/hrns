@@ -235,7 +235,15 @@ def main() -> None:
             version=config.versions.opencode,
             opencode_model=config.model.resolved_opencode_model,
             cwd=WORKSPACE,
-            env={"OPENCODE_PERMISSION": json.dumps({"websearch": "deny", "webfetch": "deny"})},
+            env={
+                "OPENCODE_PERMISSION": json.dumps({"websearch": "deny", "webfetch": "deny"}),
+                "OPENCODE_CONFIG_CONTENT": json.dumps(
+                    {
+                        "websearch": False,
+                        "permission": {"websearch": "deny", "webfetch": "deny"},
+                    }
+                ),
+            },
         ),
     }
 

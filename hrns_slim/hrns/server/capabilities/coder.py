@@ -13,11 +13,19 @@ from .changes import ApplyChanges
 __all__ = ["Coder"]
 
 _PARALLEL_EFFICIENCY_INSTRUCTIONS = (
-    "Batch independent read-only tool calls (such as multiple `read_file`, `grep`, `list_files`, "
-    "or non-mutating `shell` commands) in the same turn instead of issuing them one by one. "
-    "Batch multi-file edits into a single `apply_changes` call when the edits are known. "
-    "Move from exploration to editing once you have located the relevant code; avoid redundant "
-    "searches or unnecessary repository archaeology."
+    "Execution efficiency:\n"
+    "- Parallelize independent read-only actions in a single turn: issue multiple `read_file`, "
+    "`grep`, or non-mutating `shell` calls together instead of one per turn. Batch multi-file "
+    "edits into one `apply_changes` call once the edits are known.\n"
+    "- Search selectively: use `grep` or a scoped `list_files(path=..., glob=...)` targeting the "
+    "relevant subdirectory; avoid calling `list_files(path='.')` without a narrow path or glob on "
+    "large repositories.\n"
+    "- Move from exploration to editing once you have located the relevant code; avoid redundant "
+    "searches or unnecessary repository archaeology.\n"
+    "- Test narrowly first: run only the specific test module, test case, or focused reproduction "
+    "covering your change instead of the entire repository test suite. Do not launch full test "
+    "suites in background mode or write `sleep` polling loops; run targeted foreground commands "
+    "that finish quickly."
 )
 
 

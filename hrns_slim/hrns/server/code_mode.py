@@ -20,13 +20,15 @@ _DIRECT_TOOLS = frozenset({"ask_user_question", "load_capability", "search_tools
 RUN_CODE_KIND = "code_mode.run_code"
 
 _CODE_MODE_EFFICIENCY_INSTRUCTIONS = (
-    "In Code Mode, combine independent async calls (`read_file`, `grep`, `list_files`, `shell`) "
-    "in a single `run_code` snippet using `import asyncio` and `await asyncio.gather(...)`, and "
-    "filter or slice large outputs in Python before returning them so you avoid extra round trips. "
-    "Check each function signature in the catalog before calling it: only `async def` functions "
-    "use `await`; sync functions (`edit_file`, `write_file`, `apply_changes`) must be called "
-    "directly without `await`. Use Python raw triple-quoted strings (r'''...''') for shell "
-    "commands that contain quotes or newlines."
+    "Code Mode efficiency:\n"
+    "- Combine independent async calls (`read_file`, `grep`, `shell`) into one `run_code` snippet "
+    "with `import asyncio` and `await asyncio.gather(...)` rather than making one tool call per "
+    "turn. Filter or slice large outputs in Python before returning them.\n"
+    "- Keep scripts minimal and direct—avoid wrapper boilerplate or unnecessary `list_files('.')` "
+    "calls on large repositories.\n"
+    "- Check function signatures in the catalog: only `async def` functions use `await`; sync "
+    "functions (`edit_file`, `write_file`, `apply_changes`) are called directly without `await`. "
+    "Use raw triple-quoted strings (`r'''...'''`) for shell commands containing quotes or newlines."
 )
 
 
