@@ -291,8 +291,18 @@ class Compaction(AbstractCapability[AgentDepsT]):
             for part in reversed(message.parts)
             if isinstance(part, CompactionPart)
         )
+        heuristic_before = estimate_token_count(messages, self.tokenizer)
         heuristic_after = estimate_token_count(compacted, self.tokenizer)
-        reclaimed = max(estimate_token_count(messages, self.tokenizer) - heuristic_after, 0)
+        # Scale proportionally from the provider-anchored `tokens_before` rather than
+        # subtracting `(heuristic_before - heuristic_after)`: any per-token heuristic
+        # underestimate across removed messages would otherwise remain stuck in `tokens_after`.
+        if heuristic_before > 0 and tokens_before > 0:
+            tokens_after = max(
+                round(tokens_before * (heuristic_after / heuristic_before)), heuristic_after
+            )
+            tokens_after = min(tokens_after, tokens_before)
+        else:
+            tokens_after = heuristic_after
         cost_after = ctx.usage.cost
         cost = (
             cost_after - (cost_before or Decimal(0))
@@ -305,7 +315,7 @@ class Compaction(AbstractCapability[AgentDepsT]):
                 compaction_id=compaction_id,
                 mode=mode,
                 tokens_before=tokens_before,
-                tokens_after=max(tokens_before - reclaimed, heuristic_after),
+                tokens_after=tokens_after,
                 messages_before=len(messages),
                 messages_after=len(compacted),
                 focus=request.focus,
