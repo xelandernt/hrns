@@ -2,12 +2,13 @@ import json
 import os
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import urlopen
 
 import yaml
-from config import DIRECTORY, load_config
+from config import DIRECTORY, Versions, load_config
 from hrns_agent import hrns_agent
 from inspect_ai import eval
 from inspect_ai.dataset import Sample
@@ -18,6 +19,13 @@ from inspect_swe import codex_cli, opencode
 from report import write_report
 
 WORKSPACE = "/testbed"
+GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+@dataclass(frozen=True)
+class HrnsSource:
+    label: str
+    install_spec: str
 
 
 def latest_hrns_version() -> str:
@@ -31,8 +39,22 @@ def latest_hrns_version() -> str:
     return version
 
 
+def resolve_hrns_source(versions: Versions) -> HrnsSource:
+    target = versions.hrns
+    if target == "latest":
+        version = latest_hrns_version()
+        return HrnsSource(label=f"pypi:hrns=={version}", install_spec=f"hrns=={version}")
+    if GIT_SHA_RE.fullmatch(target):
+        repo = str(versions.hrns_repo).rstrip("/")
+        # Install hrns-slim directly from the subdirectory at that commit; the root
+        # package is a meta-package that pins hrns-slim==<git-derived-version>.
+        spec = f"hrns-slim[headless,server] @ git+{repo}@{target}#subdirectory=hrns_slim"
+        return HrnsSource(label=f"git:{repo}@{target}", install_spec=spec)
+    return HrnsSource(label=f"pypi:hrns=={target}", install_spec=f"hrns=={target}")
+
+
 def sandbox_config(
-    run_dir: Path, sample_ids: set[str], hrns_version: str, run_id: str
+    run_dir: Path, sample_ids: set[str], hrns_install_spec: str, run_id: str
 ) -> Callable[[str, Sample], SandboxEnvironmentSpec]:
     def configure_sandbox(sandbox_type: str, sample: Sample) -> SandboxEnvironmentSpec:
         sample_id = str(sample.id)
@@ -54,7 +76,7 @@ def sandbox_config(
                         "dockerfile": "Dockerfile",
                         "args": {
                             "SWE_IMAGE": image,
-                            "HRNS_VERSION": hrns_version,
+                            "HRNS_INSTALL_SPEC": hrns_install_spec,
                             "BENCHMARK_BUILD_ID": run_id,
                         },
                     },
@@ -71,15 +93,17 @@ def sandbox_config(
 def main() -> None:
     config = load_config()
     os.environ.update(config.env)
-    hrns_version = latest_hrns_version()
-    model_slug = config.model.name.split("/", 1)[1]
+    hrns_source = resolve_hrns_source(config.versions)
+    model_slug = config.model.slug
     run = config.run
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     output = DIRECTORY / "benchmark-results" / run_id
     sandboxes = output / "sandboxes"
     sandboxes.mkdir(parents=True)
     task = swe_bench(
-        sandbox_config=sandbox_config(sandboxes, set(run.sample_ids), hrns_version, run_id)
+        sandbox_config=sandbox_config(
+            sandboxes, set(run.sample_ids), hrns_source.install_spec, run_id
+        )
     )
     missing = set(run.sample_ids) - {str(sample.id) for sample in task.dataset}
     if missing:
@@ -87,12 +111,15 @@ def main() -> None:
 
     provenance = {
         "config": config.model_dump(mode="json"),
-        "hrns_release": hrns_version,
+        "hrns_source": hrns_source.label,
+        "hrns_install_spec": hrns_source.install_spec,
+        "opencode_model": config.model.resolved_opencode_model,
     }
     (output / "run.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
     agents = {
-        "hrns": hrns_agent(model_slug, WORKSPACE),
+        "hrns-code-mode-off": hrns_agent(model_slug, WORKSPACE, code_mode=False),
+        "hrns-code-mode-on": hrns_agent(model_slug, WORKSPACE, code_mode=True),
         "codex": codex_cli(
             version=config.versions.codex,
             cwd=WORKSPACE,
@@ -100,21 +127,27 @@ def main() -> None:
         ),
         "opencode": opencode(
             version=config.versions.opencode,
-            opencode_model=config.model.name,
+            opencode_model=config.model.resolved_opencode_model,
             cwd=WORKSPACE,
             env={"OPENCODE_PERMISSION": json.dumps({"websearch": "deny", "webfetch": "deny"})},
         ),
     }
+
+    model_args: dict[str, object] = {}
+    if config.model.provider == "openai":
+        model_args = {"responses_api": True, "responses_store": False}
+
     logs: dict[str, EvalLog] = {}
-    print(f"hrns release from PyPI: {hrns_version}", flush=True)
+    print(f"hrns source: {hrns_source.label}", flush=True)
+    print(f"Model: {config.model.name}", flush=True)
     print(f"Benchmark results: {output}", flush=True)
     for name, agent in agents.items():
         (log,) = eval(
             task,
             solver=agent,
             model=config.model.name,
-            model_base_url=str(config.model.endpoint).rstrip("/"),
-            model_args={"responses_api": True, "responses_store": False},
+            model_base_url=config.model.resolved_endpoint,
+            model_args=model_args,
             reasoning_effort=config.model.reasoning_effort,
             reasoning_summary="none",
             sample_id=run.sample_ids,

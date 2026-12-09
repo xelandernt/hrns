@@ -13,16 +13,18 @@ RUNTIME = PurePosixPath("/opt/hrns-benchmark/venv/bin/hrns")
 
 
 @agent
-def hrns_agent(model_slug: str, cwd: str) -> Agent:
+def hrns_agent(model_slug: str, cwd: str, *, code_mode: bool = False) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         async with sandbox_agent_bridge(state) as bridge:
             container = sandbox()
             config = "/tmp/hrns-inspect.toml"
             model = json.dumps(model_slug)
+            code_mode_toml = "true" if code_mode else "false"
             await container.write_file(
                 config,
                 f"""provider = "inspect"
 model = {model}
+code_mode = {code_mode_toml}
 store = "/tmp/hrns-inspect.sqlite"
 
 [providers.inspect]
