@@ -3,7 +3,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, Table, value};
+
+use crate::preferences::Preferences;
+use crate::theme;
 
 pub fn default_path() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| {
@@ -43,7 +46,100 @@ pub fn save_code_mode_default(explicit: Option<&Path>, enabled: bool) -> io::Res
     let path = resolve_path(explicit)
         .ok_or_else(|| io::Error::other("Missing configuration directory"))?;
     edit(&path, |document| {
-        document.insert("code_mode", toml_edit::value(enabled));
+        document.insert("code_mode", value(enabled));
+        Ok(())
+    })
+}
+
+pub fn load_preferences(explicit: Option<&Path>) -> io::Result<Preferences> {
+    let Some(path) = resolve_path(explicit) else {
+        return Ok(Preferences::default());
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Preferences::default()),
+        Err(error) => return Err(error),
+    };
+    let document = text.parse::<DocumentMut>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid TOML in {}", path.display()),
+        )
+    })?;
+    let Some(tui) = document.get("tui").and_then(Item::as_table_like) else {
+        return Ok(Preferences::default());
+    };
+    let mut preferences = Preferences::default();
+    if let Some(sidebar) = tui.get("sidebar").and_then(Item::as_bool) {
+        preferences.sidebar = sidebar;
+    }
+    if let Some(width) = tui
+        .get("sidebar_width")
+        .and_then(Item::as_integer)
+        .and_then(|width| u16::try_from(width).ok())
+    {
+        preferences.sidebar_width = width;
+    }
+    if let Some(show_thoughts) = tui.get("show_thoughts").and_then(Item::as_bool) {
+        preferences.show_thoughts = show_thoughts;
+    }
+    if let Some(show_details) = tui.get("show_details").and_then(Item::as_bool) {
+        preferences.show_details = show_details;
+    }
+    if let Some(name) = tui
+        .get("theme")
+        .and_then(Item::as_str)
+        .filter(|name| theme::NAMES.contains(name))
+    {
+        preferences.theme = Some(name.to_owned());
+    }
+    Ok(preferences)
+}
+
+pub fn save_preferences(explicit: Option<&Path>, preferences: &Preferences) -> io::Result<()> {
+    let path = resolve_path(explicit)
+        .ok_or_else(|| io::Error::other("Missing configuration directory"))?;
+    let defaults = Preferences::default();
+    edit(&path, |document| {
+        if !document.contains_key("tui") {
+            document.insert("tui", Item::Table(Table::new()));
+        }
+        let tui = document
+            .get_mut("tui")
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| io::Error::other("Expected a table for tui"))?;
+        if preferences.sidebar == defaults.sidebar {
+            tui.remove("sidebar");
+        } else {
+            tui.insert("sidebar", value(preferences.sidebar));
+        }
+        if preferences.sidebar_width == defaults.sidebar_width {
+            tui.remove("sidebar_width");
+        } else {
+            tui.insert("sidebar_width", value(i64::from(preferences.sidebar_width)));
+        }
+        if preferences.show_thoughts == defaults.show_thoughts {
+            tui.remove("show_thoughts");
+        } else {
+            tui.insert("show_thoughts", value(preferences.show_thoughts));
+        }
+        if preferences.show_details == defaults.show_details {
+            tui.remove("show_details");
+        } else {
+            tui.insert("show_details", value(preferences.show_details));
+        }
+        match preferences.theme.as_deref() {
+            Some(name) if name != theme::DEFAULT && theme::NAMES.contains(&name) => {
+                tui.insert("theme", value(name));
+            }
+            Some(name) if name == theme::DEFAULT => {
+                tui.remove("theme");
+            }
+            _ => {}
+        }
+        if tui.is_empty() {
+            document.remove("tui");
+        }
         Ok(())
     })
 }

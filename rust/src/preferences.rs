@@ -44,9 +44,7 @@ impl ApprovalKey {
 
     #[cfg(not(target_family = "wasm"))]
     fn path(&self) -> Option<std::path::PathBuf> {
-        let mut directory = device_state_path()?.into_os_string();
-        directory.push(".approvals");
-        Some(std::path::PathBuf::from(directory).join(&self.0))
+        Some(approvals_dir()?.join(&self.0))
     }
 
     #[cfg(target_family = "wasm")]
@@ -140,39 +138,9 @@ impl Preferences {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn load() -> Preferences {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub fn save(preferences: &Preferences) {
-    let path = path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    if let Ok(text) = serde_json::to_string_pretty(preferences) {
-        let _ = std::fs::write(path, text);
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn path() -> std::path::PathBuf {
-    device_state_path().unwrap_or_else(|| std::env::temp_dir().join("hrns").join("tui.json"))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn device_state_path() -> Option<std::path::PathBuf> {
+fn approvals_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
-    if let Some(path) = std::env::var_os("HRNS_TUI_STATE") {
-        return Some(PathBuf::from(path));
-    }
     #[cfg(windows)]
     {
         let dirs = directories::BaseDirs::new()?;
@@ -180,7 +148,7 @@ fn device_state_path() -> Option<std::path::PathBuf> {
             dirs.data_local_dir()
                 .join("hrns")
                 .join("hrns")
-                .join("tui.json"),
+                .join("approvals"),
         )
     }
     #[cfg(not(windows))]
@@ -190,7 +158,7 @@ fn device_state_path() -> Option<std::path::PathBuf> {
             .or_else(|| {
                 std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
             })?;
-        Some(base.join("hrns").join("tui.json"))
+        Some(base.join("hrns").join("approvals"))
     }
 }
 

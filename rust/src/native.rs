@@ -225,13 +225,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ..Services::default()
     };
     let (shutdown, stop_rx) = mpsc::unbounded();
+    let (preferences, preferences_warning) =
+        match crate::config_file::load_preferences(config_path.as_deref()) {
+            Ok(preferences) => (preferences, None),
+            Err(error) => (
+                crate::preferences::Preferences::default(),
+                Some(format!("Could not read TUI preferences ({error})")),
+            ),
+        };
+    let config_writer = ConfigWriter::spawn(config_path, local_events.clone());
     let mut terminal = ratatui::try_init()?;
     let mut effects = LocalEffectContext {
         events: local_events,
         requests: requests_tx,
         startup: startup_transport,
         active_transport: options.target.clone(),
-        config_path,
+        config_writer,
     };
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
@@ -253,7 +262,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _ = event_tx.unbounded_send(Event::Disconnected);
         }
     });
-    let mut app = App::new(destination, action_tx, crate::preferences::load(), startup);
+    let mut app = App::new(destination, action_tx, preferences, startup);
+    if let Some(warning) = preferences_warning {
+        app.event(Event::Warning(warning));
+    }
     let result = (|| -> io::Result<()> {
         crossterm::execute!(
             stdout(),
@@ -358,6 +370,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let paste = disable_terminal_modes();
     let restore = ratatui::try_restore();
     let _ = shutdown.unbounded_send(());
+    effects.config_writer.finish();
     let _ = worker.join();
     result?;
     paste?;
@@ -365,12 +378,79 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+enum ConfigWrite {
+    Preferences(crate::preferences::Preferences),
+    CodeModeDefault {
+        enabled: bool,
+        applies_next_turn: bool,
+    },
+}
+
+struct ConfigWriter {
+    tx: Option<std::sync::mpsc::Sender<ConfigWrite>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConfigWriter {
+    fn spawn(config_path: Option<PathBuf>, events: Events) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<ConfigWrite>();
+        let handle = std::thread::spawn(move || {
+            while let Ok(write) = rx.recv() {
+                match write {
+                    ConfigWrite::Preferences(preferences) => {
+                        if let Err(error) = crate::config_file::save_preferences(
+                            config_path.as_deref(),
+                            &preferences,
+                        ) {
+                            let _ = events.unbounded_send(Event::Warning(format!(
+                                "Could not save TUI preferences ({error})"
+                            )));
+                        }
+                    }
+                    ConfigWrite::CodeModeDefault {
+                        enabled,
+                        applies_next_turn,
+                    } => {
+                        let result = crate::config_file::save_code_mode_default(
+                            config_path.as_deref(),
+                            enabled,
+                        )
+                        .map_err(|error| error.to_string());
+                        let _ = events.unbounded_send(Event::CodeModeDefaultSaved {
+                            enabled,
+                            applies_next_turn,
+                            result,
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn send(&self, write: ConfigWrite) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(write);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct LocalEffectContext {
     events: Events,
     requests: mpsc::UnboundedSender<Connection>,
     startup: Target,
     active_transport: Target,
-    config_path: Option<PathBuf>,
+    config_writer: ConfigWriter,
 }
 
 fn local_effect(
@@ -401,22 +481,17 @@ fn local_effect(
         LocalEffect::Switch(target) => {
             let _ = ctx.requests.unbounded_send(Connection::Switch(target));
         }
-        LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
+        LocalEffect::SavePreferences(preferences) => {
+            ctx.config_writer
+                .send(ConfigWrite::Preferences(preferences));
+        }
         LocalEffect::SaveCodeModeDefault {
             enabled,
             applies_next_turn,
         } => {
-            let config_path = ctx.config_path.clone();
-            let events = ctx.events.clone();
-            std::thread::spawn(move || {
-                let result =
-                    crate::config_file::save_code_mode_default(config_path.as_deref(), enabled)
-                        .map_err(|error| error.to_string());
-                let _ = events.unbounded_send(Event::CodeModeDefaultSaved {
-                    enabled,
-                    applies_next_turn,
-                    result,
-                });
+            ctx.config_writer.send(ConfigWrite::CodeModeDefault {
+                enabled,
+                applies_next_turn,
             });
         }
         LocalEffect::Copy { text, target } => {

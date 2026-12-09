@@ -160,6 +160,10 @@ class TuiSettings(BaseModel):
     theme: ThemeName = "dark"
     client_io: ClientIoMode = "all"
     last_connection: str = ""
+    sidebar: bool = False
+    sidebar_width: int = Field(default=0, ge=0, le=65535)
+    show_thoughts: bool = True
+    show_details: bool = True
 
 
 class ThinkingSettings(BaseModel):

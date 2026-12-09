@@ -496,11 +496,15 @@ impl App {
         let mut transcript = Transcript::new();
         transcript.show_thoughts(preferences.show_thoughts);
         transcript.show_details(preferences.show_details);
-        let theme = preferences
+        let theme = startup
             .theme
-            .clone()
-            .or(startup.theme)
             .filter(|name| theme::NAMES.contains(&name.as_str()))
+            .or_else(|| {
+                preferences
+                    .theme
+                    .clone()
+                    .filter(|name| theme::NAMES.contains(&name.as_str()))
+            })
             .unwrap_or_else(|| theme::DEFAULT.into());
         Self {
             destination,

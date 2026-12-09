@@ -395,10 +395,8 @@ the start of a prompt stays literal.
 session title, model, mode, permission mode, usage, cost, local queue,
 skills and recent activity. `Ctrl-O` expands tool details and the sidebar
 records tool transitions and turn outcomes. Both frontends persist sidebar,
-width, reasoning visibility, theme and permission mode without
-touching connection configuration: native writes JSON under
-`$XDG_STATE_HOME/hrns/tui.json` (or `$HRNS_TUI_STATE`) and the browser uses
-local storage. The activity sidebar is suppressed below 96 columns. The status
+width, reasoning visibility, details default, and theme: native stores them under
+`[tui]` in `config.toml` and the browser uses local storage. The activity sidebar is suppressed below 96 columns. The status
 bar shows the connection and contextual keyboard hints. When space allows it
 also shows the session, model, context usage, cost, effort and approvals.
 Routine slash-command feedback appears in the status bar until the next
@@ -415,8 +413,8 @@ client permission request or `ask_user_question` elicitation. Changes via
 `session/set_config_option` take effect starting from the next tool call. For
 agents that do not advertise `permissions`, the TUI falls back to client-side
 auto-approval and saves the mode on the device under a key derived from the
-connection identity and session ID (native writes each entry atomically
-alongside the TUI state, and the browser uses local storage in its current
+connection identity and session ID (native writes each entry atomically under
+`$XDG_STATE_HOME/hrns/approvals/`, and the browser uses local storage in its current
 origin; local daemon identity uses the session store instead of the daemon's
 transient port). The built-in themes are `dark` and `light`.
 

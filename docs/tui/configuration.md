@@ -103,14 +103,17 @@ notes = "scratch agent"
 
 ### `[tui]`
 
-`theme` and `client_io` seed the native client when it has no stored preference; subsequent
-changes are saved in the client's state file.
+Terminal preferences owned by the native client and updated in `config.toml` as you change them.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `theme` | `dark` \| `light` | `"dark"` | Terminal color theme |
 | `client_io` | `off` \| `read` \| `all` | `"all"` | Default client filesystem/terminal capability for local and stdio connections |
 | `last_connection` | string | `""` | `builtin` or profile name reopened by bare `hrns` |
+| `sidebar` | bool | `false` | Whether the activity sidebar is open |
+| `sidebar_width` | integer | `0` | Saved activity sidebar width (`0` uses the default width) |
+| `show_thoughts` | bool | `true` | Whether reasoning blocks are expanded |
+| `show_details` | bool | `true` | Default inline agent action visibility (`/details always-on` / `always-off`) |
 
 !!! note "How `client_io` interacts with agents"
     `client_io` advertises ACP client capabilities (`fs/read_text_file`, `fs/write_text_file`,
