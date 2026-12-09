@@ -10,11 +10,11 @@ Start Docker with the Compose plugin, and install `just` and `uv`. From the repo
 cp benchmark/config.example.toml benchmark/config.toml
 ```
 
-Edit `benchmark/config.toml` with the model, endpoint, optional reasoning effort, sample IDs, agent versions, and budgets. Put `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, or any other settings the Inspect process needs under `[env]` as strings. Git ignores `config.toml`, and the benchmark omits `[env]` from `run.json`.
+Edit `benchmark/config.toml` with the model, endpoint, optional reasoning effort, optional `sample_ids` (omit to run all 500 SWE-bench Verified instances), optional `run_name` (re-running with the same `run_name` resumes completed batches/samples via `inspect_ai.eval_set`), optional `batch_size` / `cleanup_docker_after_batch` (reclaims SWE-bench Docker images and build cache between batches), agent versions, budgets (`time_limit`, `token_limit`, optional `message_limit`), and parallelism (`max_tasks`, `max_samples`, `max_sandboxes`). Setting `max_tasks = 4` runs all four harnesses concurrently within a shared `max_sandboxes` Docker container pool. Put `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, or any other settings the Inspect process needs under `[env]` as strings. Git ignores `config.toml`, and the benchmark omits `[env]` from `run.json`.
 
 - **Providers**: Supports Inspect model names such as `deepseek/deepseek-flash`, `deepseek/deepseek-reasoner`, `deepseek/deepseek-chat`, or `openai/gpt-5.2`. For `openai/*`, Inspect uses the OpenAI Responses API (`responses_api=True`, `responses_store=False`); for `deepseek/*`, Inspect uses DeepSeek's Chat Completions API while bridging each agent's local protocol transparently.
 - **Agent versions**:
-  - `versions.hrns`: `"latest"` (latest PyPI release), a specific PyPI version like `"0.0.41"`, or a 7–40 character GitHub commit SHA (installed from source via `versions.hrns_repo`, defaulting to `https://github.com/xelandernt/hrns.git`). Every run benchmarks both `hrns-code-mode-off` (`code_mode = false`) and `hrns-code-mode-on` (`code_mode = true`) with everything else default.
+  - `versions.hrns`: `"latest"` (latest PyPI release), `"local"` (builds directly from the local `hrns_slim/` working tree), a specific PyPI version like `"0.0.41"`, or a 7–40 character GitHub commit SHA (installed from source via `versions.hrns_repo`, defaulting to `https://github.com/xelandernt/hrns.git`). Every run benchmarks both `hrns-code-mode-off` (`code_mode = false`) and `hrns-code-mode-on` (`code_mode = true`) with everything else default.
   - `versions.codex`: a specific semver (e.g. `"0.137.0"`), `"latest"`, or `"auto"`.
   - `versions.opencode`: a specific semver (e.g. `"1.14.42"`), `"latest"`, `"stable"`, or `"auto"`.
 

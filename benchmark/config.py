@@ -10,10 +10,11 @@ OpencodeVersion = Annotated[str, Field(pattern=r"^(auto|stable|latest|[0-9]+\.[0
 HrnsTarget = Annotated[
     str,
     Field(
-        pattern=r"^(latest|[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.+_-]*)?|[0-9a-fA-F]{7,40})$",
+        pattern=r"^(latest|local|[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.+_-]*)?|[0-9a-fA-F]{7,40})$",
     ),
 ]
 SampleId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+-[0-9]+$")]
+RunName = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")]
 EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 EnvValue = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
@@ -66,11 +67,17 @@ class ModelConfig(ConfigSection):
 
 
 class RunConfig(ConfigSection):
-    sample_ids: list[SampleId] = Field(min_length=1)
+    run_name: RunName | None = None
+    sample_ids: list[SampleId] | None = Field(default=None, min_length=1)
+    batch_size: int | None = Field(default=None, ge=1)
+    cleanup_docker_after_batch: bool = True
     epochs: int = Field(default=1, ge=1)
     time_limit: int = Field(gt=0)
     token_limit: int = Field(gt=0)
-    max_samples: int = Field(default=1, ge=1)
+    message_limit: int | None = Field(default=None, gt=0)
+    max_samples: int = Field(default=2, ge=1)
+    max_tasks: int = Field(default=4, ge=1)
+    max_sandboxes: int | None = Field(default=6, ge=1)
 
 
 class Versions(ConfigSection):
@@ -105,7 +112,9 @@ def load_config() -> BenchmarkConfig:
         raise SystemExit("Put the endpoint credentials in [env] in benchmark/config.toml.")
     if config.versions.hrns_repo.username or config.versions.hrns_repo.password:
         raise SystemExit("Do not put credentials in versions.hrns_repo.")
-    if len(set(config.run.sample_ids)) != len(config.run.sample_ids):
+    if config.run.sample_ids is not None and len(set(config.run.sample_ids)) != len(
+        config.run.sample_ids
+    ):
         raise SystemExit("List each SWE-bench sample ID only once. Use epochs for repeats.")
 
     default_provider = PROVIDER_DEFAULTS.get(config.model.provider)

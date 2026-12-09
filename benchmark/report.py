@@ -37,28 +37,55 @@ def estimated_cost(usage: list[ModelUsage]) -> float | None:
     return sum(cost for cost in costs if cost is not None) if costs and None not in costs else None
 
 
-def write_report(output: Path, logs: dict[str, EvalLog], expected: int) -> None:
+def _merge_model_usage(logs: list[EvalLog]) -> dict[str, ModelUsage]:
+    merged: dict[str, ModelUsage] = {}
+    for log in logs:
+        for name, tokens in log.stats.model_usage.items():
+            if name not in merged:
+                merged[name] = tokens.model_copy()
+            else:
+                merged[name] = merged[name] + tokens
+    return merged
+
+
+def write_report(output: Path, logs: dict[str, list[EvalLog]], expected: int) -> None:
     report = {}
-    for harness, log in logs.items():
-        eval_samples = log.samples or []
+    for harness, harness_logs in logs.items():
+        eval_samples = [sample for log in harness_logs for sample in (log.samples or [])]
         samples = [sample_result(sample) for sample in eval_samples]
         limits = Counter(sample.limit.type for sample in eval_samples if sample.limit)
+        resolved = sum(
+            any(score == 1.0 for score in sample["scores"].values())
+            for sample in samples
+            if isinstance(sample["scores"], dict)
+        )
+        scored = sum(bool(sample["scores"]) for sample in samples)
+        merged_usage = _merge_model_usage(harness_logs)
+        statuses = [log.status for log in harness_logs]
+        if all(status == "success" for status in statuses) and statuses:
+            status = "success"
+        elif any(status == "error" for status in statuses):
+            status = "error"
+        else:
+            status = statuses[-1] if statuses else "started"
+        errors = [log.error.message for log in harness_logs if log.error]
         report[harness] = {
-            "status": log.status,
+            "status": status,
+            "batches_completed": len(harness_logs),
             "expected_samples": expected,
             "logged_samples": len(samples),
-            "scored_samples": sum(bool(sample["scores"]) for sample in samples),
+            "scored_samples": scored,
+            "resolved_samples": resolved,
+            "resolve_rate": resolved / expected if expected else 0.0,
+            "scored_resolve_rate": resolved / scored if scored else 0.0,
             "sample_errors": sum(bool(sample["error"]) for sample in samples),
             "limit_counts": dict(limits),
             "model_calls": sum(
                 isinstance(event, ModelEvent) for sample in eval_samples for event in sample.events
             ),
-            "model_usage": {
-                name: tokens.model_dump() for name, tokens in log.stats.model_usage.items()
-            },
-            "estimated_cost_usd": estimated_cost(list(log.stats.model_usage.values())),
-            "scores": log.results.model_dump(mode="json") if log.results else None,
-            "error": log.error.message if log.error else None,
+            "model_usage": {name: tokens.model_dump() for name, tokens in merged_usage.items()},
+            "estimated_cost_usd": estimated_cost(list(merged_usage.values())),
+            "error": "; ".join(errors) if errors else None,
             "samples": samples,
         }
 

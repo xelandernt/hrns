@@ -1,1 +1,5 @@
 **
+!hrns_slim/**
+hrns_slim/**/__pycache__
+hrns_slim/**/*.pyc
+hrns_slim/**/*.egg-info

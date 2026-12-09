@@ -28,7 +28,7 @@ code_mode = {code_mode_toml}
 store = "/tmp/hrns-inspect.sqlite"
 
 [providers.inspect]
-type = "openai-responses"
+type = "openai-chat"
 base_url = "http://127.0.0.1:{bridge.port}/v1"
 api_key_env = "HRNS_INSPECT_PROXY"
 custom_models = [{model}]

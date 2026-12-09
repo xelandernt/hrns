@@ -13,21 +13,34 @@ endpoint = "https://api.deepseek.com"
 # opencode_model = "openai/gpt-5.2"
 
 [run]
+# Optional fixed directory name under benchmark/benchmark-results/ for resumable runs.
+# Re-running `just benchmark` with the same run_name skips completed batches/samples.
+# run_name = "swe-bench-verified-deepseek-flash"
+# Omit sample_ids to run all 500 SWE-bench Verified instances.
 sample_ids = ["sympy__sympy-22914", "sympy__sympy-13878"]
+# Process in batches and prune Docker images/build cache after each batch to bound disk use.
+# batch_size = 10
+# cleanup_docker_after_batch = true
 epochs = 1
 time_limit = 900
-token_limit = 100000
-max_samples = 1
+token_limit = 5000000
+# Optional: omit for no message cap (overrides inspect_evals' 30-message default)
+# message_limit = 200
+# Parallelism: max_tasks runs all 4 harnesses concurrently; max_sandboxes caps total
+# simultaneous Docker containers across all harnesses.
+max_tasks = 4
+max_samples = 2
+max_sandboxes = 6
 
 [versions]
-# "latest" (latest PyPI release), a specific PyPI version (e.g. "0.0.41"),
-# or a 7-40 char GitHub commit SHA (installed from source via hrns_repo).
+# "latest" (latest PyPI release), "local" (install local ./hrns_slim checkout),
+# a specific PyPI version (e.g. "0.0.41"), or a 7-40 char GitHub commit SHA.
 hrns = "latest"
 # hrns_repo = "https://github.com/xelandernt/hrns.git"
-# Specific semver (e.g. "0.137.0") or "latest" / "auto"
-codex = "0.137.0"
-# Specific semver (e.g. "1.14.42") or "latest" / "stable" / "auto"
-opencode = "1.14.42"
+# Specific semver (e.g. "0.175.0") or "latest" / "auto"
+codex = "0.175.0"
+# Specific semver (e.g. "1.18.15") or "latest" / "stable" / "auto"
+opencode = "1.18.15"
 
 [env]
 DEEPSEEK_API_KEY = ""

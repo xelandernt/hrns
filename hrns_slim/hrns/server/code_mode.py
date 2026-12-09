@@ -19,6 +19,24 @@ _script: ContextVar[tuple[str | None, ToolCallPart] | None] = ContextVar(
 _DIRECT_TOOLS = frozenset({"ask_user_question", "load_capability", "search_tools"})
 RUN_CODE_KIND = "code_mode.run_code"
 
+_CODE_MODE_EFFICIENCY_INSTRUCTIONS = (
+    "In Code Mode, combine independent async calls (`read_file`, `grep`, `list_files`, `shell`) "
+    "in a single `run_code` snippet using `import asyncio` and `await asyncio.gather(...)`, and "
+    "filter or slice large outputs in Python before returning them so you avoid extra round trips. "
+    "Check each function signature in the catalog before calling it: only `async def` functions "
+    "use `await`; sync functions (`edit_file`, `write_file`, `apply_changes`) must be called "
+    "directly without `await`. Use Python raw triple-quoted strings (r'''...''') for shell "
+    "commands that contain quotes or newlines."
+)
+
+
+@dataclass
+class _CodeModeEfficiency(AbstractCapability[AgentDepsT]):
+    """Concise guidance for batching and avoiding common sandbox mistakes in Code Mode."""
+
+    def get_instructions(self) -> str:
+        return _CODE_MODE_EFFICIENCY_INSTRUCTIONS
+
 
 @dataclass(kw_only=True)
 class NestedToolCompleted(CapabilityEvent, namespace="hrns.code_mode", name="tool_completed"):
@@ -102,5 +120,6 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
             CodeMode[AgentDepsT](tools=select),
             SetToolMetadata[AgentDepsT](tools=executes_code, **{FOLD_INTO_CODE_MODE: True}),
             Hooks[AgentDepsT](tool_execute=track_script, after_tool_execute=report_completed),
+            _CodeModeEfficiency[AgentDepsT](),
         ]
     )
