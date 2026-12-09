@@ -20,6 +20,7 @@ from .acp import (
     AcpAttachmentConfig,
     AcpServer,
     AcpSession,
+    AcpSessionConfig,
     RegisteredAgent,
     SessionContext,
     acp_mcp_toolsets,
@@ -174,6 +175,10 @@ def run(
     model_memory = remember_model if scope is not None else None
     mcp_capabilities = schema.McpCapabilities(acp=True, http=True, sse=True)
     background_refresh = has_live_catalogs and not env_only
+
+    def session_config(_session: SessionContext) -> AcpSessionConfig[None]:
+        return AcpSessionConfig(deps=None, code_mode_default=settings.code_mode)
+
     if local_daemon:
         from .local_daemon import serve
 
@@ -183,11 +188,13 @@ def run(
             factory=factory,
             model_resolver=resolver,
             session_store=store,
+            session_config=session_config,
             attachment_config=_attachment_config,
             mcp_capabilities=mcp_capabilities,
         )
 
         def adapter():
+            resolver.refresh_api_keys_on_connect()
             connection = registration.connection()
             connection._provider_editor = None if env_only else resolver.provider_editor()
             connection._auth_methods_provider = auth_methods_provider
@@ -209,6 +216,7 @@ def run(
         factory,
         model_resolver=resolver,
         session_store=store,
+        session_config=session_config,
         attachment_config=_attachment_config,
         mcp_capabilities=mcp_capabilities,
         _provider_editor=None if env_only else resolver.provider_editor(),

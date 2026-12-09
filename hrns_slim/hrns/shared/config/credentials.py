@@ -100,6 +100,11 @@ def _forget_lookup(service: str, account: str) -> None:
         _LOOKUPS.pop((service, account), None)
 
 
+def forget_stored_secret(account: str) -> None:
+    """Discard a cached lookup so the next read uses the current keyring entry."""
+    _forget_lookup(KEYRING_SERVICE, account)
+
+
 def stored_secret(account: str) -> str | None:
     """The stored secret for an account, or ``None`` when nothing is stored."""
     try:
@@ -123,7 +128,7 @@ def store_secret(account: str, secret: str) -> str | None:
 
 def delete_secret(account: str) -> None:
     """Forget an account's secret; a missing keyring entry is not an error."""
-    _forget_lookup(KEYRING_SERVICE, account)
+    forget_stored_secret(account)
     try:
         import keyring
 

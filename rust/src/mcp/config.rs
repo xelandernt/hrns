@@ -125,17 +125,7 @@ impl Server {
 }
 
 pub(super) fn read(explicit: Option<&Path>) -> io::Result<BTreeMap<String, (Server, PathBuf)>> {
-    let Some(path) = explicit.map(Path::to_owned).or_else(|| {
-        directories::BaseDirs::new().map(|dirs| {
-            // Match Python's `platformdirs.user_config_path("hrns")`, which nests
-            // `<appauthor>/<appname>` (`hrns/hrns`) under `%LOCALAPPDATA%` on Windows.
-            #[cfg(windows)]
-            let app_dir = dirs.config_local_dir().join("hrns").join("hrns");
-            #[cfg(not(windows))]
-            let app_dir = dirs.config_local_dir().join("hrns");
-            app_dir.join("config.toml")
-        })
-    }) else {
+    let Some(path) = crate::config_file::resolve_path(explicit) else {
         return Ok(BTreeMap::new());
     };
     let text = match fs::read_to_string(&path) {

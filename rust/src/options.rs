@@ -3,6 +3,8 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
 };
 
+pub const CODE_MODE_CONFIG_ID: &str = "code_mode";
+
 pub fn summary(option: &SessionConfigOption) -> String {
     match &option.kind {
         SessionConfigKind::Select(select) => {
@@ -59,6 +61,20 @@ pub fn permissions_value(options: &[SessionConfigOption]) -> Option<&str> {
         return None;
     };
     Some(select.current_value.0.as_ref())
+}
+
+pub fn code_mode(options: &[SessionConfigOption]) -> Option<bool> {
+    let option = options
+        .iter()
+        .find(|option| option.id.0.as_ref() == CODE_MODE_CONFIG_ID)?;
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    match select.current_value.0.as_ref() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {

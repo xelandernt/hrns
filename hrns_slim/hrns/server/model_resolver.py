@@ -29,7 +29,7 @@ from hrns.shared.config import (
     HrnsConfig,
     ProviderEntry,
 )
-from hrns.shared.config.credentials import delete_secret, stored_secret
+from hrns.shared.config.credentials import delete_secret, forget_stored_secret, stored_secret
 from hrns.shared.config.settings import (
     check_provider_name,
     write_config_document,
@@ -398,6 +398,12 @@ class RuntimeModelResolver(ProviderModelResolver):
             )
         )
 
+    def refresh_api_keys_on_connect(self) -> None:
+        """Drop API-key lookups that a separate terminal login may have replaced."""
+        for name, entry in self.settings.providers.items():
+            if "api-key" in login_methods(entry.provider_id(name)):
+                forget_stored_secret(login_account(name, entry))
+
     def auth_methods(
         self, *, terminal_supported: bool = False
     ) -> list[schema.AuthMethodAgent | schema.TerminalAuthMethod]:
@@ -405,14 +411,9 @@ class RuntimeModelResolver(ProviderModelResolver):
         methods: list[schema.AuthMethodAgent | schema.TerminalAuthMethod] = []
         for name, entry in self.settings.providers.items():
             for method in login_methods(entry.provider_id(name)):
-                methods.append(
-                    build_auth_method(
-                        name,
-                        entry,
-                        method,
-                        terminal_supported=terminal_supported,
-                    )
-                )
+                descriptor = build_auth_method(name, method, terminal_supported=terminal_supported)
+                if descriptor is not None:
+                    methods.append(descriptor)
         return methods
 
     async def authenticate_method(

@@ -7,7 +7,10 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListState, Paragraph, Wrap};
 
-use super::super::{MCP_CONSENT_CHOICES, PendingApproval, PendingElicitation, PendingMcpConsent};
+use super::super::{
+    ApprovalPreviewCache, MCP_CONSENT_CHOICES, PendingApproval, PendingElicitation,
+    PendingMcpConsent,
+};
 use crate::elicitation::{ElicitationState, FieldKind, FormState, UrlState};
 use crate::highlight;
 use crate::theme::Palette;
@@ -131,6 +134,8 @@ pub(super) fn draw_approval(
     pending: &mut PendingApproval,
     palette: &Palette,
 ) {
+    pending.detail_height = 0;
+    pending.script_height = 0;
     let base_title = pending.request.kind.map_or_else(
         || "Approval".to_owned(),
         |kind| format!("Approval · {}", kind_label(kind)),
@@ -151,32 +156,27 @@ pub(super) fn draw_approval(
     if inner.is_empty() {
         return;
     }
+    let has_script = pending.request.script.is_some();
     let hint_height = u16::from(inner.height >= 3);
-    let list_height = pending.request.options.len().min(usize::from(
-        inner
-            .height
-            .saturating_sub(hint_height + u16::from(inner.height >= 2)),
-    )) as u16;
+    let body_height = inner.height.saturating_sub(hint_height);
+    let preview_rows = if has_script { 2 } else { 1 };
+    let preview_reserve = body_height.saturating_sub(1).min(preview_rows);
+    let list_height = pending
+        .request
+        .options
+        .len()
+        .min(usize::from(body_height.saturating_sub(preview_reserve))) as u16;
     let [preview, choices, hint] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(list_height),
         Constraint::Length(hint_height),
     ])
     .areas(inner);
-    let width = usize::from(preview.width.max(1));
-    let total_details = pending.preview_lines(width, palette).len();
-    pending.detail_scroll = pending
-        .detail_scroll
-        .min(total_details.saturating_sub(usize::from(preview.height)));
-    let scroll = pending.detail_scroll;
-    let visible = pending
-        .preview_lines(width, palette)
-        .iter()
-        .skip(scroll)
-        .take(usize::from(preview.height))
-        .cloned()
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(visible), preview);
+    if has_script {
+        draw_code_approval_preview(frame, preview, pending, palette);
+    } else {
+        draw_tool_details(frame, preview, pending, palette);
+    }
 
     let options = pending
         .request
@@ -193,10 +193,215 @@ pub(super) fn draw_approval(
         });
     let selected = (!pending.request.options.is_empty()).then_some(pending.selected);
     draw_choice_list(frame, choices, options, selected, palette);
-    frame.render_widget(
-        Paragraph::new("↑/↓ move · Enter choose · Esc cancel").fg(palette.muted),
-        hint,
-    );
+    let help = if pending.detail_height == 0 && has_script {
+        "Tab tool details · Esc cancel"
+    } else if pending.detail_height == 0 {
+        "Resize to view tool details · Esc cancel"
+    } else if has_script && hint.width < 75 {
+        "Tab pane · PgUp/PgDn scroll · ↑/↓ · Enter · Esc"
+    } else if has_script {
+        "Tab switch pane · PgUp/PgDn scroll · ↑/↓ choose · Enter confirm · Esc cancel"
+    } else {
+        "PgUp/PgDn scroll · ↑/↓ choose · Enter confirm · Esc cancel"
+    };
+    frame.render_widget(Paragraph::new(help).fg(palette.muted), hint);
+}
+
+fn draw_tool_details(
+    frame: &mut Frame,
+    area: Rect,
+    pending: &mut PendingApproval,
+    palette: &Palette,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let width = usize::from(area.width.max(1));
+    pending.detail_height = usize::from(area.height);
+    let mut scroll = pending.detail_scroll;
+    let lines = pending.preview_lines(width, palette);
+    draw_approval_lines(frame, area, lines, &mut scroll);
+    pending.detail_scroll = scroll;
+}
+
+fn draw_code_approval_preview(
+    frame: &mut Frame,
+    area: Rect,
+    pending: &mut PendingApproval,
+    palette: &Palette,
+) {
+    let [script, tool] = if area.width >= 64 {
+        Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
+            .spacing(1)
+            .areas(area)
+    } else if area.height >= 8 {
+        Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(area)
+    } else if pending.script_focused {
+        [area, Rect::default()]
+    } else {
+        [Rect::default(), area]
+    };
+    if !script.is_empty() {
+        let context = pending.request.script.as_ref().expect("script approval");
+        let title = match context.call_sites.as_slice() {
+            [] => " Run Python · call line unavailable ".into(),
+            [site] if context.inferred => format!(" Run Python · likely line {} ", site.line),
+            [site] => format!(" Run Python · line {} ", site.line),
+            _ => " Run Python ".into(),
+        };
+        let inner = approval_pane(frame, script, &title, pending.script_focused, palette);
+        pending.script_height = usize::from(inner.height);
+        let width = usize::from(inner.width.max(1));
+        if pending
+            .script_cache
+            .as_ref()
+            .is_none_or(|cache| cache.width != width || cache.is_light != palette.is_light)
+        {
+            pending.script_cache = Some(script_preview(context, width, palette));
+        }
+        if let Some(cache) = &pending.script_cache {
+            let context_rows = pending.script_height.saturating_sub(1).min(2);
+            let scroll = pending
+                .script_scroll
+                .get_or_insert(cache.call_row.saturating_sub(context_rows));
+            draw_approval_lines(frame, inner, &cache.lines, scroll);
+        }
+    }
+    if !tool.is_empty() {
+        let inner = approval_pane(
+            frame,
+            tool,
+            " Pending tool ",
+            !pending.script_focused,
+            palette,
+        );
+        draw_tool_details(frame, inner, pending, palette);
+    }
+}
+
+fn approval_pane(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    palette: &Palette,
+) -> Rect {
+    if area.height < 3 || area.width < 6 {
+        return area;
+    }
+    let color = if focused {
+        palette.accent
+    } else {
+        palette.border
+    };
+    let block = Block::bordered()
+        .border_style(Style::default().fg(color))
+        .title(title)
+        .title_style(
+            Style::default()
+                .fg(if focused {
+                    palette.accent
+                } else {
+                    palette.foreground
+                })
+                .bold(),
+        )
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn script_preview(
+    script: &crate::acp::ApprovalScript,
+    width: usize,
+    palette: &Palette,
+) -> ApprovalPreviewCache {
+    let mut cache = ApprovalPreviewCache {
+        width,
+        is_light: palette.is_light,
+        lines: Vec::new(),
+        call_row: 0,
+    };
+    let Some(source) = script.source.as_deref() else {
+        cache
+            .lines
+            .push(Line::from("Script source unavailable").fg(palette.muted));
+        return cache;
+    };
+    let truncated = source.starts_with("[… earlier output truncated]");
+    let source = if truncated {
+        cache.lines.push(
+            Line::from("Earlier script lines were truncated by the server").fg(palette.warning),
+        );
+        source.split_once('\n').map_or("", |(_, tail)| tail)
+    } else {
+        source
+    };
+    let digits = source.lines().count().to_string().len();
+    let gutter = if truncated { 0 } else { digits + 4 };
+    let highlights = highlight::find_syntax_by_lang("python")
+        .and_then(|syntax| highlight::highlight_lines(source, syntax, palette.is_light));
+    let sites = if truncated {
+        &[][..]
+    } else {
+        script.call_sites.as_slice()
+    };
+    let first_call_line = sites.iter().map(|site| site.line).min();
+    for (index, line) in source.lines().enumerate() {
+        let number = index + 1;
+        let marked = sites
+            .iter()
+            .any(|site| (site.line..=site.end_line).contains(&number));
+        if first_call_line == Some(number) {
+            cache.call_row = cache.lines.len();
+        }
+        let fallback;
+        let spans = if let Some(highlights) = highlights.as_ref().and_then(|rows| rows.get(index)) {
+            highlights.as_slice()
+        } else {
+            fallback = [Span::raw(line.to_owned())];
+            fallback.as_slice()
+        };
+        for (row, mut spans) in highlight::wrap_spans(spans, width.saturating_sub(gutter))
+            .into_iter()
+            .enumerate()
+        {
+            if !truncated {
+                let prefix = if row == 0 {
+                    let marker = if marked { '›' } else { ' ' };
+                    format!("{marker} {number:>digits$}  ")
+                } else {
+                    " ".repeat(gutter)
+                };
+                spans.insert(
+                    0,
+                    prefix.fg(if marked {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }),
+                );
+            }
+            let line = Line::from(spans);
+            cache
+                .lines
+                .push(if marked { line.bg(palette.panel) } else { line });
+        }
+    }
+    cache
+}
+
+fn draw_approval_lines(frame: &mut Frame, area: Rect, lines: &[Line<'static>], scroll: &mut usize) {
+    let height = usize::from(area.height);
+    *scroll = (*scroll).min(lines.len().saturating_sub(height));
+    let visible = lines
+        .iter()
+        .skip(*scroll)
+        .take(height)
+        .cloned()
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible), area);
 }
 
 fn kind_label(kind: ToolKind) -> &'static str {

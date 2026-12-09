@@ -39,25 +39,37 @@ impl App {
             ),
             area,
         );
+        let credential_input = self.owns_credential_input();
         if let Some(picker) = &self.picker
             && picker.is_agents()
+            && !credential_input
         {
             self.viewport.clear_geometry();
             self.plan_panel.clear_geometry();
             self.draw_agents(frame, area, picker, &palette);
             return;
         }
-        let consent_active = !self.mcp_consent.is_empty();
-        let modal_elicitation = !consent_active && self.has_modal_elicitation();
-        let docked_elicitation = !consent_active && self.has_docked_elicitation();
-        let approval_active =
-            !self.approvals.is_empty() && !consent_active && self.elicitations.is_empty();
+        let consent_active = !credential_input && !self.mcp_consent.is_empty();
+        let modal_elicitation =
+            !credential_input && !consent_active && self.has_modal_elicitation();
+        let docked_elicitation =
+            !credential_input && !consent_active && self.has_docked_elicitation();
+        let approval_active = !credential_input
+            && !self.approvals.is_empty()
+            && !consent_active
+            && self.elicitations.is_empty();
+        let script_approval = approval_active
+            && self
+                .approvals
+                .front()
+                .is_some_and(|pending| pending.request.script.is_some());
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
         let in_subagent_view = self.child_sessions.active_view_id().is_some();
 
         let [body, status] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
         let docked_sidebar_width = if !in_subagent_view
+            && !script_approval
             && (self.preferences.sidebar || self.plan_panel.open)
             && area.width >= 96
         {
@@ -68,7 +80,8 @@ impl App {
         let [main_area, mut sidebar] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(docked_sidebar_width)])
                 .areas(body);
-        let floating_plan = !in_subagent_view && self.plan_panel.open && sidebar.width == 0;
+        let floating_plan =
+            !in_subagent_view && !script_approval && self.plan_panel.open && sidebar.width == 0;
         if floating_plan {
             let width = if self.preferences.sidebar_width > 0 {
                 self.preferences.sidebar_width(main_area.width)
@@ -108,12 +121,15 @@ impl App {
             .front_mut()
             .filter(|_| approval_active)
             .map_or(0, |pending| {
+                let available = area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS);
+                if script_approval {
+                    // Give script and tool details most of the terminal during review.
+                    return available.saturating_sub(u16::from(available >= 20) * 4);
+                }
                 let width = usize::from(main_inner_width.saturating_sub(4).max(1));
                 let details = pending.preview_lines(width, &palette).len();
                 let options = pending.request.options.len().min(9);
-                (3 + details.min(8) + options).min(usize::from(
-                    area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS),
-                )) as u16
+                (3 + details.min(8) + options).min(usize::from(available)) as u16
             });
         let follow_height = u16::from(!self.transcript.following());
         let question_limit = area
@@ -428,7 +444,7 @@ impl App {
         } else if docked_elicitation && let Some(pending) = self.elicitations.front() {
             question_hint(&pending.state)
         } else if self.approvals.front().is_some() {
-            "PgUp/PgDn approval details"
+            ""
         } else if prompt_active
             && let Some(completion) = self.completion.as_ref().filter(|item| item.file.is_some())
         {
@@ -502,10 +518,15 @@ impl App {
         if modal_elicitation && let Some(pending) = self.elicitations.front() {
             draw_modal_elicitation(frame, area, pending, &palette);
         }
-        if !awaiting_input && let Some(popup) = &self.providers {
+        if (credential_input || !awaiting_input)
+            && let Some(popup) = &self.providers
+        {
             popup.draw(frame, area, self.selected_provider.as_ref(), &palette);
         }
-        if !awaiting_input && let Some(picker) = &self.picker {
+        if !credential_input
+            && !awaiting_input
+            && let Some(picker) = &self.picker
+        {
             self.draw_picker(frame, area, picker, &palette);
         }
         if !awaiting_input

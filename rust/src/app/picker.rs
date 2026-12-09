@@ -32,6 +32,7 @@ pub(super) enum Source {
         choose_effort: bool,
     },
     Permissions,
+    CodeMode,
     Theme,
     Details,
     Settings,
@@ -79,6 +80,7 @@ impl Picker {
             Source::Setting(SessionConfigOptionCategory::ThoughtLevel)
                 | Source::ModelConfig { .. }
                 | Source::Permissions
+                | Source::CodeMode
                 | Source::Theme
                 | Source::Details
                 | Source::Settings
@@ -94,6 +96,7 @@ impl Picker {
             Source::Setting(_) => "Select reasoning effort",
             Source::ModelConfig { title, .. } => title.as_str(),
             Source::Permissions => "Permissions",
+            Source::CodeMode => "Code Mode",
             Source::Theme => "Theme",
             Source::Details => "Transcript details",
             Source::Settings => "Settings",
@@ -145,6 +148,7 @@ impl Picker {
             Source::Setting(_)
             | Source::ModelConfig { .. }
             | Source::Permissions
+            | Source::CodeMode
             | Source::Theme
             | Source::Details => "↑/↓ select · Enter confirm · Esc close",
             Source::Settings => "↑/↓ move · Enter change · Esc close",
@@ -182,6 +186,17 @@ impl App {
 
     pub(super) fn show_permissions_picker(&mut self) {
         self.open_picker(Source::Permissions, true);
+    }
+
+    pub(super) fn show_code_mode_picker(&mut self) {
+        if options::code_mode(&self.options).is_none() {
+            self.transcript.push(
+                Role::Warning,
+                "The agent did not advertise Code Mode".into(),
+            );
+            return;
+        }
+        self.open_picker(Source::CodeMode, true);
     }
 
     pub(super) fn show_theme_picker(&mut self) {
@@ -252,6 +267,7 @@ impl App {
             .map(|(id, _)| *id);
         let rows: Vec<Row> = match &picker.source {
             Source::Permissions => self.permissions_picker_rows(),
+            Source::CodeMode => self.code_mode_picker_rows(),
             Source::Theme => self.theme_picker_rows(),
             Source::Details => self.details_picker_rows(),
             Source::Settings => self.settings_picker_rows(),
@@ -529,6 +545,7 @@ impl App {
                 Source::SubagentSessions => {
                     self.child_sessions.open(&row.value);
                 }
+                Source::CodeMode => self.apply_code_mode(&row.value),
                 Source::Details => self.apply_details(&row.value),
                 _ => {}
             }

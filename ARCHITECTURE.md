@@ -293,7 +293,8 @@ ACP authentication: if `session/new` or `session/load` returns `auth_required`
 `AuthMethod` (`authenticate` for `agent` methods; suspending the TUI to invoke the
 agent command with `args`/`env` for `terminal` methods on native stdio/local
 connections where `clientCapabilities.auth.terminal` is advertised), and retries
-opening the session. `/login` opens the same picker on demand for any ACP agent.
+opening the session. After terminal authentication the native client reconnects
+before retrying. `/login` opens the same picker on demand for any ACP agent.
 
 Both frontends keep one action queue for the process lifetime and can retry the
 transport after a disconnect. `Ctrl-R`, or the `/reconnect` command, starts
@@ -409,10 +410,8 @@ the start of a prompt stays literal.
 session title, model, mode, permission mode, usage, cost, local queue,
 skills and recent activity. `Ctrl-O` expands tool details and the sidebar
 records tool transitions and turn outcomes. Both frontends persist sidebar,
-width, reasoning visibility, theme and permission mode without
-touching connection configuration: native writes JSON under
-`$XDG_STATE_HOME/hrns/tui.json` (or `$HRNS_TUI_STATE`) and the browser uses
-local storage. The activity sidebar is suppressed below 96 columns. The status
+width, reasoning visibility, details default, and theme: native stores them under
+`[tui]` in `config.toml` and the browser uses local storage. The activity sidebar is suppressed below 96 columns. The status
 bar shows the connection and contextual keyboard hints. When space allows it
 also shows the session, model, context usage, cost, effort and approvals.
 Routine slash-command feedback appears in the status bar until the next
@@ -429,8 +428,8 @@ client permission request or `ask_user_question` elicitation. Changes via
 `session/set_config_option` take effect starting from the next tool call. For
 agents that do not advertise `permissions`, the TUI falls back to client-side
 auto-approval and saves the mode on the device under a key derived from the
-connection identity and session ID (native writes each entry atomically
-alongside the TUI state, and the browser uses local storage in its current
+connection identity and session ID (native writes each entry atomically under
+`$XDG_STATE_HOME/hrns/approvals/`, and the browser uses local storage in its current
 origin; local daemon identity uses the session store instead of the daemon's
 transient port). The built-in themes are `dark` and `light`.
 
@@ -627,6 +626,62 @@ ACP's own `fs/*` and `terminal/*` are the same kind of opt-in: the client's
 `acp_terminal` through `attachment_config` to expose `read_file`, `write_file`, and
 `run_command`. `examples/fastapi_app.py` wires both; the default `hrns agent` does
 not, so its `Coder` works on the server workspace instead of the client's.
+
+## Code Mode
+
+The built-in HRNS server advertises the independent ACP `code_mode` select option.
+`code_mode = true` in its configuration, or `HRNS_CODE_MODE=true`, sets the initial
+value for new sessions. The session snapshot saves its own value. A resumed or
+forked session takes the saved value, and each turn captures it once for the
+main agent and its delegates. An embedding can opt into this setting with
+`AcpSessionConfig.code_mode_default`.
+
+In the TUI, `/code-mode` opens a picker (or accepts `on`, `off`, `always-on`, or
+`always-off`). `on` and `off` change only the current session for the next turn;
+`always-on` and `always-off` also persist top-level `code_mode = true|false` in
+`config.toml` (native TUI only). On new sessions, the native TUI reads `code_mode`
+from `config.toml` when present and applies it through the advertised ACP option
+before the session is ready for prompts; when unset in `config.toml`, the agent's
+own default stands. Loaded and forked sessions use their stored values. The status
+bar shows the session's confirmed Code Mode state.
+
+The Pydantic AI Harness `CodeMode` capability exposes task tools through `run_code`,
+including file reads and edits, shell commands, MCP tools, planning, and delegation.
+`ask_user_question`, `load_capability`, and `search_tools` stay directly callable.
+Tools whose sandbox names collide with Python builtins also stay directly callable.
+Pydantic AI Harness also keeps provider-native tools and framework-required direct
+tools outside the script. The Monty sandbox uses the Harness defaults, including
+its run-scoped REPL and execution limits. MCP tool names include a namespace derived
+from the server declaration so remembered approvals distinguish MCP servers.
+Client-served MCP tools use a fresh namespace on attachment because their
+server IDs are local to the connection.
+
+HRNS resolves approvals from within a script through the same ACP
+`session/request_permission` interaction it uses for direct calls. The approval
+continues to identify a specific tool call and its arguments. The script and its
+tool updates use standard ACP fields. A completed nested call keeps its status
+if a later statement makes the script fail. `hrns/code_mode/call` optionally associates
+a nested invocation with its script and inferred source ranges for direct calls.
+Harness 0.80 does not pass Monty's runtime source range to approval hooks.
+The TUI resolves the parent script from the tool-call update for the same ACP
+session. The approval view shows the numbered source and the pending invocation
+in independently scrollable panes. It highlights every candidate when several
+direct calls match the pending tool and indicates when the source is unavailable
+or truncated by the transport. In a short terminal it reserves room for tool
+details and requires a visible tool preview before confirming Allow. The approval
+stays scoped to the nested invocation ID.
+
+## ACP runtime conformance tests
+
+Run `just test` from the repository root. The suite uses pytest with pytest-asyncio
+in auto mode. Each stdio test gets its own event loop, subprocess, and workspace
+through a function-scoped fixture. The fixture launches the production ACP stdio
+server with a deterministic model and a temporary session store. Tests use the
+shared JSON-RPC peer to inspect messages directly on the wire. The `test_v1*.py`
+modules and v1 request helpers describe version-specific behavior. Assertions cite the
+[ACP v1 specification](https://agentclientprotocol.com/protocol/v1/overview) and the
+applicable [ACP RFDs](https://agentclientprotocol.com/rfds/about). The conformance
+baseline was reviewed against [ACP revision 69b215b](https://github.com/agentclientprotocol/agent-client-protocol/tree/69b215b69a45d4fad91a767aefe0cd3cbda7b8bb/docs).
 
 ## Built-in coding agent
 
@@ -928,14 +983,16 @@ so agents may expose boolean config options alongside selects.
 The built-in agent advertises `hrns/providers/manage` and exposes configured
 provider sign-ins via standard ACP `initialize.authMethods` (`<provider>:<method>`).
 The native client enables `_hrns/providers/list`, `_hrns/providers/save`, and
-`_hrns/providers/remove` for persistent local TOML provider CRUD, while all
-provider sign-in runs over standard ACP `authenticate`: API key entry uses
-request-scoped `elicitation.form`, Copilot device flow and Codex OAuth use
-request-scoped `elicitation.url` with `elicitation/complete`, and AWS SSO uses
-`AuthMethod::Terminal` (`--terminal-login <id>`) when the client advertises
-`clientCapabilities.auth.terminal` (falling back to server-side execution
-otherwise). Saving provider settings and authenticating are separate operations.
-Edits and successful sign-ins refresh ACP model options for open sessions.
+`_hrns/providers/remove` for persistent local TOML provider CRUD. API-key entry uses
+`AuthMethod::Terminal` (`--terminal-login <id>`) with hidden input. Clients without
+terminal support can use `hrns login <provider>` on the agent host. Copilot
+device flow and Codex OAuth use request-scoped `elicitation.url` with
+`elicitation/complete`. AWS SSO uses terminal authentication when the client
+advertises `clientCapabilities.auth.terminal`, with server-side execution
+available otherwise. The native client reconnects after terminal sign-in, and
+the local daemon drops cached API-key lookups on a new connection so it reads
+any replacement keys from the OS keyring. Saving provider settings and
+authenticating are separate operations.
 `ModelResolver`, `SettingOption`, `ModelChoice`, `ResolvedModel`,
 `ModelSetupError`, and provider registry types (`ProviderDisabled`,
 `ProviderRegistry`, `InMemoryProviderRegistry`) live under `hrns.server.models`
@@ -986,6 +1043,28 @@ loads and saves its rotating credentials through the same keyring. Accounts
 are scoped to the provider entry, type, and base URL. A login attempt runs in
 the runtime and exposes progress and public browser or device instructions to
 the client. Bedrock uses boto3's credential chain and the AWS CLI's SSO cache.
+
+### Remote provider API-key sign-in
+
+A FastAPI host can pass an `ApiKeyLogin` policy and an authenticator to
+`AcpServer.mount_acp()`. The policy lists eligible providers for a principal
+and agent, and saves the submitted key using the host's credential store.
+The authenticator runs on both the ACP WebSocket and the HTTPS request.
+The unauthenticated `hrns serve` command does not enable this flow.
+
+The native TUI opts in with `clientCapabilities._meta["hrns/providers/api-key-login"]: true`
+when connected over WSS with bearer authentication. Eligible auth descriptors include
+`_meta["hrns/providers/api-key-login"]` with `providerId` and an absolute URL path.
+The client joins the path to the HTTPS origin of the configured WSS endpoint and rejects
+a different origin or a redirect. ACP carries endpoint discovery only.
+The TUI masks input and sends `{"providerId": "...", "apiKey": "..."}` in the
+HTTPS POST body with the same bearer authentication used for the WebSocket.
+The server rechecks provider access and calls the host's storage policy.
+HTTP 204 means the key was saved. The TUI reconnects to refresh the agent's state
+after a successful update from an open session. Credential entry keeps input focus
+while other ACP prompts are queued, and a connection interruption discards any
+unsubmitted key. Provider discovery during initialization is bounded and fails
+independently of the ACP connection.
 
 ## Session settings
 

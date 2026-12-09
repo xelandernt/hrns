@@ -13,6 +13,12 @@ use super::{App, Key, LocalEffect, MCP_CONSENT_CHOICES, ScrollBar, ScrollDrag};
 
 impl App {
     pub fn paste(&mut self, text: &str) {
+        if let Some(dialog) = &mut self.providers
+            && dialog.owns_credential_input()
+        {
+            dialog.paste(text);
+            return;
+        }
         if self.picker.as_ref().is_some_and(picker::Picker::is_agents) {
             self.agents_paste(text);
             return;
@@ -61,6 +67,9 @@ impl App {
     }
 
     pub fn pointer_scroll(&mut self, position: Position, rows: i32) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         if let Some(modal) = &mut self.btw {
             if modal.area.contains(position) {
                 modal.transcript.scroll(rows);
@@ -142,6 +151,9 @@ impl App {
     }
 
     pub fn pointer_down(&mut self, position: Position) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         if self.child_sessions.active_view_id().is_some() {
             if let Some(bar) = self
                 .viewport
@@ -235,6 +247,9 @@ impl App {
     }
 
     pub fn pointer_drag(&mut self, position: Position) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         let Some(drag) = self.viewport.scroll_drag else {
             return false;
         };
@@ -275,6 +290,9 @@ impl App {
     }
 
     pub fn pointer_up(&mut self, position: Position) -> bool {
+        if self.owns_credential_input() {
+            return false;
+        }
         let drag = self.viewport.scroll_drag.take();
         if let Some(ScrollDrag::PlanResize { initial_width, .. }) = drag
             && self.preferences.sidebar_width != initial_width
@@ -428,6 +446,10 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: Key) -> bool {
+        if self.owns_credential_input() {
+            self.provider_key(key);
+            return true;
+        }
         if self.agents_action_key(key) {
             return true;
         }
@@ -471,6 +493,8 @@ impl App {
     }
 
     fn approval_key(&mut self, key: Key) {
+        use agent_client_protocol::v1::schema::PermissionOptionKind;
+
         let Some(pending) = self.approvals.front_mut() else {
             return;
         };
@@ -484,12 +508,25 @@ impl App {
                 pending.selected = (pending.selected + 1).min(count.saturating_sub(1));
                 None
             }
-            Key::ScrollUp => {
-                pending.detail_scroll = pending.detail_scroll.saturating_sub(3);
+            Key::Tab | Key::BackTab if pending.request.script.is_some() => {
+                pending.script_focused = !pending.script_focused;
                 None
             }
-            Key::ScrollDown => {
-                pending.detail_scroll = pending.detail_scroll.saturating_add(3);
+            Key::ScrollUp | Key::ScrollDown => {
+                let (scroll, height) = if pending.script_focused {
+                    (
+                        pending.script_scroll.get_or_insert(0),
+                        pending.script_height,
+                    )
+                } else {
+                    (&mut pending.detail_scroll, pending.detail_height)
+                };
+                let step = height.saturating_sub(1).max(1);
+                *scroll = if matches!(key, Key::ScrollUp) {
+                    scroll.saturating_sub(step)
+                } else {
+                    scroll.saturating_add(step)
+                };
                 None
             }
             Key::Enter if pending.selected < count => Some(Some(pending.selected)),
@@ -500,11 +537,18 @@ impl App {
             Key::Escape => Some(None),
             _ => None,
         };
+        if let Some(Some(index)) = answer
+            && pending.detail_height == 0
+            && matches!(
+                pending.request.options[index].kind,
+                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+            )
+        {
+            return;
+        }
         if let Some(answer) = answer
             && let Some(pending) = self.approvals.pop_front()
         {
-            use agent_client_protocol::v1::schema::PermissionOptionKind;
-
             let request = pending.request;
             let decision = answer.and_then(|index| match request.options[index].kind {
                 PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => {

@@ -144,6 +144,13 @@ impl SessionRunner<'_> {
                     .boxed_local(),
                 );
             }
+            Action::SubmitApiKey(submission) => {
+                let services = self.services.clone();
+                self.auth_jobs.push(
+                    async move { super::submit_remote_key(&services, submission).await }
+                        .boxed_local(),
+                );
+            }
             Action::CancelAuthenticate => {
                 if let Some(handle) = self.auth_cancel.take() {
                     let _ = handle.cancel();
@@ -203,15 +210,17 @@ impl SessionRunner<'_> {
                     options
                 };
                 #[cfg(target_family = "wasm")]
-                let _ = (category, option_id);
+                let _ = category;
                 Ok(options)
             }
             Err(error) => Err(request_error(&error)),
         };
         let event = match (model_change, result) {
             (Some(change), result) => Event::ModelSelected { change, result },
-            (None, Ok(options)) => Event::Options(options),
-            (None, Err(error)) => Event::Error(error),
+            (None, result) => Event::ConfigOptionSet {
+                id: option_id,
+                result,
+            },
         };
         self.send_event(event);
     }

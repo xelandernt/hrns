@@ -190,6 +190,8 @@ impl App {
     pub(super) fn session_switch_blocker(&self) -> Option<&'static str> {
         if self.preparing_switch || self.forking || (self.transcript.replaying() && !self.ready) {
             Some("Wait for the current session to connect")
+        } else if self.pending_code_mode_blocks_switch() {
+            Some("Wait for the Code Mode change to finish")
         } else if self.attachment_reads > 0 {
             Some("Wait for the attachment to finish loading")
         } else if !self.can_switch() {
@@ -575,6 +577,26 @@ impl App {
         self.push_local_effect(LocalEffect::SavePreferences(self.preferences.clone()));
     }
 
+    fn pending_code_mode_blocks_switch(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.saving_code_mode_defaults > 0 {
+            return true;
+        }
+        if self.pending_code_modes.iter().any(|req| req.save) {
+            return true;
+        }
+        !self.features.managed_sessions && !self.pending_code_modes.is_empty()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn save_code_mode_default(&mut self, enabled: bool, applies_next_turn: bool) {
+        self.saving_code_mode_defaults += 1;
+        self.push_local_effect(LocalEffect::SaveCodeModeDefault {
+            enabled,
+            applies_next_turn,
+        });
+    }
+
     pub(super) fn trim_activity(&mut self) {
         while self.activity.len() > 8 {
             self.activity.pop_front();
@@ -612,6 +634,16 @@ impl App {
     }
 
     pub(super) fn update_options(&mut self, options: Vec<SessionConfigOption>) {
+        if self.ready
+            && let (Some(previous), Some(current)) = (
+                options::code_mode(&self.options),
+                options::code_mode(&options),
+            )
+            && previous != current
+        {
+            let mode = if current { "on" } else { "off" };
+            self.command_status = Some(format!("Code Mode {mode} · applies next turn"));
+        }
         let model_changed = options::selected_model(&options).map(|choice| &choice.value)
             != options::selected_model(&self.options).map(|choice| &choice.value);
         let model_config_changed = options::model_config_snapshot(&options)
@@ -634,6 +666,7 @@ impl App {
                 picker.source,
                 super::picker::Source::ModelConfig { .. }
                     | super::picker::Source::Setting(SessionConfigOptionCategory::ThoughtLevel)
+                    | super::picker::Source::CodeMode
             ) && self.picker_rows(picker).is_empty();
             if empty_config {
                 self.picker = None;

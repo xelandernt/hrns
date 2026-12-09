@@ -100,11 +100,13 @@ impl ClientIoMode {
 pub struct Services {
     pub client_io: ClientIoMode,
     pub approval_scope: String,
-    pub mcp_config: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
     pub remote: bool,
     pub local_provider_management: bool,
     pub managed_sessions: bool,
     pub terminal_auth: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) api_key_login: Option<super::key_login::RemoteApiKeyLogin>,
     #[cfg(not(target_family = "wasm"))]
     pub model_options_profile: Option<crate::model_options::ModelOptionsProfile>,
 }
@@ -159,6 +161,7 @@ pub enum Action {
     Authenticate {
         method_id: String,
     },
+    SubmitApiKey(ApiKeyLoginSubmission),
     CancelAuthenticate,
     #[cfg(not(target_family = "wasm"))]
     McpAuthenticate {
@@ -180,6 +183,17 @@ pub struct PermissionChoice {
     pub kind: PermissionOptionKind,
 }
 
+pub struct ApprovalScript {
+    pub source: Option<String>,
+    pub call_sites: Vec<ScriptCallSite>,
+    pub inferred: bool,
+}
+
+pub struct ScriptCallSite {
+    pub line: usize,
+    pub end_line: usize,
+}
+
 pub struct PermissionRequest {
     pub session_id: String,
     pub tool_call_id: String,
@@ -188,6 +202,7 @@ pub struct PermissionRequest {
     pub detail: String,
     pub detail_blocks: Vec<DetailBlock>,
     pub shell: bool,
+    pub script: Option<ApprovalScript>,
     pub options: Vec<PermissionChoice>,
     pub respond: oneshot::Sender<Option<usize>>,
 }
@@ -244,10 +259,34 @@ pub struct TerminalAuthRequest {
     pub env: HashMap<String, String>,
 }
 
+pub(crate) const API_KEY_LOGIN_META: &str = "hrns/providers/api-key-login";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub struct ApiKeyEndpoint {
+    pub provider_id: String,
+    pub path: String,
+}
+
+impl ApiKeyEndpoint {
+    pub(crate) fn from_method(method: &AuthMethodAgent) -> Option<Self> {
+        let endpoint = method.meta.as_ref()?.get(API_KEY_LOGIN_META)?;
+        serde_json::from_value(endpoint.clone()).ok()
+    }
+}
+
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub struct ApiKeyLoginSubmission {
+    pub method_id: String,
+    pub endpoint: ApiKeyEndpoint,
+    pub key: String,
+}
+
 /// Reply sent from the TUI back to `open_session_with_auth` after an `AUTH_REQUIRED` prompt.
-#[derive(Clone, Debug)]
 pub enum AuthChoice {
     Agent(AuthMethodAgent),
+    ApiKey(ApiKeyLoginSubmission),
     TerminalFinished(Result<(), String>),
     Cancelled,
 }
@@ -397,6 +436,10 @@ pub enum Event {
     },
     Execution(ExecutionState),
     Options(Vec<SessionConfigOption>),
+    ConfigOptionSet {
+        id: SessionConfigId,
+        result: Result<Vec<SessionConfigOption>, String>,
+    },
     ModelSelected {
         change: ModelChange,
         result: Result<Vec<SessionConfigOption>, String>,
@@ -528,6 +571,14 @@ pub enum Event {
     McpTools {
         name: String,
         result: Result<Vec<String>, String>,
+    },
+    #[cfg(not(target_family = "wasm"))]
+    CodeModeDefaultLoaded(Option<bool>),
+    #[cfg(not(target_family = "wasm"))]
+    CodeModeDefaultSaved {
+        enabled: bool,
+        applies_next_turn: bool,
+        result: Result<(), String>,
     },
 }
 

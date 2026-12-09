@@ -19,8 +19,8 @@ adapter. It targets ACP 1.x (protocol version 1) and powers both
 | `session/load` | Supported | Reuses live session or restores from `SessionStore`, replays transcript, active-turn updates, and cursors |
 | `session/fork` | Supported | Clones whole session (including completed in-flight steps) or slices before an announced forkable `cursorId` |
 | `session/list` | Conditional | Advertised when `session_store` implements [`ListableSessionStore`][hrns.server.acp.store.ListableSessionStore] |
-| `session/delete` | Conditional | Advertised when `session_store` implements [`DeletableSessionStore`][hrns.server.acp.store.DeletableSessionStore] |
-| `session/close` | Supported | Cancels active work, clears queue, flushes persistence, releases live session |
+| `session/delete` | Conditional | Advertised when `session_store` implements [`DeletableSessionStore`][hrns.server.acp.store.DeletableSessionStore]. Repeated deletion succeeds. |
+| `session/close` | Supported | Cancels active work, clears the queue, flushes persistence, and releases the live session. Repeated close succeeds. |
 | `session/set_title` | Supported | Advertised via `sessionCapabilities.title`; normalizes and persists `StoredSession.title` |
 | `session/prompt` | Supported | Starts a turn when idle, or steers the active turn via `RunContext.enqueue()` |
 | `session/cancel` | Supported | Cancels the parent turn (and children), or cancels one child when passed a child `session_id` |
@@ -30,6 +30,12 @@ adapter. It targets ACP 1.x (protocol version 1) and powers both
 | `session/resume` | Refused | Clients should use `session/load` for authoritative replay |
 
 ## Session config options
+
+The built-in server advertises `code_mode` as an `off` / `on` select. Set it
+through `session/set_config_option` to route task tools such as shell, file edits,
+and MCP through `run_code` on the next turn. `ask_user_question`, `load_capability`,
+and `search_tools` stay directly callable. Nested tool approvals use
+`session/request_permission`.
 
 When a [`ModelResolver`](models-and-providers.md) is registered:
 
@@ -70,7 +76,8 @@ When a [`ModelResolver`](models-and-providers.md) is registered:
 | JSON-RPC code | Raised for |
 | --- | --- |
 | `method_not_found` | Refused methods or conditional methods without required wiring |
-| `invalid_params` | Unknown session/config ID, unadvertised model, bad cursor, `ProviderDisabled`, or `ValueError` from `providers/set` / `providers/disable` |
+| `invalid_params` | Unknown config ID, unadvertised model, bad cursor, `ProviderDisabled`, or `ValueError` from `providers/set` / `providers/disable` |
+| `-32002` (`Resource not found`) | Missing session, or a request that needs a session active on this connection |
 | `-32003` (`Not authorized`) | `PermissionError` raised by `SessionStore` |
 | `internal_error` | Unhandled storage or runtime failure |
 

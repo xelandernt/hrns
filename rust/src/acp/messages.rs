@@ -17,6 +17,7 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{Dispatch, Error, Responder, util::MatchDispatch};
 use futures::FutureExt;
 use futures::channel::oneshot;
+use serde::Deserialize;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::client_io::{ClientIo, ClientIoError};
@@ -26,7 +27,19 @@ use super::rpc::request_error;
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{exit_status, wait_for_terminal_exit, with_client_io, with_client_io_blocking};
 use super::tools::{subagent_stream_update, text_update};
+use super::types::{ApprovalScript, ScriptCallSite};
 use super::{Event, PermissionChoice, PermissionRequest, SessionRunner, elicitation_session_id};
+
+#[derive(Deserialize)]
+struct CodeCallMetadata {
+    script_id: String,
+    line: Option<usize>,
+    end_line: Option<usize>,
+    #[serde(default)]
+    candidates: Vec<(usize, usize)>,
+    #[serde(default)]
+    inferred: bool,
+}
 
 impl SessionRunner<'_> {
     pub(super) fn handle_prompt_response(
@@ -195,16 +208,46 @@ impl SessionRunner<'_> {
         let (sender, receiver) = oneshot::channel();
         let session_id = request.session_id.to_string();
         let tool_call_id = request.tool_call.tool_call_id.to_string();
-        let mut state = if session_id == self.session.session_id().0.as_ref() {
-            self.tools.get(&tool_call_id).cloned().unwrap_or_default()
+        let tools = if session_id == self.session.session_id().0.as_ref() {
+            Some(&self.tools)
         } else {
-            self.child_tools
-                .get(&session_id)
-                .and_then(|tools| tools.get(&tool_call_id))
-                .cloned()
-                .unwrap_or_default()
+            self.child_tools.get(&session_id)
         };
+        let mut state = tools
+            .and_then(|tools| tools.get(&tool_call_id))
+            .cloned()
+            .unwrap_or_default();
         state.apply(&request.tool_call);
+        let script = request
+            .tool_call
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("hrns/code_mode/call"))
+            .and_then(|meta| CodeCallMetadata::deserialize(meta).ok())
+            .map(|meta| ApprovalScript {
+                source: tools
+                    .and_then(|tools| tools.get(&meta.script_id))
+                    .and_then(super::tools::ToolState::script_source),
+                call_sites: meta
+                    .line
+                    .map(|line| (line, meta.end_line.unwrap_or(line)))
+                    .into_iter()
+                    .chain(meta.candidates)
+                    .filter(|&(line, _)| line > 0)
+                    .map(|(line, end_line)| ScriptCallSite {
+                        line,
+                        end_line: end_line.max(line),
+                    })
+                    .collect(),
+                inferred: meta.inferred,
+            });
+        if script
+            .as_ref()
+            .and_then(|script| script.source.as_ref())
+            .is_some()
+        {
+            state.remove_code_excerpt();
+        }
         let mut display = state.display();
         let operation = if display.shell {
             "Run"
@@ -236,6 +279,7 @@ impl SessionRunner<'_> {
             detail: display.detail,
             detail_blocks: display.detail_blocks,
             shell: display.shell,
+            script,
             options: request
                 .options
                 .iter()

@@ -6,15 +6,24 @@ import asyncio
 import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from typing import TYPE_CHECKING, TypeAlias
 
 import acp
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from starlette.requests import HTTPConnection
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
+from starlette.requests import ClientDisconnect, HTTPConnection
 
 from ._types import PrincipalT
+from .acp.adapter import PydanticAIACPAgent
 from .acp.negotiation import AcpProtocolRouter
 from .acp.v2_bridge import bridge_factory
+from .api_key_login import (
+    _MAX_BODY_BYTES,
+    ApiKeyLogin,
+    ApiKeySubmission,
+    api_key_login_methods,
+)
 
 if TYPE_CHECKING:
     from .acp.host import AcpServer
@@ -130,8 +139,16 @@ def mount_acp_routes(
     *,
     prefix: str,
     authenticate: Authenticator[PrincipalT] | None = None,
+    api_key_login: ApiKeyLogin[PrincipalT] | None = None,
 ) -> None:
-    @app.websocket(prefix.rstrip("/") + "/{agent_id}")
+    path = prefix.rstrip("/") + "/{agent_id}"
+    key_login_route = f"hrns-api-key-login:{path}"
+    if api_key_login is not None:
+        if authenticate is None:
+            raise ValueError("API-key sign-in requires an ACP authenticator")
+        _mount_api_key_login(server, app, path, key_login_route, authenticate, api_key_login)
+
+    @app.websocket(path)
     async def acp_endpoint(websocket: WebSocket, agent_id: str) -> None:
         principal = await authenticate(websocket) if authenticate is not None else None
         if authenticate is not None and principal is None:
@@ -141,4 +158,63 @@ def mount_acp_routes(
         if entry is None or not server._running:
             await websocket.close(code=1008)
             return
-        await _serve_acp(websocket, entry.adapter(principal))
+        adapter = entry.adapter(principal)
+        login = api_key_login
+        if (
+            login is not None
+            and principal is not None
+            and websocket.url.scheme == "wss"
+            and isinstance(adapter, PydanticAIACPAgent)
+        ):
+            root = websocket.scope.get("root_path", "").rstrip("/")
+            submit_path = root + str(app.url_path_for(key_login_route, agent_id=agent_id))
+
+            adapter._api_key_login_methods = partial(
+                api_key_login_methods, login, principal, agent_id, submit_path
+            )
+        await _serve_acp(websocket, adapter)
+
+
+def _mount_api_key_login(
+    server: AcpServer[PrincipalT],
+    app: FastAPI,
+    path: str,
+    route_name: str,
+    authenticate: Authenticator[PrincipalT],
+    login: ApiKeyLogin[PrincipalT],
+) -> None:
+    @app.post(path + "/api-key-login", name=route_name, include_in_schema=False)
+    async def submit_key(request: Request, agent_id: str) -> Response:
+        if request.url.scheme != "https":
+            return Response(status_code=403)
+        if not server._running or agent_id not in server._registrations:
+            return Response(status_code=404)
+        principal = await authenticate(request)
+        if principal is None:
+            return Response(status_code=401)
+        media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if media_type != "application/json":
+            return Response(status_code=415)
+        body = bytearray()
+        try:
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > _MAX_BODY_BYTES:
+                    return Response(status_code=413)
+                body.extend(chunk)
+            submission = ApiKeySubmission.model_validate_json(body)
+        except (ClientDisconnect, ValidationError):
+            return Response(status_code=400)
+        if not submission.api_key.get_secret_value().strip():
+            return Response(status_code=400)
+        try:
+            if submission.provider_id not in await login.list_providers(principal, agent_id):
+                return Response(status_code=403)
+            await login.save_key(principal, agent_id, submission.provider_id, submission.api_key)
+        except PermissionError:
+            return Response(status_code=403)
+        except ValueError:
+            return Response(status_code=400)
+        except Exception:
+            # Callback errors can contain credential material. Keep them out of HTTP and logs.
+            return Response(status_code=500)
+        return Response(status_code=204)

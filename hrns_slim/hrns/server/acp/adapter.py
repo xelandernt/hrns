@@ -18,6 +18,7 @@ from pydantic_ai.tools import AgentDepsT
 from hrns.shared.acp_mcp import McpOverAcpCaller, SdkAcpChannel, mcp_envelope
 
 from .._types import PrincipalT
+from ..api_key_login import API_KEY_LOGIN_META, API_KEY_LOGIN_METHOD_SUFFIX
 from .content import PromptContentBlock
 from .host import RegisteredAgent, Session
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
@@ -33,6 +34,13 @@ from .store import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+_RESOURCE_NOT_FOUND = -32002
+
+
+def _session_not_found(session_id: str) -> acp.RequestError:
+    return acp.RequestError(_RESOURCE_NOT_FOUND, "Resource not found", {"sessionId": session_id})
 
 
 @contextmanager
@@ -54,6 +62,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> None:
         self._provider_management_lock = asyncio.Lock()
         self._auth_lock = asyncio.Lock()
+        self._api_key_login_methods: (
+            Callable[[], Awaitable[Sequence[schema.AuthMethodAgent]]] | None
+        ) = None
         self._prompt_admission = asyncio.Lock()
         self._remember_model: Callable[[str], Awaitable[None]] | None = None
         self._provider_editor: (
@@ -100,7 +111,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                 session_id, principal=self._principal, operation=operation
             )
         if stored is None:
-            raise acp.RequestError.invalid_params({"session_id": session_id})
+            raise _session_not_found(session_id)
         return stored
 
     async def _session(
@@ -109,9 +120,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         await self._load(session_id, operation)
         session = self._sessions.get(session_id)
         if session is None or not session.is_attached_to(self._conn):
-            raise acp.RequestError.invalid_params(
-                {"session_id": session_id, "reason": "session is not attached"}
-            )
+            raise _session_not_found(session_id)
         return session
 
     async def _attach(
@@ -182,7 +191,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     session_id, principal=self._principal, attachment_cwd=cwd
                 )
         except KeyError as exc:
-            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+            raise _session_not_found(session_id) from exc
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         response_options = session.config_options()
@@ -241,9 +250,15 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         await session.cancel()
 
     async def close_session(self, session_id: str, **kwargs: object) -> schema.CloseSessionResponse:
-        session = await self._session(session_id, "session/close")
-        await session.close()
-        self._sessions.pop(session_id, None)
+        try:
+            session = await self._session(session_id, "session/close")
+        except acp.RequestError as exc:
+            if exc.code != _RESOURCE_NOT_FOUND:
+                raise
+        else:
+            await session.close()
+            if self._sessions.get(session_id) is session:
+                self._sessions.pop(session_id)
         return schema.CloseSessionResponse()
 
     async def delete_session(
@@ -251,13 +266,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     ) -> schema.DeleteSessionResponse:
         if self._deletable_store is None or self._listable_store is None:
             raise acp.RequestError.method_not_found("session/delete")
-        try:
-            with _store_errors():
-                await self._registration.delete_session(
-                    session_id, owner=self._conn, principal=self._principal
-                )
-        except KeyError as exc:
-            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+        with _store_errors():
+            await self._registration.delete_session(
+                session_id, owner=self._conn, principal=self._principal
+            )
         self._sessions.pop(session_id, None)
         return schema.DeleteSessionResponse()
 
@@ -309,6 +321,16 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
             if self._auth_methods_provider is not None
             else []
         )
+        if (
+            self._api_key_login_methods is not None
+            and client_capabilities is not None
+            and (client_capabilities.field_meta or {}).get(API_KEY_LOGIN_META) is True
+        ):
+            try:
+                async with asyncio.timeout(2):
+                    auth_methods.extend(await self._api_key_login_methods())
+            except Exception:
+                _logger.warning("Remote API-key provider discovery failed")
         return schema.InitializeResponse(
             protocol_version=negotiated_version,
             agent_capabilities=schema.AgentCapabilities(
@@ -382,7 +404,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     session_id, normalized, principal=self._principal
                 )
         except KeyError as exc:
-            raise acp.RequestError.resource_not_found(session_id) from exc
+            raise _session_not_found(session_id) from exc
         return schema.SetSessionTitleResponse(title=normalized)
 
     async def set_session_mode(
@@ -426,7 +448,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     session_id, cwd=cwd, cursor_id=cursor_id, principal=self._principal
                 )
         except KeyError as exc:
-            raise acp.RequestError.invalid_params({"session_id": session_id}) from exc
+            raise _session_not_found(session_id) from exc
         except ValueError as exc:
             raise acp.RequestError.invalid_params({"reason": str(exc)}) from exc
         try:
@@ -513,6 +535,10 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         self, method_id: str, **kwargs: object
     ) -> schema.AuthenticateResponse | None:
         """Authenticate a configured provider via ACP auth-methods and elicitation."""
+        if self._api_key_login_methods is not None and method_id.endswith(
+            API_KEY_LOGIN_METHOD_SUFFIX
+        ):
+            raise acp.RequestError.invalid_params({"reason": "Submit the API key over HTTPS."})
         handler = self._authenticate_handler
         if handler is None:
             return schema.AuthenticateResponse()

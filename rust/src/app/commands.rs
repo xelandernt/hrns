@@ -62,7 +62,8 @@ impl App {
                     "Transcript  /details · /thoughts · /find <text> · /copy · /export [path] · /plan"
                         .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
-                    "Settings  /settings · /permissions · /yolo · /theme · /sidebar".to_owned(),
+                    "Settings  /settings · /permissions · /code-mode · /yolo · /theme · /sidebar"
+                        .to_owned(),
                     "Agent  /skills · /subagents · /subagent [name] · /agent <command>".to_owned(),
                     String::new(),
                     "Tab  Complete a command or argument".to_owned(),
@@ -290,6 +291,14 @@ impl App {
                         .transcript
                         .push(Role::Warning, "Use /permissions ask · reads · all".into()),
                 }
+            }
+            "/code-mode" => {
+                finish_draft(self);
+                self.show_code_mode_picker();
+            }
+            text if text.starts_with("/code-mode ") => {
+                finish_draft(self);
+                self.apply_code_mode(text["/code-mode ".len()..].trim());
             }
             "/theme" => {
                 finish_draft(self);
@@ -561,6 +570,63 @@ impl App {
         );
     }
 
+    pub(super) fn apply_code_mode(&mut self, choice: &str) {
+        let (enabled, save) = match choice {
+            "on" => (true, false),
+            "off" => (false, false),
+            #[cfg(not(target_family = "wasm"))]
+            "always-on" => (true, true),
+            #[cfg(not(target_family = "wasm"))]
+            "always-off" => (false, true),
+            _ => {
+                #[cfg(not(target_family = "wasm"))]
+                let usage = "Use /code-mode on · off · always-on · always-off";
+                #[cfg(target_family = "wasm")]
+                let usage = "Use /code-mode on · off";
+                self.transcript.push(Role::Warning, usage.into());
+                return;
+            }
+        };
+        let Some(current) = options::code_mode(&self.options) else {
+            self.transcript.push(
+                Role::Warning,
+                "The agent did not advertise Code Mode".into(),
+            );
+            return;
+        };
+        let pending = self.pending_code_modes.back().copied();
+        let effective = pending.map_or(current, |req| req.enabled);
+        if effective == enabled {
+            if pending.is_none() {
+                if save {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        self.save_code_mode_default(enabled, false);
+                        self.command_status = Some("Saving Code Mode default…".into());
+                    }
+                } else {
+                    if let Some(session) = &self.session {
+                        self.session_code_mode_override.insert(session.clone());
+                    }
+                    self.command_status =
+                        Some(format!("Code Mode {} · this session", on_off(current)));
+                }
+            } else {
+                if let Some(last) = self.pending_code_modes.back_mut() {
+                    last.save = save;
+                }
+                self.command_status = Some("Changing Code Mode…".into());
+            }
+        } else if self.set_config_by_id(
+            &SessionConfigId::new(options::CODE_MODE_CONFIG_ID),
+            on_off(enabled),
+        ) {
+            self.pending_code_modes
+                .push_back(super::PendingCodeMode { enabled, save });
+            self.command_status = Some("Changing Code Mode…".into());
+        }
+    }
+
     pub(super) fn apply_details(&mut self, choice: &str) {
         let (show, save) = match choice {
             "on" => (true, false),
@@ -665,19 +731,19 @@ impl App {
         }
     }
 
-    pub(super) fn set_config_by_id(&mut self, id: &SessionConfigId, input: &str) {
+    pub(super) fn set_config_by_id(&mut self, id: &SessionConfigId, input: &str) -> bool {
         let Some(index) = self.options.iter().position(|option| option.id == *id) else {
             self.transcript.push(
                 Role::Warning,
                 "The agent did not advertise this session setting".into(),
             );
-            return;
+            return false;
         };
         let category = self.options[index]
             .category
             .clone()
             .unwrap_or(SessionConfigOptionCategory::ModelConfig);
-        self.apply_config_option(index, category, input, None);
+        self.apply_config_option(index, category, input, None)
     }
 
     pub(super) fn set_config(
@@ -716,12 +782,12 @@ impl App {
         category: SessionConfigOptionCategory,
         input: &str,
         model_change: Option<ModelChange>,
-    ) {
+    ) -> bool {
         let option = &self.options[option_index];
         let Some(value) = options::value(option, input) else {
             self.transcript
                 .push(Role::Warning, "Invalid configuration value".into());
-            return;
+            return false;
         };
         let action = Action::SetOption {
             id: option.id.clone(),
@@ -731,9 +797,11 @@ impl App {
         };
         if self.actions.unbounded_send(action).is_ok() {
             self.model_change_pending |= model_change.is_some();
+            true
         } else {
             self.transcript
                 .push(Role::Warning, "The agent disconnected.".into());
+            false
         }
     }
 }

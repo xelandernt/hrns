@@ -148,6 +148,52 @@ impl App {
                 }
             }
             Event::ModelSelected { change, result } => self.model_selected(change, result),
+            Event::ConfigOptionSet { id, result } => {
+                let is_code_mode = id.0.as_ref() == crate::options::CODE_MODE_CONFIG_ID;
+                let requested = if is_code_mode {
+                    self.pending_code_modes.pop_front()
+                } else {
+                    None
+                };
+                match result {
+                    Ok(options) => {
+                        let confirmed = requested
+                            .filter(|req| crate::options::code_mode(&options) == Some(req.enabled));
+                        let saving_default = confirmed.is_some_and(|req| req.save);
+                        if let Some(req) = confirmed {
+                            if req.save {
+                                #[cfg(not(target_family = "wasm"))]
+                                self.save_code_mode_default(req.enabled, true);
+                            } else if let Some(session) = &self.session {
+                                self.session_code_mode_override.insert(session.clone());
+                            }
+                        }
+                        self.event(Event::Options(options));
+                        if is_code_mode && self.pending_code_modes.is_empty() {
+                            if saving_default {
+                                self.command_status = Some("Saving Code Mode default…".into());
+                            } else {
+                                self.command_status =
+                                    crate::options::code_mode(&self.options).map(|enabled| {
+                                        let mode = if enabled { "on" } else { "off" };
+                                        format!(
+                                            "Code Mode {mode} · this session · applies next turn"
+                                        )
+                                    });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if is_code_mode {
+                            self.command_status = None;
+                        }
+                        self.event(Event::Error(error));
+                    }
+                }
+                if is_code_mode && !self.pending_code_modes.is_empty() {
+                    self.command_status = Some("Changing Code Mode…".into());
+                }
+            }
             Event::Options(options) => {
                 self.update_options(options);
                 if self.ready
@@ -340,6 +386,13 @@ impl App {
                 {
                     self.session_details.insert(session.clone(), show);
                 }
+                if self
+                    .session
+                    .as_deref()
+                    .is_some_and(|previous| self.session_code_mode_override.contains(previous))
+                {
+                    self.session_code_mode_override.insert(session.clone());
+                }
                 self.session = Some(session.clone());
                 self.execution = None;
                 self.status = "Connected";
@@ -482,6 +535,7 @@ impl App {
                 self.clear_cursors();
                 self.ending_current_session = false;
                 self.model_change_pending = false;
+                self.pending_code_modes.clear();
                 self.open_agents_after_delete = None;
                 self.agents_delete_interrupted();
                 self.agents_rename_interrupted();
@@ -490,7 +544,11 @@ impl App {
                     Err("Disconnected from the agent".into()),
                 );
                 self.replay_plans.clear();
-                self.providers = None;
+                if !self
+                    .interrupt_api_key_login("API-key sign-in ended when the connection closed.")
+                {
+                    self.providers = None;
+                }
                 if let Some(modal) = &mut self.btw
                     && modal.streaming
                 {
@@ -547,8 +605,13 @@ impl App {
                 self.approval_scope = None;
                 self.session_inputs.clear();
                 self.session_details.clear();
+                self.session_code_mode_override.clear();
                 self.auth_methods.clear();
-                self.providers = None;
+                if !self
+                    .interrupt_api_key_login("API-key sign-in ended when the connection closed.")
+                {
+                    self.providers = None;
+                }
                 self.btw = None;
                 self.selected_provider = None;
                 self.pending_prompts.clear();
@@ -556,6 +619,7 @@ impl App {
                 self.refresh_completion();
             }
             Event::Connecting => {
+                self.interrupt_api_key_login("API-key sign-in ended when the connection changed.");
                 #[cfg(not(target_family = "wasm"))]
                 {
                     self.mcp_authentication = None;
@@ -568,6 +632,7 @@ impl App {
                 self.clear_cursors();
                 self.ending_current_session = false;
                 self.model_change_pending = false;
+                self.pending_code_modes.clear();
                 self.open_agents_after_delete = None;
                 self.ready = false;
                 self.prompted = false;
@@ -646,6 +711,51 @@ impl App {
             }
             #[cfg(not(target_family = "wasm"))]
             Event::McpTools { name, result } => self.mcp_tools_result(&name, result),
+            #[cfg(not(target_family = "wasm"))]
+            Event::CodeModeDefaultLoaded(default) => {
+                self.code_mode_default = default;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Event::CodeModeDefaultSaved {
+                enabled,
+                applies_next_turn,
+                result,
+            } => {
+                self.saving_code_mode_defaults = self.saving_code_mode_defaults.saturating_sub(1);
+                let mode = if enabled { "on" } else { "off" };
+                match result {
+                    Ok(()) => {
+                        self.code_mode_default = Some(enabled);
+                        if let Some(session) = &self.session {
+                            self.session_code_mode_override.remove(session);
+                        }
+                        if self.saving_code_mode_defaults == 0 && self.pending_code_modes.is_empty()
+                        {
+                            self.command_status = Some(if applies_next_turn {
+                                format!("Code Mode {mode} · saved default · applies next turn")
+                            } else {
+                                format!("Code Mode {mode} · saved default")
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        if self.saving_code_mode_defaults == 0 && self.pending_code_modes.is_empty()
+                        {
+                            self.command_status = if applies_next_turn {
+                                Some(format!(
+                                    "Code Mode {mode} · this session · applies next turn"
+                                ))
+                            } else {
+                                None
+                            };
+                        }
+                        self.transcript.push(
+                            Role::Warning,
+                            format!("Could not save the Code Mode default ({error})"),
+                        );
+                    }
+                }
+            }
             Event::Permission(request) => self.request_permission(request),
             Event::Elicitation {
                 session_id,
@@ -725,7 +835,12 @@ impl App {
             session_label,
             selected: 0,
             detail_scroll: 0,
+            script_scroll: None,
+            script_focused: false,
+            detail_height: 0,
+            script_height: 0,
             preview_cache: None,
+            script_cache: None,
         });
     }
 

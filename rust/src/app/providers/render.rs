@@ -28,7 +28,10 @@ impl Dialog {
             Screen::AuthMethods {
                 required: Some(_), ..
             } => " Authentication required ",
-            Screen::AuthMethods { .. } | Screen::Authenticating { .. } => " Authenticate ",
+            Screen::AuthMethods { .. }
+            | Screen::Authenticating { .. }
+            | Screen::SubmittingApiKey { .. } => " Authenticate ",
+            Screen::ApiKeyInput { .. } | Screen::ApiKeyInterrupted => " API key ",
             _ => " Providers ",
         };
         let width = area.width.saturating_sub(2).min(88);
@@ -263,6 +266,24 @@ impl Dialog {
                 };
                 (lines, hint)
             }
+            Screen::ApiKeyInput {
+                method_name, key, ..
+            } => (
+                vec![
+                    Line::from(method_name.as_str()),
+                    Line::from(format!(
+                        "API key  {}▏",
+                        "•".repeat(key.chars().count().min(32))
+                    ))
+                    .fg(palette.accent),
+                ],
+                "Enter submit · Esc cancel",
+            ),
+            Screen::ApiKeyInterrupted => (Vec::new(), "Esc close"),
+            Screen::SubmittingApiKey { method_name, .. } => (
+                vec![Line::from(format!("Saving API key ({method_name})…"))],
+                "",
+            ),
             Screen::Authenticating { method_name } => (
                 vec![Line::from(format!("Authenticating ({method_name})…"))],
                 "Esc cancel",
