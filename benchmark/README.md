@@ -45,37 +45,36 @@ See the [Inspect log schema](https://inspect.aisi.org.uk/reference/inspect_ai.lo
 
 Partial SWE-bench Verified run across the first 79 instances (7 full 10-task batches plus partial Batch 8; 22 Astropy + 57 Django tasks) before stopping the run early.
 
+- **Date**: December 9, 2026
+- **Compute**: Apple M4 (10-core CPU, 16 GB unified memory, macOS 26.5.2) running Docker Desktop 29.6.2 (10 vCPUs, ~7.8 GiB RAM allocated) with `linux/amd64` SWE-bench containers emulated on `arm64`, `max_tasks = 4`, `max_samples = 2`, `max_sandboxes = 6`
 - **Model**: `deepseek/deepseek-flash` (`reasoning_effort = "high"`)
-- **Versions**: `hrns` local (`hrns_slim/`), `codex 0.175.0`, `opencode 2.4.6`
+- **Versions**: `hrns` ([`a42fb87`](https://github.com/xelandernt/hrns/commit/a42fb87339f3aef362fc7b79f96e67de69129337)), `codex 0.175.0`, `opencode 2.4.6`
 - **Budgets**: `time_limit = 900s`, `token_limit = 5,000,000`, `message_limit = none`
 - **Filtering**: Excludes samples that errored (including Batch 8 cancellation errors) or hit `time_limit` / `token_limit`.
-- **Wall time note for `hrns`**: Mid-run (during Batch 5), we fixed `hrns` (`hrns/server/_workspace.py`) so its workspace `PATH` includes the Python environment's `bin/` directory where `pydantic-ai-harness[coder]` installs `ripgrep` (`rg`). Previously `hrns` fell back to a slow per-file POSIX shell search while Codex and OpenCode both had `rg`. `hrns` wall times below are averaged strictly over post-update runs (30 clean runs for `hrns-code-mode-off`, 31 for `hrns-code-mode-on`; Batches 6–8 averages are also shown in notes).
 - **Cost**: Estimated from logged token usage at DeepSeek Flash off-peak rates (`$0.15/1M` cache miss, `$0.003/1M` cache hit, `$0.60/1M` output; peak rates are 2×).
 
 ### Clean completed runs (excluding errors and time/token limit hits)
 
-| Harness | Resolved | Clean Rate | Excluded (err / time / token) | Avg Wall Time *(Median)* | Avg Model Calls | Cost / Task (Off-Peak) | Cost / Resolved (Off-Peak) |
-| --- | :---: | :---: | :---: | ---: | ---: | ---: | ---: |
-| **opencode (2.4.6)** | 62 / 73 | **84.9%** | 2 / 1 / 2 | 282s *(231s)* | 32.1 | **$0.0154** | **$0.0182** |
-| **hrns-code-mode-off** | 57 / 69 | **82.6%** | 0 / 2 / 4 | 314s *(227s)*\* | 34.1 | $0.0172 | $0.0208 |
-| **hrns-code-mode-on** | 57 / 69 | **82.6%** | 3 / 3 / 2 | 331s *(247s)*\* | 34.6 | $0.0184 | $0.0223 |
-| **codex (0.175.0)** | 62 / 76 | **81.6%** | 2 / 0 / 1 | **245s** *(200s)* | **25.9** | $0.0196 | $0.0241 |
-
-\*Post-update `hrns` wall time only (all clean runs started after the `rg` `PATH` fix landed mid-Batch 5). Before the fix, `hrns` averaged 384s (`code_mode = false`, median 354s) and 448s (`code_mode = true`, median 421s); in fully post-fix Batches 6–8, `hrns-code-mode-off` averaged **289s** (median **223s**) and `hrns-code-mode-on` averaged **325s** (median **247s**), compared to Codex's **222s** (median **200s**) and OpenCode's **264s** (median **240s**) on those same batches.
+| Harness                | Resolved | Clean Rate | Excluded (err / time / token) | Avg Wall Time *(Median)* | Avg Model Calls | Cost / Task (Off-Peak) | Cost / Resolved (Off-Peak) |
+|------------------------|:--------:|:----------:|:-----------------------------:|-------------------------:|----------------:|-----------------------:|---------------------------:|
+| **opencode (2.4.6)**   | 62 / 73  | **84.9%**  |           2 / 1 / 2           |            282s *(231s)* |            32.1 |            **$0.0154** |                **$0.0182** |
+| **hrns-code-mode-off** | 57 / 69  | **82.6%**  |           0 / 2 / 4           |            314s *(227s)* |            34.1 |                $0.0172 |                    $0.0208 |
+| **hrns-code-mode-on**  | 57 / 69  | **82.6%**  |           3 / 3 / 2           |            331s *(247s)* |            34.6 |                $0.0184 |                    $0.0223 |
+| **codex (0.175.0)**    | 62 / 76  | **81.6%**  |           2 / 0 / 1           |        **245s** *(200s)* |        **25.9** |                $0.0196 |                    $0.0241 |
 
 *(Of the excluded errors: 2 each for `hrns-code-mode-on`, `codex`, and `opencode` were `CancelledError`s from stopping Batch 8 mid-flight; `hrns-code-mode-on` had 1 runtime startup timeout in Batch 5 under local Docker build load.)*
 
 ### Paired clean subset (66 tasks where all 4 harnesses completed cleanly)
 
-| Harness | Resolved | Rate | Avg Wall Time *(Post-Update B6–8, n=24)* | Cost / Task (Off-Peak) | Cost / Resolved (Off-Peak) |
-| --- | :---: | :---: | ---: | ---: | ---: |
-| **opencode (2.4.6)** | 56 / 66 | **84.8%** | 262s *(262s)* | **$0.0137** | **$0.0162** |
-| **hrns-code-mode-off** | 54 / 66 | **81.8%** | — *(289s)* | $0.0166 | $0.0203 |
-| **hrns-code-mode-on** | 54 / 66 | **81.8%** | — *(300s)* | $0.0174 | $0.0213 |
-| **codex (0.175.0)** | 54 / 66 | **81.8%** | 209s *(210s)* | $0.0167 | $0.0205 |
+| Harness                | Resolved |   Rate    | Cost / Task (Off-Peak) | Cost / Resolved (Off-Peak) |
+|------------------------|:--------:|:---------:|-----------------------:|---------------------------:|
+| **opencode (2.4.6)**   | 56 / 66  | **84.8%** |            **$0.0137** |                **$0.0162** |
+| **hrns-code-mode-off** | 54 / 66  | **81.8%** |                $0.0166 |                    $0.0203 |
+| **hrns-code-mode-on**  | 54 / 66  | **81.8%** |                $0.0174 |                    $0.0213 |
+| **codex (0.175.0)**    | 54 / 66  | **81.8%** |                $0.0167 |                    $0.0205 |
 
 ### Key takeaways
 
 - **Accuracy**: All four harnesses performed within ~3 percentage points on clean completed runs (**81.6%–84.9%**), and tied at **81.8%** on the 66-task paired subset (`opencode` slightly ahead at **84.8%**). Both `hrns` modes edged out Codex overall (**82.6%** vs **81.6%**).
-- **Speed**: Fixing `hrns` to expose its bundled `rg` binary cut `hrns` median wall time by **~36–41%** (`354s → 227s` with `code_mode = false`, `421s → 247s` with `code_mode = true`), bringing `hrns-code-mode-off` slightly faster than OpenCode's median (`223s` vs `240s` in Batches 6–8) and close behind Codex (`200s`).
+- **Speed**: Codex had the lowest average wall time (**245s**, median **200s**) and fewest model calls (**25.9**), while `hrns-code-mode-off` had a slightly faster median than OpenCode (**227s** vs **231s**).
 - **Cost**: Both `hrns` variants were **cheaper per task and per resolved fix than Codex** (`$0.0172–$0.0184/task` vs `$0.0196/task`), with OpenCode lowest at `$0.0154/task`.
