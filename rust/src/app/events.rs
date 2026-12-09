@@ -157,18 +157,30 @@ impl App {
                 };
                 match result {
                     Ok(options) => {
-                        if let Some(enabled) = requested
-                            && crate::options::code_mode(&options) == Some(enabled)
-                        {
-                            self.remember_code_mode(enabled);
+                        let confirmed = requested
+                            .filter(|req| crate::options::code_mode(&options) == Some(req.enabled));
+                        let saving_default = confirmed.is_some_and(|req| req.save);
+                        if let Some(req) = confirmed {
+                            if req.save {
+                                #[cfg(not(target_family = "wasm"))]
+                                self.save_code_mode_default(req.enabled, true);
+                            } else if let Some(session) = &self.session {
+                                self.session_code_mode_override.insert(session.clone());
+                            }
                         }
                         self.event(Event::Options(options));
                         if is_code_mode && self.pending_code_modes.is_empty() {
-                            self.command_status =
-                                crate::options::code_mode(&self.options).map(|enabled| {
-                                    let mode = if enabled { "on" } else { "off" };
-                                    format!("Code Mode {mode} · applies next turn")
-                                });
+                            if saving_default {
+                                self.command_status = Some("Saving Code Mode default…".into());
+                            } else {
+                                self.command_status =
+                                    crate::options::code_mode(&self.options).map(|enabled| {
+                                        let mode = if enabled { "on" } else { "off" };
+                                        format!(
+                                            "Code Mode {mode} · this session · applies next turn"
+                                        )
+                                    });
+                            }
                         }
                     }
                     Err(error) => {
@@ -373,6 +385,13 @@ impl App {
                     .and_then(|previous| self.session_details.get(previous).copied())
                 {
                     self.session_details.insert(session.clone(), show);
+                }
+                if self
+                    .session
+                    .as_deref()
+                    .is_some_and(|previous| self.session_code_mode_override.contains(previous))
+                {
+                    self.session_code_mode_override.insert(session.clone());
                 }
                 self.session = Some(session.clone());
                 self.execution = None;
@@ -586,6 +605,7 @@ impl App {
                 self.approval_scope = None;
                 self.session_inputs.clear();
                 self.session_details.clear();
+                self.session_code_mode_override.clear();
                 self.auth_methods.clear();
                 if !self
                     .interrupt_api_key_login("API-key sign-in ended when the connection closed.")
@@ -691,6 +711,51 @@ impl App {
             }
             #[cfg(not(target_family = "wasm"))]
             Event::McpTools { name, result } => self.mcp_tools_result(&name, result),
+            #[cfg(not(target_family = "wasm"))]
+            Event::CodeModeDefaultLoaded(default) => {
+                self.code_mode_default = default;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Event::CodeModeDefaultSaved {
+                enabled,
+                applies_next_turn,
+                result,
+            } => {
+                self.saving_code_mode_defaults = self.saving_code_mode_defaults.saturating_sub(1);
+                let mode = if enabled { "on" } else { "off" };
+                match result {
+                    Ok(()) => {
+                        self.code_mode_default = Some(enabled);
+                        if let Some(session) = &self.session {
+                            self.session_code_mode_override.remove(session);
+                        }
+                        if self.saving_code_mode_defaults == 0 && self.pending_code_modes.is_empty()
+                        {
+                            self.command_status = Some(if applies_next_turn {
+                                format!("Code Mode {mode} · saved default · applies next turn")
+                            } else {
+                                format!("Code Mode {mode} · saved default")
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        if self.saving_code_mode_defaults == 0 && self.pending_code_modes.is_empty()
+                        {
+                            self.command_status = if applies_next_turn {
+                                Some(format!(
+                                    "Code Mode {mode} · this session · applies next turn"
+                                ))
+                            } else {
+                                None
+                            };
+                        }
+                        self.transcript.push(
+                            Role::Warning,
+                            format!("Could not save the Code Mode default ({error})"),
+                        );
+                    }
+                }
+            }
             Event::Permission(request) => self.request_permission(request),
             Event::Elicitation {
                 session_id,

@@ -79,12 +79,19 @@ pub enum LocalEffect {
     Switch(SessionTarget),
     Connect(ConnectTarget),
     SavePreferences(Preferences),
+    #[cfg(not(target_family = "wasm"))]
+    SaveCodeModeDefault {
+        enabled: bool,
+        applies_next_turn: bool,
+    },
 }
 
 #[derive(Clone)]
 pub struct Startup {
     pub client_io: ClientIoMode,
     pub theme: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
+    pub code_mode_default: Option<bool>,
 }
 
 impl Default for Startup {
@@ -92,6 +99,8 @@ impl Default for Startup {
         Self {
             client_io: ClientIoMode::Off,
             theme: None,
+            #[cfg(not(target_family = "wasm"))]
+            code_mode_default: None,
         }
     }
 }
@@ -294,10 +303,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/login", "Authenticate with the agent or a provider"),
     ("/provider", "Add, edit or remove a provider"),
     ("/permissions", "Show or set the approval mode"),
-    (
-        "/code-mode",
-        "Toggle Code Mode and save the connection default",
-    ),
+    ("/code-mode", "Configure Code Mode for this or all sessions"),
     ("/yolo", "Auto-approve tools and collapse agent actions"),
     ("/details", "Show or collapse agent actions"),
     ("/settings", "Show or set terminal settings"),
@@ -331,6 +337,19 @@ const DETAILS_CHOICES: [(&str, &str); 4] = [
     ("always-on", "Always on"),
     ("always-off", "Always off"),
 ];
+
+const CODE_MODE_CHOICES: [(&str, &str); 4] = [
+    ("on", "On for this session"),
+    ("off", "Off for this session"),
+    ("always-on", "Always on"),
+    ("always-off", "Always off"),
+];
+
+#[derive(Clone, Copy)]
+struct PendingCodeMode {
+    enabled: bool,
+    save: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 struct AgentFeatures {
@@ -447,7 +466,12 @@ pub struct App {
     providers: Option<providers::Dialog>,
     selected_provider: Option<providers::Selected>,
     model_change_pending: bool,
-    pending_code_modes: VecDeque<bool>,
+    pending_code_modes: VecDeque<PendingCodeMode>,
+    #[cfg(not(target_family = "wasm"))]
+    saving_code_mode_defaults: usize,
+    #[cfg(not(target_family = "wasm"))]
+    code_mode_default: Option<bool>,
+    session_code_mode_override: HashSet<String>,
     open_agents_after_delete: Option<String>,
     picker: Option<picker::Picker>,
     btw: Option<btw::BtwModal>,
@@ -536,6 +560,11 @@ impl App {
             selected_provider: None,
             model_change_pending: false,
             pending_code_modes: VecDeque::new(),
+            #[cfg(not(target_family = "wasm"))]
+            saving_code_mode_defaults: 0,
+            #[cfg(not(target_family = "wasm"))]
+            code_mode_default: startup.code_mode_default,
+            session_code_mode_override: HashSet::new(),
             open_agents_after_delete: None,
             picker: None,
             btw: None,

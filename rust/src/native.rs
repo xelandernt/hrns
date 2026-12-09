@@ -75,7 +75,7 @@ struct Options {
     target: Target,
     client_io: ClientIoMode,
     theme: Option<String>,
-    mcp_config: Option<PathBuf>,
+    config_path: Option<PathBuf>,
     model_options_profile: Option<ModelOptionsProfile>,
 }
 
@@ -87,7 +87,7 @@ impl Options {
         let mut session = None;
         let mut client_io = None;
         let mut theme = None;
-        let mut mcp_config = None;
+        let mut config_path = None;
         let mut model_options_profile = None;
         while let Some(arg) = argv.next() {
             match arg.as_str() {
@@ -100,8 +100,8 @@ impl Options {
                 "--theme" if theme.is_none() => {
                     theme = Some(argv.next().ok_or("--theme requires a name")?);
                 }
-                "--mcp-config" if mcp_config.is_none() => {
-                    mcp_config = Some(PathBuf::from(
+                "--mcp-config" if config_path.is_none() => {
+                    config_path = Some(PathBuf::from(
                         argv.next().ok_or("--mcp-config requires a path")?,
                     ));
                 }
@@ -157,7 +157,7 @@ impl Options {
             Target::Remote(_) => ClientIoMode::Off,
             _ => ClientIoMode::All,
         });
-        let mcp_config = mcp_config
+        let config_path = config_path
             .or_else(|| env::var_os("HRNS_CONFIG_FILE").map(PathBuf::from))
             .map(std::path::absolute)
             .transpose()
@@ -167,7 +167,7 @@ impl Options {
             target,
             client_io,
             theme,
-            mcp_config,
+            config_path,
             model_options_profile,
         }))
     }
@@ -210,19 +210,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (requests_tx, requests_rx) = mpsc::unbounded();
     let destination = options.label();
     let startup_transport = options.target.clone();
+    let config_path = options.config_path.clone();
     let startup = Startup {
         client_io: options.client_io,
         theme: options.theme.clone(),
+        code_mode_default: crate::config_file::code_mode_default(config_path.as_deref())
+            .ok()
+            .flatten(),
     };
     let services = Services {
         client_io: options.client_io,
-        mcp_config: options.mcp_config.clone(),
+        config_path: options.config_path.clone(),
         model_options_profile: options.model_options_profile.clone(),
         ..Services::default()
     };
     let (shutdown, stop_rx) = mpsc::unbounded();
     let mut terminal = ratatui::try_init()?;
-    let mut active_transport = startup_transport.clone();
+    let mut effects = LocalEffectContext {
+        events: local_events,
+        requests: requests_tx,
+        startup: startup_transport,
+        active_transport: options.target.clone(),
+        config_path,
+    };
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -275,15 +285,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 next_refresh = Instant::now() + Duration::from_secs(2);
             }
             while let Some(effect) = app.take_local_effect() {
-                local_effect(
-                    effect,
-                    &mut app,
-                    &local_events,
-                    &requests_tx,
-                    &startup_transport,
-                    &mut active_transport,
-                    &mut terminal,
-                );
+                local_effect(effect, &mut app, &mut effects, &mut terminal);
                 dirty = true;
             }
             let animation_tick = started.elapsed().as_millis() / ACTION_FRAME_MILLIS;
@@ -315,15 +317,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(key) = translate(key) {
                         app.key(key);
                         while let Some(effect) = app.take_local_effect() {
-                            local_effect(
-                                effect,
-                                &mut app,
-                                &local_events,
-                                &requests_tx,
-                                &startup_transport,
-                                &mut active_transport,
-                                &mut terminal,
-                            );
+                            local_effect(effect, &mut app, &mut effects, &mut terminal);
                         }
                         dirty = true;
                     }
@@ -371,20 +365,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+struct LocalEffectContext {
+    events: Events,
+    requests: mpsc::UnboundedSender<Connection>,
+    startup: Target,
+    active_transport: Target,
+    config_path: Option<PathBuf>,
+}
+
 fn local_effect(
     effect: LocalEffect,
     app: &mut App,
-    events: &Events,
-    requests: &mpsc::UnboundedSender<Connection>,
-    startup: &Target,
-    active_transport: &mut Target,
+    ctx: &mut LocalEffectContext,
     terminal: &mut ratatui::DefaultTerminal,
 ) {
     match effect {
         LocalEffect::Reconnect => {
-            let _ = requests.unbounded_send(Connection::Reconnect);
+            let _ = ctx.requests.unbounded_send(Connection::Reconnect);
         }
-        LocalEffect::Connect(target) => match connection_target(startup, &target) {
+        LocalEffect::Connect(target) => match connection_target(&ctx.startup, &target) {
             Ok((transport, cwd, _)) => {
                 if matches!(transport, Target::Stdio { .. })
                     && let Err(error) = env::set_current_dir(cwd)
@@ -394,15 +393,32 @@ fn local_effect(
                     )));
                     return;
                 }
-                *active_transport = transport;
-                let _ = requests.unbounded_send(Connection::Connect(target));
+                ctx.active_transport = transport;
+                let _ = ctx.requests.unbounded_send(Connection::Connect(target));
             }
             Err(error) => app.event(Event::Error(error)),
         },
         LocalEffect::Switch(target) => {
-            let _ = requests.unbounded_send(Connection::Switch(target));
+            let _ = ctx.requests.unbounded_send(Connection::Switch(target));
         }
         LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
+        LocalEffect::SaveCodeModeDefault {
+            enabled,
+            applies_next_turn,
+        } => {
+            let config_path = ctx.config_path.clone();
+            let events = ctx.events.clone();
+            std::thread::spawn(move || {
+                let result =
+                    crate::config_file::save_code_mode_default(config_path.as_deref(), enabled)
+                        .map_err(|error| error.to_string());
+                let _ = events.unbounded_send(Event::CodeModeDefaultSaved {
+                    enabled,
+                    applies_next_turn,
+                    result,
+                });
+            });
+        }
         LocalEffect::Copy { text, target } => {
             app.copy_finished(
                 target,
@@ -421,10 +437,10 @@ fn local_effect(
             }
         }
         LocalEffect::TerminalAuth { request, respond } => {
-            let outcome = run_terminal_auth(active_transport, &request, terminal);
+            let outcome = run_terminal_auth(&ctx.active_transport, &request, terminal);
             if outcome.is_ok() {
                 app.event(Event::Connecting);
-                let _ = requests.unbounded_send(Connection::Reconnect);
+                let _ = ctx.requests.unbounded_send(Connection::Reconnect);
             }
             if let Some(sender) = respond {
                 let _ = sender.send(acp::AuthChoice::TerminalFinished(outcome.clone()));
@@ -440,7 +456,7 @@ fn local_effect(
             content,
         } => {
             let (base, explicit_file) = prepare_export_base(app, path.as_deref(), &default_name);
-            let events = events.clone();
+            let events = ctx.events.clone();
             std::thread::spawn(move || {
                 let event = match write_export_file(base, &default_name, explicit_file, &content) {
                     Ok(written) => {
@@ -458,7 +474,7 @@ fn local_effect(
         }
         LocalEffect::Attach(path) => {
             app.event(Event::LoadingAttachment);
-            let events = events.clone();
+            let events = ctx.events.clone();
             let path = app.local_attachment_path(expand_home(&path));
             std::thread::spawn(move || {
                 let attachment = attachments::read_native(&path.to_string_lossy())

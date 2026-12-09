@@ -292,43 +292,13 @@ impl App {
                         .push(Role::Warning, "Use /permissions ask · reads · all".into()),
                 }
             }
-            "/code-mode" | "/code-mode on" | "/code-mode off" => {
+            "/code-mode" => {
                 finish_draft(self);
-                let Some(current) = options::code_mode(&self.options) else {
-                    self.transcript.push(
-                        Role::Warning,
-                        "The agent did not advertise Code Mode".into(),
-                    );
-                    return QueuedCommandOutcome::Executed;
-                };
-                let pending = self.pending_code_modes.back().copied();
-                let effective = pending.unwrap_or(current);
-                let enabled = match invocation.as_ref() {
-                    "/code-mode on" => true,
-                    "/code-mode off" => false,
-                    _ => !effective,
-                };
-                if effective == enabled {
-                    if pending.is_none() {
-                        self.remember_code_mode(enabled);
-                        self.command_status = Some(format!("Code Mode {}", on_off(current)));
-                    } else {
-                        self.command_status = Some("Changing Code Mode…".into());
-                    }
-                } else if self.set_config_by_id(
-                    &SessionConfigId::new(options::CODE_MODE_CONFIG_ID),
-                    on_off(enabled),
-                ) {
-                    self.pending_code_modes.push_back(enabled);
-                    self.command_status = Some("Changing Code Mode…".into());
-                }
+                self.show_code_mode_picker();
             }
             text if text.starts_with("/code-mode ") => {
                 finish_draft(self);
-                self.transcript.push(
-                    Role::Warning,
-                    "Use /code-mode, /code-mode on, or /code-mode off".into(),
-                );
+                self.apply_code_mode(text["/code-mode ".len()..].trim());
             }
             "/theme" => {
                 finish_draft(self);
@@ -598,6 +568,63 @@ impl App {
             Role::Command("/provider".into()),
             "/provider add <name> <type> [url|-] [model,model]".into(),
         );
+    }
+
+    pub(super) fn apply_code_mode(&mut self, choice: &str) {
+        let (enabled, save) = match choice {
+            "on" => (true, false),
+            "off" => (false, false),
+            #[cfg(not(target_family = "wasm"))]
+            "always-on" => (true, true),
+            #[cfg(not(target_family = "wasm"))]
+            "always-off" => (false, true),
+            _ => {
+                #[cfg(not(target_family = "wasm"))]
+                let usage = "Use /code-mode on · off · always-on · always-off";
+                #[cfg(target_family = "wasm")]
+                let usage = "Use /code-mode on · off";
+                self.transcript.push(Role::Warning, usage.into());
+                return;
+            }
+        };
+        let Some(current) = options::code_mode(&self.options) else {
+            self.transcript.push(
+                Role::Warning,
+                "The agent did not advertise Code Mode".into(),
+            );
+            return;
+        };
+        let pending = self.pending_code_modes.back().copied();
+        let effective = pending.map_or(current, |req| req.enabled);
+        if effective == enabled {
+            if pending.is_none() {
+                if save {
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        self.save_code_mode_default(enabled, false);
+                        self.command_status = Some("Saving Code Mode default…".into());
+                    }
+                } else {
+                    if let Some(session) = &self.session {
+                        self.session_code_mode_override.insert(session.clone());
+                    }
+                    self.command_status =
+                        Some(format!("Code Mode {} · this session", on_off(current)));
+                }
+            } else {
+                if let Some(last) = self.pending_code_modes.back_mut() {
+                    last.save = save;
+                }
+                self.command_status = Some("Changing Code Mode…".into());
+            }
+        } else if self.set_config_by_id(
+            &SessionConfigId::new(options::CODE_MODE_CONFIG_ID),
+            on_off(enabled),
+        ) {
+            self.pending_code_modes
+                .push_back(super::PendingCodeMode { enabled, save });
+            self.command_status = Some("Changing Code Mode…".into());
+        }
     }
 
     pub(super) fn apply_details(&mut self, choice: &str) {

@@ -4,7 +4,7 @@ use agent_client_protocol::v1::schema::{
 };
 
 use super::{Picker, Row, Source};
-use crate::app::{App, DETAILS_CHOICES};
+use crate::app::{App, CODE_MODE_CHOICES, DETAILS_CHOICES};
 use crate::preferences::ApprovalMode;
 use crate::{options, theme, transcript::Role};
 
@@ -197,6 +197,49 @@ impl App {
                 detail: String::new(),
                 active: self.theme == name,
                 session: None,
+            })
+            .collect()
+    }
+
+    pub(super) fn code_mode_picker_rows(&self) -> Vec<Row> {
+        let Some(current) = options::code_mode(&self.options) else {
+            return Vec::new();
+        };
+        let effective = self
+            .pending_code_modes
+            .back()
+            .map_or(current, |req| req.enabled);
+        let session_override = self
+            .session
+            .as_deref()
+            .is_some_and(|id| self.session_code_mode_override.contains(id));
+        #[cfg(not(target_family = "wasm"))]
+        let saved_default = self.code_mode_default;
+        #[cfg(target_family = "wasm")]
+        let saved_default: Option<bool> = None;
+        let matches_saved = !session_override && saved_default == Some(effective);
+        CODE_MODE_CHOICES
+            .into_iter()
+            .filter(|(value, _)| cfg!(not(target_family = "wasm")) || !value.starts_with("always-"))
+            .map(|(value, label)| {
+                let active = match value {
+                    "on" => !matches_saved && effective,
+                    "off" => !matches_saved && !effective,
+                    "always-on" => matches_saved && effective,
+                    "always-off" => matches_saved && !effective,
+                    _ => false,
+                };
+                let detail = match value {
+                    "always-on" | "always-off" => "Saved in config.toml for new sessions",
+                    _ => "Applies next turn",
+                };
+                Row {
+                    value: value.into(),
+                    label: label.into(),
+                    detail: detail.into(),
+                    active,
+                    session: None,
+                }
             })
             .collect()
     }

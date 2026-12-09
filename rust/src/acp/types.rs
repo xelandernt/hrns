@@ -100,7 +100,7 @@ impl ClientIoMode {
 pub struct Services {
     pub client_io: ClientIoMode,
     pub approval_scope: String,
-    pub mcp_config: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
     pub remote: bool,
     pub local_provider_management: bool,
     pub managed_sessions: bool,
@@ -571,6 +571,14 @@ pub enum Event {
     McpTools {
         name: String,
         result: Result<Vec<String>, String>,
+    },
+    #[cfg(not(target_family = "wasm"))]
+    CodeModeDefaultLoaded(Option<bool>),
+    #[cfg(not(target_family = "wasm"))]
+    CodeModeDefaultSaved {
+        enabled: bool,
+        applies_next_turn: bool,
+        result: Result<(), String>,
     },
 }
 

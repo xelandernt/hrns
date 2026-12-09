@@ -34,7 +34,7 @@ Highest first:
 provider = "deepseek"
 model = "deepseek-flash"
 
-# Server default for new sessions. /code-mode saves a device-local default for the connection.
+# Default for new sessions. Updated by /code-mode always-on and /code-mode always-off.
 code_mode = false
 
 # SQLite session store for the built-in agent (default: local-sessions.db in platform data dir).

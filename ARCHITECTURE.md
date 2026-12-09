@@ -623,10 +623,14 @@ forked session takes the saved value, and each turn captures it once for the
 main agent and its delegates. An embedding can opt into this setting with
 `AcpSessionConfig.code_mode_default`.
 
-The TUI saves the confirmed `/code-mode` selection per connection on the device.
-It applies that preference to newly created sessions through the advertised ACP
-option before the session is ready for prompts. Loaded and forked sessions use
-their stored values. The status bar shows the session's confirmed Code Mode state.
+In the TUI, `/code-mode` opens a picker (or accepts `on`, `off`, `always-on`, or
+`always-off`). `on` and `off` change only the current session for the next turn;
+`always-on` and `always-off` also persist top-level `code_mode = true|false` in
+`config.toml` (native TUI only). On new sessions, the native TUI reads `code_mode`
+from `config.toml` when present and applies it through the advertised ACP option
+before the session is ready for prompts; when unset in `config.toml`, the agent's
+own default stands. Loaded and forked sessions use their stored values. The status
+bar shows the session's confirmed Code Mode state.
 
 The Pydantic AI Harness `CodeMode` capability exposes task tools through `run_code`,
 including file reads and edits, shell commands, MCP tools, planning, and delegation.

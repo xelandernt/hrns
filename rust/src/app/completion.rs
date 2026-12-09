@@ -5,7 +5,9 @@ use crate::skills::Skill;
 use crate::subagents::SubAgent;
 use crate::theme;
 
-use super::{App, COMMANDS, Completion, DETAILS_CHOICES, Suggestion, SuggestionKind};
+use super::{
+    App, CODE_MODE_CHOICES, COMMANDS, Completion, DETAILS_CHOICES, Suggestion, SuggestionKind,
+};
 
 impl App {
     pub(super) fn refresh_completion(&mut self) {
@@ -54,16 +56,13 @@ impl App {
         let (command, rest) = input.split_once(' ')?;
         let prefix = rest.trim_start().to_ascii_lowercase();
         let choices: Vec<(String, String)> = match command {
-            "/code-mode" if crate::options::code_mode(&self.options).is_some() => vec![
-                (
-                    "on".into(),
-                    "Enable Code Mode for this and new sessions".into(),
-                ),
-                (
-                    "off".into(),
-                    "Disable Code Mode for this and new sessions".into(),
-                ),
-            ],
+            "/code-mode" if crate::options::code_mode(&self.options).is_some() => CODE_MODE_CHOICES
+                .into_iter()
+                .filter(|(value, _)| {
+                    cfg!(not(target_family = "wasm")) || !value.starts_with("always-")
+                })
+                .map(|(value, label)| (value.into(), label.into()))
+                .collect(),
             "/theme" => theme::NAMES
                 .iter()
                 .map(|name| (name.to_string(), "Terminal theme".into()))

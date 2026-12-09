@@ -68,35 +68,6 @@ impl ApprovalKey {
     }
 }
 
-pub fn code_mode_default(scope: &str) -> Option<bool> {
-    match read_code_mode(scope).as_deref() {
-        Some("on") => Some(true),
-        Some("off") => Some(false),
-        _ => None,
-    }
-}
-
-fn code_mode_key(scope: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(scope.as_bytes()))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn code_mode_path(scope: &str) -> std::path::PathBuf {
-    let mut directory = path().into_os_string();
-    directory.push(".code-mode");
-    std::path::PathBuf::from(directory).join(code_mode_key(scope))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn read_code_mode(scope: &str) -> Option<String> {
-    std::fs::read_to_string(code_mode_path(scope)).ok()
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub fn save_code_mode_default(scope: &str, enabled: bool) -> Result<(), String> {
-    write_device_setting(&code_mode_path(scope), if enabled { "on" } else { "off" })
-}
-
 #[cfg(not(target_family = "wasm"))]
 fn write_device_setting(path: &std::path::Path, value: &str) -> Result<(), String> {
     use std::io::Write;
@@ -108,30 +79,6 @@ fn write_device_setting(path: &std::path::Path, value: &str) -> Result<(), Strin
         .map_err(|error| error.to_string())?;
     file.persist(path).map_err(|error| error.to_string())?;
     Ok(())
-}
-
-#[cfg(target_family = "wasm")]
-fn code_mode_storage_key(scope: &str) -> String {
-    format!("hrns.tui.code-mode.v1.{}", code_mode_key(scope))
-}
-
-#[cfg(target_family = "wasm")]
-fn read_code_mode(scope: &str) -> Option<String> {
-    storage()?
-        .get_item(&code_mode_storage_key(scope))
-        .ok()
-        .flatten()
-}
-
-#[cfg(target_family = "wasm")]
-pub fn save_code_mode_default(scope: &str, enabled: bool) -> Result<(), String> {
-    storage()
-        .ok_or("Browser storage unavailable")?
-        .set_item(
-            &code_mode_storage_key(scope),
-            if enabled { "on" } else { "off" },
-        )
-        .map_err(|_| "Browser storage rejected the Code Mode default".into())
 }
 
 impl ApprovalMode {

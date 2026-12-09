@@ -21,9 +21,12 @@ use agent_client_protocol::v1::schema::{
     ElicitationFormCapabilities, ElicitationUrlCapabilities, FileSystemCapabilities,
     ForkSessionRequest, ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
     LoadSessionRequest, McpServer, NewSessionRequest, NoticeCapabilities, PlanCapabilities,
-    PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionValue, SessionConfigOptionsCapabilities,
-    SessionCursorsCapabilities, SessionId, SetSessionConfigOptionRequest, SubagentCapabilities,
+    PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption,
+    SessionConfigOptionsCapabilities, SessionCursorsCapabilities, SessionId, SubagentCapabilities,
+};
+#[cfg(not(target_family = "wasm"))]
+use agent_client_protocol::v1::schema::{
+    SessionConfigId, SessionConfigOptionValue, SetSessionConfigOptionRequest,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
@@ -535,7 +538,7 @@ async fn run_connection(
     #[cfg(not(target_family = "wasm"))]
     let mcp_servers = provider
         .prepare(
-            services.mcp_config.as_deref(),
+            services.config_path.as_deref(),
             &events,
             caps.mcp_capabilities.acp,
         )
@@ -583,33 +586,59 @@ async fn run_connection(
         options
     };
 
-    let options = if !loaded
-        && let Some(enabled) = crate::preferences::code_mode_default(&services.approval_scope)
-        && let Some(current) = crate::options::code_mode(&options)
-        && current != enabled
-    {
-        let request = SetSessionConfigOptionRequest::new(
-            session.session_id().clone(),
-            SessionConfigId::new(crate::options::CODE_MODE_CONFIG_ID),
-            SessionConfigOptionValue::value_id(if enabled { "on" } else { "off" }),
-        );
-        match session
-            .connection()
-            .send_request(request)
-            .block_task()
-            .await
-        {
-            Ok(response) => response.config_options,
+    #[cfg(not(target_family = "wasm"))]
+    let options = {
+        let config_path = services.config_path.clone();
+        let configured_code_mode = tokio::task::spawn_blocking(move || {
+            crate::config_file::code_mode_default(config_path.as_deref())
+        })
+        .await;
+        let configured_code_mode = match configured_code_mode {
+            Ok(Ok(value)) => {
+                let _ = events.unbounded_send(Event::CodeModeDefaultLoaded(value));
+                value
+            }
+            Ok(Err(error)) => {
+                let _ = events.unbounded_send(Event::Warning(format!(
+                    "Could not read the saved Code Mode default: {error}"
+                )));
+                None
+            }
             Err(error) => {
                 let _ = events.unbounded_send(Event::Warning(format!(
-                    "Could not apply the saved Code Mode default: {}",
-                    request_error(&error)
+                    "Could not read the saved Code Mode default: {error}"
                 )));
-                options
+                None
             }
+        };
+        if !loaded
+            && let Some(enabled) = configured_code_mode
+            && let Some(current) = crate::options::code_mode(&options)
+            && current != enabled
+        {
+            let request = SetSessionConfigOptionRequest::new(
+                session.session_id().clone(),
+                SessionConfigId::new(crate::options::CODE_MODE_CONFIG_ID),
+                SessionConfigOptionValue::value_id(if enabled { "on" } else { "off" }),
+            );
+            match session
+                .connection()
+                .send_request(request)
+                .block_task()
+                .await
+            {
+                Ok(response) => response.config_options,
+                Err(error) => {
+                    let _ = events.unbounded_send(Event::Warning(format!(
+                        "Could not apply the saved Code Mode default: {}",
+                        request_error(&error)
+                    )));
+                    options
+                }
+            }
+        } else {
+            options
         }
-    } else {
-        options
     };
 
     emit_ready(
