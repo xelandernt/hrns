@@ -28,6 +28,7 @@ from ..providers import ProviderDisabled
 from . import updates
 from .content import PromptContentBlock
 from .runtime_types import (
+    _CODE_MODE_CONFIG_ID,
     _MODEL_CONFIG_ID,
     _PERMISSIONS_CONFIG_ID,
     _SKILL_TOOL_PREFIX,
@@ -313,6 +314,20 @@ class SessionConfigController(Generic[AgentDepsT, OutputDataT]):
         permissions = self._permissions_option(state)
         if permissions is not None:
             options.append(permissions)
+        if state.config.code_mode_default is not None:
+            options.append(
+                schema.SessionConfigOptionSelect(
+                    id=_CODE_MODE_CONFIG_ID,
+                    name="Code Mode",
+                    description="Call eligible tools from Python. Changes apply to the next turn.",
+                    category="mode",
+                    current_value="on" if state.code_mode else "off",
+                    options=[
+                        schema.SessionConfigSelectOption(value="off", name="Off"),
+                        schema.SessionConfigSelectOption(value="on", name="On"),
+                    ],
+                )
+            )
         return options or None
 
     def _setting_options(
@@ -514,6 +529,10 @@ class SessionConfigController(Generic[AgentDepsT, OutputDataT]):
                     f"Permissions {value!r} is unsupported. Choose {choices}.",
                 )
             state.permission_mode = matched
+        elif config_id == _CODE_MODE_CONFIG_ID:
+            if state.config.code_mode_default is None or value not in {"on", "off"}:
+                raise acp.RequestError.invalid_params({"config_id": config_id, "value": value})
+            state.code_mode = value == "on"
         else:
             option = self._setting_option(state, config_id)
             model = state.model

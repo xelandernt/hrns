@@ -58,12 +58,18 @@ impl App {
             && !self.approvals.is_empty()
             && !consent_active
             && self.elicitations.is_empty();
+        let script_approval = approval_active
+            && self
+                .approvals
+                .front()
+                .is_some_and(|pending| pending.request.script.is_some());
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
         let in_subagent_view = self.child_sessions.active_view_id().is_some();
 
         let [body, status] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
         let docked_sidebar_width = if !in_subagent_view
+            && !script_approval
             && (self.preferences.sidebar || self.plan_panel.open)
             && area.width >= 96
         {
@@ -74,7 +80,8 @@ impl App {
         let [main_area, mut sidebar] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(docked_sidebar_width)])
                 .areas(body);
-        let floating_plan = !in_subagent_view && self.plan_panel.open && sidebar.width == 0;
+        let floating_plan =
+            !in_subagent_view && !script_approval && self.plan_panel.open && sidebar.width == 0;
         if floating_plan {
             let width = if self.preferences.sidebar_width > 0 {
                 self.preferences.sidebar_width(main_area.width)
@@ -114,12 +121,15 @@ impl App {
             .front_mut()
             .filter(|_| approval_active)
             .map_or(0, |pending| {
+                let available = area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS);
+                if script_approval {
+                    // Give script and tool details most of the terminal during review.
+                    return available.saturating_sub(u16::from(available >= 20) * 4);
+                }
                 let width = usize::from(main_inner_width.saturating_sub(4).max(1));
                 let details = pending.preview_lines(width, &palette).len();
                 let options = pending.request.options.len().min(9);
-                (3 + details.min(8) + options).min(usize::from(
-                    area.height.saturating_sub(TRANSCRIPT_AND_STATUS_ROWS),
-                )) as u16
+                (3 + details.min(8) + options).min(usize::from(available)) as u16
             });
         let follow_height = u16::from(!self.transcript.following());
         let question_limit = area
@@ -434,7 +444,7 @@ impl App {
         } else if docked_elicitation && let Some(pending) = self.elicitations.front() {
             question_hint(&pending.state)
         } else if self.approvals.front().is_some() {
-            "PgUp/PgDn approval details"
+            ""
         } else if prompt_active
             && let Some(completion) = self.completion.as_ref().filter(|item| item.file.is_some())
         {

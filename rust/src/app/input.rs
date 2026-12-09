@@ -493,6 +493,8 @@ impl App {
     }
 
     fn approval_key(&mut self, key: Key) {
+        use agent_client_protocol::v1::schema::PermissionOptionKind;
+
         let Some(pending) = self.approvals.front_mut() else {
             return;
         };
@@ -506,12 +508,25 @@ impl App {
                 pending.selected = (pending.selected + 1).min(count.saturating_sub(1));
                 None
             }
-            Key::ScrollUp => {
-                pending.detail_scroll = pending.detail_scroll.saturating_sub(3);
+            Key::Tab | Key::BackTab if pending.request.script.is_some() => {
+                pending.script_focused = !pending.script_focused;
                 None
             }
-            Key::ScrollDown => {
-                pending.detail_scroll = pending.detail_scroll.saturating_add(3);
+            Key::ScrollUp | Key::ScrollDown => {
+                let (scroll, height) = if pending.script_focused {
+                    (
+                        pending.script_scroll.get_or_insert(0),
+                        pending.script_height,
+                    )
+                } else {
+                    (&mut pending.detail_scroll, pending.detail_height)
+                };
+                let step = height.saturating_sub(1).max(1);
+                *scroll = if matches!(key, Key::ScrollUp) {
+                    scroll.saturating_sub(step)
+                } else {
+                    scroll.saturating_add(step)
+                };
                 None
             }
             Key::Enter if pending.selected < count => Some(Some(pending.selected)),
@@ -522,11 +537,18 @@ impl App {
             Key::Escape => Some(None),
             _ => None,
         };
+        if let Some(Some(index)) = answer
+            && pending.detail_height == 0
+            && matches!(
+                pending.request.options[index].kind,
+                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+            )
+        {
+            return;
+        }
         if let Some(answer) = answer
             && let Some(pending) = self.approvals.pop_front()
         {
-            use agent_client_protocol::v1::schema::PermissionOptionKind;
-
             let request = pending.request;
             let decision = answer.and_then(|index| match request.options[index].kind {
                 PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways => {

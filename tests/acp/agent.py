@@ -18,6 +18,7 @@ from hrns.server.acp import (
     acp_mcp_toolsets,
     run_acp_stdio,
 )
+from hrns.server.acp.mcp import _ORIGINAL_TOOL_NAME
 from hrns.server.approvals import require_approval
 from hrns.server.capabilities import AskUser, Compaction, Plan, SubAgents
 from hrns.server.local_sessions import LocalSessionStore
@@ -60,6 +61,14 @@ TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
 async def stream(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
+    echo_name = next(
+        (
+            tool.name
+            for tool in info.function_tools
+            if (tool.metadata or {}).get(_ORIGINAL_TOOL_NAME) == "echo"
+        ),
+        "echo",
+    )
     last = messages[-1]
     if isinstance(last, ModelRequest):
         for part in last.parts:
@@ -71,6 +80,8 @@ async def stream(
                     text = next((item for item in content if isinstance(item, str)), "")
                 if text in TOOL_CALLS:
                     name, args = TOOL_CALLS[text]
+                    if name == "echo":
+                        name = echo_name
                     if any(tool.name == name for tool in info.function_tools):
                         yield {0: DeltaToolCall(name=name, json_args=json.dumps(args))}
                         return
@@ -79,7 +90,7 @@ async def stream(
                     return
             if isinstance(part, ToolReturnPart) and part.tool_name in {
                 "permission_tool",
-                "echo",
+                echo_name,
                 "ask_user_question",
             }:
                 yield str(part.content)

@@ -79,12 +79,19 @@ pub enum LocalEffect {
     Switch(SessionTarget),
     Connect(ConnectTarget),
     SavePreferences(Preferences),
+    #[cfg(not(target_family = "wasm"))]
+    SaveCodeModeDefault {
+        enabled: bool,
+        applies_next_turn: bool,
+    },
 }
 
 #[derive(Clone)]
 pub struct Startup {
     pub client_io: ClientIoMode,
     pub theme: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
+    pub code_mode_default: Option<bool>,
 }
 
 impl Default for Startup {
@@ -92,6 +99,8 @@ impl Default for Startup {
         Self {
             client_io: ClientIoMode::Off,
             theme: None,
+            #[cfg(not(target_family = "wasm"))]
+            code_mode_default: None,
         }
     }
 }
@@ -214,13 +223,19 @@ struct PendingApproval {
     session_label: Option<String>,
     selected: usize,
     detail_scroll: usize,
+    script_scroll: Option<usize>,
+    script_focused: bool,
+    detail_height: usize,
+    script_height: usize,
     preview_cache: Option<ApprovalPreviewCache>,
+    script_cache: Option<ApprovalPreviewCache>,
 }
 
 struct ApprovalPreviewCache {
     width: usize,
     is_light: bool,
     lines: Vec<ratatui::text::Line<'static>>,
+    call_row: usize,
 }
 
 impl PendingApproval {
@@ -240,6 +255,7 @@ impl PendingApproval {
                 width,
                 is_light: palette.is_light,
                 lines,
+                call_row: 0,
             });
         }
         self.preview_cache
@@ -287,6 +303,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/login", "Authenticate with the agent or a provider"),
     ("/provider", "Add, edit or remove a provider"),
     ("/permissions", "Show or set the approval mode"),
+    ("/code-mode", "Configure Code Mode for this or all sessions"),
     ("/yolo", "Auto-approve tools and collapse agent actions"),
     ("/details", "Show or collapse agent actions"),
     ("/settings", "Show or set terminal settings"),
@@ -320,6 +337,19 @@ const DETAILS_CHOICES: [(&str, &str); 4] = [
     ("always-on", "Always on"),
     ("always-off", "Always off"),
 ];
+
+const CODE_MODE_CHOICES: [(&str, &str); 4] = [
+    ("on", "On for this session"),
+    ("off", "Off for this session"),
+    ("always-on", "Always on"),
+    ("always-off", "Always off"),
+];
+
+#[derive(Clone, Copy)]
+struct PendingCodeMode {
+    enabled: bool,
+    save: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 struct AgentFeatures {
@@ -436,6 +466,12 @@ pub struct App {
     providers: Option<providers::Dialog>,
     selected_provider: Option<providers::Selected>,
     model_change_pending: bool,
+    pending_code_modes: VecDeque<PendingCodeMode>,
+    #[cfg(not(target_family = "wasm"))]
+    saving_code_mode_defaults: usize,
+    #[cfg(not(target_family = "wasm"))]
+    code_mode_default: Option<bool>,
+    session_code_mode_override: HashSet<String>,
     open_agents_after_delete: Option<String>,
     picker: Option<picker::Picker>,
     btw: Option<btw::BtwModal>,
@@ -460,11 +496,15 @@ impl App {
         let mut transcript = Transcript::new();
         transcript.show_thoughts(preferences.show_thoughts);
         transcript.show_details(preferences.show_details);
-        let theme = preferences
+        let theme = startup
             .theme
-            .clone()
-            .or(startup.theme)
             .filter(|name| theme::NAMES.contains(&name.as_str()))
+            .or_else(|| {
+                preferences
+                    .theme
+                    .clone()
+                    .filter(|name| theme::NAMES.contains(&name.as_str()))
+            })
             .unwrap_or_else(|| theme::DEFAULT.into());
         Self {
             destination,
@@ -523,6 +563,12 @@ impl App {
             providers: None,
             selected_provider: None,
             model_change_pending: false,
+            pending_code_modes: VecDeque::new(),
+            #[cfg(not(target_family = "wasm"))]
+            saving_code_mode_defaults: 0,
+            #[cfg(not(target_family = "wasm"))]
+            code_mode_default: startup.code_mode_default,
+            session_code_mode_override: HashSet::new(),
             open_agents_after_delete: None,
             picker: None,
             btw: None,

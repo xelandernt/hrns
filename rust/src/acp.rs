@@ -24,6 +24,10 @@ use agent_client_protocol::v1::schema::{
     PromptRequest, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption,
     SessionConfigOptionsCapabilities, SessionCursorsCapabilities, SessionId, SubagentCapabilities,
 };
+#[cfg(not(target_family = "wasm"))]
+use agent_client_protocol::v1::schema::{
+    SessionConfigId, SessionConfigOptionValue, SetSessionConfigOptionRequest,
+};
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{
     Agent, Client, Dispatch, DynamicHandlerGuard, Error, ErrorCode, HandleDispatchFrom, Handled,
@@ -44,12 +48,13 @@ use crate::mcp_types::{AcpMcpRequest, AcpMcpResponse};
 pub use rpc::request_error;
 pub use tools::{ToolDisplay, status_label};
 pub use types::{
-    Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, AuthChoice, ClientIoMode,
-    CompactionEvent, CompactionPhase, ConnectTarget, Connection, CursorAnchorKind, CursorEvent,
-    Event, Events, ExecutionState, ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel,
-    PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent, ProviderEdit, ProviderInfo,
-    Services, SessionActivity, SessionConnection, SessionPage, SessionTarget, SubagentEvent,
-    SubagentPhase, SubagentStreamEvent, TerminalAuthRequest, session_activity,
+    Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, ApprovalScript,
+    AuthChoice, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget, Connection,
+    CursorAnchorKind, CursorEvent, Event, Events, ExecutionState, ExecutionStatus, ModelChange,
+    NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent,
+    ProviderEdit, ProviderInfo, Services, SessionActivity, SessionConnection, SessionPage,
+    SessionTarget, SubagentEvent, SubagentPhase, SubagentStreamEvent, TerminalAuthRequest,
+    session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -488,41 +493,37 @@ async fn run_connection(
     services: Services,
     #[cfg(not(target_family = "wasm"))] provider: crate::mcp::Provider,
 ) -> Result<(), Error> {
-    let initialized = initialize_connection(&connection, &services).await?;
-    let auth_methods = initialized
-        .auth_methods
-        .into_iter()
-        .filter(|method| match method {
-            AuthMethod::Agent(agent)
-                if agent
-                    .meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.contains_key(API_KEY_LOGIN_META)) =>
-            {
-                ApiKeyEndpoint::from_method(agent).is_some_and(|endpoint| {
-                    #[cfg(not(target_family = "wasm"))]
-                    {
-                        services
-                            .api_key_login
-                            .as_ref()
-                            .is_some_and(|login| login.submission_url(&endpoint).is_some())
-                    }
-                    #[cfg(target_family = "wasm")]
-                    {
-                        let _ = endpoint;
-                        false
-                    }
-                })
-            }
-            _ => true,
-        })
-        .collect::<Vec<_>>();
+    let mut initialized = initialize_connection(&connection, &services).await?;
+    initialized.auth_methods.retain(|method| match method {
+        AuthMethod::Agent(agent)
+            if agent
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key(API_KEY_LOGIN_META)) =>
+        {
+            ApiKeyEndpoint::from_method(agent).is_some_and(|endpoint| {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    services
+                        .api_key_login
+                        .as_ref()
+                        .is_some_and(|login| login.submission_url(&endpoint).is_some())
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let _ = endpoint;
+                    false
+                }
+            })
+        }
+        _ => true,
+    });
     let provider_editor = services.local_provider_management
         && meta_flag(initialized.meta.as_ref(), "hrns/providers/manage");
     let managed_sessions =
         services.managed_sessions && meta_flag(initialized.meta.as_ref(), "hrns/session/activity");
     let prompt_echo_supported = meta_flag(initialized.meta.as_ref(), "hrns/prompt/echo");
-    let caps = initialized.agent_capabilities;
+    let caps = &initialized.agent_capabilities;
     let features = SessionFeatures {
         list_supported: caps.session_capabilities.list.is_some(),
         fork_supported: caps.session_capabilities.fork.is_some(),
@@ -537,7 +538,7 @@ async fn run_connection(
     #[cfg(not(target_family = "wasm"))]
     let mcp_servers = provider
         .prepare(
-            services.mcp_config.as_deref(),
+            services.config_path.as_deref(),
             &events,
             caps.mcp_capabilities.acp,
         )
@@ -559,9 +560,8 @@ async fn run_connection(
     let (session, cwd, options, meta) = open_session_with_auth(
         &connection,
         target,
-        &caps,
+        &initialized,
         mcp_servers.clone(),
-        &auth_methods,
         &services,
         actions,
         &events,
@@ -586,17 +586,72 @@ async fn run_connection(
         options
     };
 
+    #[cfg(not(target_family = "wasm"))]
+    let options = {
+        let config_path = services.config_path.clone();
+        let configured_code_mode = tokio::task::spawn_blocking(move || {
+            crate::config_file::code_mode_default(config_path.as_deref())
+        })
+        .await;
+        let configured_code_mode = match configured_code_mode {
+            Ok(Ok(value)) => {
+                let _ = events.unbounded_send(Event::CodeModeDefaultLoaded(value));
+                value
+            }
+            Ok(Err(error)) => {
+                let _ = events.unbounded_send(Event::Warning(format!(
+                    "Could not read the saved Code Mode default: {error}"
+                )));
+                None
+            }
+            Err(error) => {
+                let _ = events.unbounded_send(Event::Warning(format!(
+                    "Could not read the saved Code Mode default: {error}"
+                )));
+                None
+            }
+        };
+        if !loaded
+            && let Some(enabled) = configured_code_mode
+            && let Some(current) = crate::options::code_mode(&options)
+            && current != enabled
+        {
+            let request = SetSessionConfigOptionRequest::new(
+                session.session_id().clone(),
+                SessionConfigId::new(crate::options::CODE_MODE_CONFIG_ID),
+                SessionConfigOptionValue::value_id(if enabled { "on" } else { "off" }),
+            );
+            match session
+                .connection()
+                .send_request(request)
+                .block_task()
+                .await
+            {
+                Ok(response) => response.config_options,
+                Err(error) => {
+                    let _ = events.unbounded_send(Event::Warning(format!(
+                        "Could not apply the saved Code Mode default: {}",
+                        request_error(&error)
+                    )));
+                    options
+                }
+            }
+        } else {
+            options
+        }
+    };
+
     emit_ready(
         &events,
         session.session_id(),
         &cwd,
         &services,
-        &caps,
+        caps,
         &features,
         managed_sessions,
         loaded,
         options,
-        auth_methods,
+        initialized.auth_methods,
         meta,
     );
 
@@ -711,9 +766,8 @@ async fn submit_remote_key(services: &Services, submission: ApiKeyLoginSubmissio
 async fn open_session_with_auth<'a>(
     connection: &'a ConnectionTo<Agent>,
     target: SessionTarget,
-    caps: &AgentCapabilities,
+    initialized: &InitializeResponse,
     mcp_servers: Vec<McpServer>,
-    auth_methods: &[AuthMethod],
     services: &Services,
     actions: &mut Actions,
     events: &Events,
@@ -726,13 +780,15 @@ async fn open_session_with_auth<'a>(
     ),
     Error,
 > {
+    let caps = &initialized.agent_capabilities;
+    let auth_methods = &initialized.auth_methods;
     loop {
         match open_session(connection, target.clone(), caps, mcp_servers.clone()).await {
             Ok(opened) => return Ok(opened),
             Err(error) if error.code == ErrorCode::AUTH_REQUIRED && !auth_methods.is_empty() => {
                 let (sender, receiver) = oneshot::channel();
                 let _ = events.unbounded_send(Event::AuthRequired {
-                    methods: auth_methods.to_vec(),
+                    methods: auth_methods.clone(),
                     respond: sender,
                 });
                 let chosen = receiver.await.unwrap_or(AuthChoice::Cancelled);

@@ -490,6 +490,23 @@ pub(super) struct ToolState {
 }
 
 impl ToolState {
+    pub(super) fn script_source(&self) -> Option<String> {
+        if self.tool_name() != "run_code" {
+            return None;
+        }
+        let input = tool_input::decode(self.raw_input.as_ref()?);
+        let code = input.get("code")?.as_str()?;
+        Some(sanitize_multiline(code.to_owned()))
+    }
+
+    pub(super) fn remove_code_excerpt(&mut self) {
+        self.content.retain(|part| {
+            !matches!(part, ToolCallContent::Content(content)
+                if matches!(&content.content, ContentBlock::Text(text)
+                    if text.text.starts_with("Possible Python call site\n")))
+        });
+    }
+
     pub(super) fn apply(&mut self, update: &agent_client_protocol::v1::schema::ToolCallUpdate) {
         if let Some(title) = &update.fields.title {
             self.title.clone_from(title);

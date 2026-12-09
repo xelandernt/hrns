@@ -32,6 +32,7 @@ from .session import SessionUpdate, StoredCursor
 from .store import StoredSession
 
 _MODEL_CONFIG_ID = "model"
+_CODE_MODE_CONFIG_ID = "code_mode"
 _PERMISSIONS_CONFIG_ID = "permissions"
 _ASK_USER_TOOL = "ask_user_question"
 
@@ -388,6 +389,7 @@ class _TurnState:
     started: set[str] = field(default_factory=set[str])
     denied: set[str] = field(default_factory=set[str])
     resulted: set[str] = field(default_factory=set[str])
+    code_calls: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     announced_status: dict[str, schema.ToolCallStatus] = field(
         default_factory=dict[str, schema.ToolCallStatus]
     )

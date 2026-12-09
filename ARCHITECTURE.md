@@ -395,10 +395,8 @@ the start of a prompt stays literal.
 session title, model, mode, permission mode, usage, cost, local queue,
 skills and recent activity. `Ctrl-O` expands tool details and the sidebar
 records tool transitions and turn outcomes. Both frontends persist sidebar,
-width, reasoning visibility, theme and permission mode without
-touching connection configuration: native writes JSON under
-`$XDG_STATE_HOME/hrns/tui.json` (or `$HRNS_TUI_STATE`) and the browser uses
-local storage. The activity sidebar is suppressed below 96 columns. The status
+width, reasoning visibility, details default, and theme: native stores them under
+`[tui]` in `config.toml` and the browser uses local storage. The activity sidebar is suppressed below 96 columns. The status
 bar shows the connection and contextual keyboard hints. When space allows it
 also shows the session, model, context usage, cost, effort and approvals.
 Routine slash-command feedback appears in the status bar until the next
@@ -415,8 +413,8 @@ client permission request or `ask_user_question` elicitation. Changes via
 `session/set_config_option` take effect starting from the next tool call. For
 agents that do not advertise `permissions`, the TUI falls back to client-side
 auto-approval and saves the mode on the device under a key derived from the
-connection identity and session ID (native writes each entry atomically
-alongside the TUI state, and the browser uses local storage in its current
+connection identity and session ID (native writes each entry atomically under
+`$XDG_STATE_HOME/hrns/approvals/`, and the browser uses local storage in its current
 origin; local daemon identity uses the session store instead of the daemon's
 transient port). The built-in themes are `dark` and `light`.
 
@@ -613,6 +611,50 @@ ACP's own `fs/*` and `terminal/*` are the same kind of opt-in: the client's
 `acp_terminal` through `attachment_config` to expose `read_file`, `write_file`, and
 `run_command`. `examples/fastapi_app.py` wires both; the default `hrns agent` does
 not, so its `Coder` works on the server workspace instead of the client's.
+
+## Code Mode
+
+The built-in HRNS server advertises the independent ACP `code_mode` select option.
+`code_mode = true` in its configuration, or `HRNS_CODE_MODE=true`, sets the initial
+value for new sessions. The session snapshot saves its own value. A resumed or
+forked session takes the saved value, and each turn captures it once for the
+main agent and its delegates. An embedding can opt into this setting with
+`AcpSessionConfig.code_mode_default`.
+
+In the TUI, `/code-mode` opens a picker (or accepts `on`, `off`, `always-on`, or
+`always-off`). `on` and `off` change only the current session for the next turn;
+`always-on` and `always-off` also persist top-level `code_mode = true|false` in
+`config.toml` (native TUI only). On new sessions, the native TUI reads `code_mode`
+from `config.toml` when present and applies it through the advertised ACP option
+before the session is ready for prompts; when unset in `config.toml`, the agent's
+own default stands. Loaded and forked sessions use their stored values. The status
+bar shows the session's confirmed Code Mode state.
+
+The Pydantic AI Harness `CodeMode` capability exposes task tools through `run_code`,
+including file reads and edits, shell commands, MCP tools, planning, and delegation.
+`ask_user_question`, `load_capability`, and `search_tools` stay directly callable.
+Tools whose sandbox names collide with Python builtins also stay directly callable.
+Pydantic AI Harness also keeps provider-native tools and framework-required direct
+tools outside the script. The Monty sandbox uses the Harness defaults, including
+its run-scoped REPL and execution limits. MCP tool names include a namespace derived
+from the server declaration so remembered approvals distinguish MCP servers.
+Client-served MCP tools use a fresh namespace on attachment because their
+server IDs are local to the connection.
+
+HRNS resolves approvals from within a script through the same ACP
+`session/request_permission` interaction it uses for direct calls. The approval
+continues to identify a specific tool call and its arguments. The script and its
+tool updates use standard ACP fields. A completed nested call keeps its status
+if a later statement makes the script fail. `hrns/code_mode/call` optionally associates
+a nested invocation with its script and inferred source ranges for direct calls.
+Harness 0.80 does not pass Monty's runtime source range to approval hooks.
+The TUI resolves the parent script from the tool-call update for the same ACP
+session. The approval view shows the numbered source and the pending invocation
+in independently scrollable panes. It highlights every candidate when several
+direct calls match the pending tool and indicates when the source is unavailable
+or truncated by the transport. In a short terminal it reserves room for tool
+details and requires a visible tool preview before confirming Allow. The approval
+stays scoped to the nested invocation ID.
 
 ## ACP runtime conformance tests
 

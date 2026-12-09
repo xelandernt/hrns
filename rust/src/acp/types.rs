@@ -100,7 +100,7 @@ impl ClientIoMode {
 pub struct Services {
     pub client_io: ClientIoMode,
     pub approval_scope: String,
-    pub mcp_config: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
     pub remote: bool,
     pub local_provider_management: bool,
     pub managed_sessions: bool,
@@ -183,6 +183,17 @@ pub struct PermissionChoice {
     pub kind: PermissionOptionKind,
 }
 
+pub struct ApprovalScript {
+    pub source: Option<String>,
+    pub call_sites: Vec<ScriptCallSite>,
+    pub inferred: bool,
+}
+
+pub struct ScriptCallSite {
+    pub line: usize,
+    pub end_line: usize,
+}
+
 pub struct PermissionRequest {
     pub session_id: String,
     pub tool_call_id: String,
@@ -191,6 +202,7 @@ pub struct PermissionRequest {
     pub detail: String,
     pub detail_blocks: Vec<DetailBlock>,
     pub shell: bool,
+    pub script: Option<ApprovalScript>,
     pub options: Vec<PermissionChoice>,
     pub respond: oneshot::Sender<Option<usize>>,
 }
@@ -424,6 +436,10 @@ pub enum Event {
     },
     Execution(ExecutionState),
     Options(Vec<SessionConfigOption>),
+    ConfigOptionSet {
+        id: SessionConfigId,
+        result: Result<Vec<SessionConfigOption>, String>,
+    },
     ModelSelected {
         change: ModelChange,
         result: Result<Vec<SessionConfigOption>, String>,
@@ -555,6 +571,14 @@ pub enum Event {
     McpTools {
         name: String,
         result: Result<Vec<String>, String>,
+    },
+    #[cfg(not(target_family = "wasm"))]
+    CodeModeDefaultLoaded(Option<bool>),
+    #[cfg(not(target_family = "wasm"))]
+    CodeModeDefaultSaved {
+        enabled: bool,
+        applies_next_turn: bool,
+        result: Result<(), String>,
     },
 }
 

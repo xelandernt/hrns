@@ -32,7 +32,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.shell import CommandFinishedEvent
 
+from ..code_mode import NestedToolCompleted, current_code_script
 from . import updates
+from .code_display import nested_tool_updates, script_call_details, settle_nested_tool, tool_input
 from .runtime_types import (
     _shell_tool_result,
     _ShellOutcome,
@@ -107,7 +109,7 @@ class SubagentSessionRegistry:
     async def on_start(
         self,
         *,
-        tool_call_id: str,
+        call: ToolCallPart,
         agent_name: str,
         task: str,
         description: str | None,
@@ -115,6 +117,29 @@ class SubagentSessionRegistry:
         effort: str | None,
         cancel_task: asyncio.Task[object],
     ) -> None:
+        tool_call_id = call.tool_call_id
+        script = current_code_script()
+        if script is not None and tool_call_id not in self._turn.started:
+            fields = self._build_tool_fields(call, self._cwd)
+            excerpt, meta = script_call_details(script, call)
+            self._turn.started.add(tool_call_id)
+            self._turn.code_calls.setdefault(
+                (self._parent_session_id, script.tool_call_id), set()
+            ).add(tool_call_id)
+            await self._send_parent(
+                self._turn,
+                updates.start_tool_call(
+                    tool_call_id=tool_call_id,
+                    title=fields.title,
+                    name=fields.name,
+                    kind=fields.kind,
+                    status="in_progress",
+                    content=[*(fields.content or ()), *excerpt] or None,
+                    locations=fields.locations,
+                    raw_input=tool_input(call),
+                    meta=meta,
+                ),
+            )
         child_session_id = f"{self._parent_session_id}:sub:{uuid4().hex[:12]}"
         title = agent_name or "subagent"
         child = ActiveSubagentSession(
@@ -303,7 +328,19 @@ class SubagentSessionRegistry:
             return
 
         async for event in events:
-            if isinstance(event, CommandFinishedEvent):
+            if isinstance(event, NestedToolCompleted):
+                for update in settle_nested_tool(
+                    event.call,
+                    event.script_id,
+                    "completed",
+                    event.output,
+                    lambda call: self._build_tool_fields(call, child.cwd),
+                    started=child.started,
+                    resulted=child.resulted,
+                    shell_outcome=child.shell_outcomes.pop(event.call.tool_call_id, None),
+                ):
+                    await self._send_child(self._turn, child.session_id, update)
+            elif isinstance(event, CommandFinishedEvent):
                 if event.tool_call_id is not None:
                     child.shell_outcomes[event.tool_call_id] = _ShellOutcome(
                         pid=event.pid, exit_code=event.exit_code
@@ -339,11 +376,20 @@ class SubagentSessionRegistry:
                         status=status,
                         content=fields.content,
                         locations=fields.locations,
-                        raw_input=bounded_jsonable(call.args),
+                        raw_input=tool_input(call),
                     ),
                 )
             elif isinstance(event, FunctionToolResultEvent):
                 part = event.part
+                for update in nested_tool_updates(
+                    part,
+                    lambda call: self._build_tool_fields(call, child.cwd),
+                    started=child.started,
+                    resulted=child.resulted,
+                    denied=child.denied,
+                    pending=self._turn.code_calls.pop((child.session_id, part.tool_call_id), set()),
+                ):
+                    await self._send_child(self._turn, child.session_id, update)
                 shell_outcome = child.shell_outcomes.pop(part.tool_call_id, None)
                 content: list[updates.ToolCallContent] | None = None
                 meta: dict[str, object] | None = None

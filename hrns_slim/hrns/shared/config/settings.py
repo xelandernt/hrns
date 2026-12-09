@@ -160,6 +160,10 @@ class TuiSettings(BaseModel):
     theme: ThemeName = "dark"
     client_io: ClientIoMode = "all"
     last_connection: str = ""
+    sidebar: bool = False
+    sidebar_width: int = Field(default=0, ge=0, le=65535)
+    show_thoughts: bool = True
+    show_details: bool = True
 
 
 class ThinkingSettings(BaseModel):
@@ -404,6 +408,7 @@ class HrnsConfig(BaseSettings):
         description="Name of the active provider entry.",
     )
     model: str = ""
+    code_mode: bool = Field(default=False, description="Start new sessions in Code Mode.")
     providers: dict[str, ProviderEntry] = Field(
         default_factory=dict,
         description="Named provider entries; names are unique and colon-free.",
