@@ -29,7 +29,7 @@ lint:
     just --fmt --check
 # run the ACP runtime conformance suite
 test:
-    uv run --locked python -m unittest discover -v
+    uv run --locked python -m pytest -v
 # A wheel built from the unpacked sdist has no git history, so uv-dynamic-versioning
 # falls back to `fallback-version` and pins the sibling packages to the wrong version.
 # Build the sdist and the wheel from the source tree in separate invocations.

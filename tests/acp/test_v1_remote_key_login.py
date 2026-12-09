@@ -1,8 +1,11 @@
 """ACP discovery and the authenticated HTTPS credential submission contract."""
 
+import logging
+from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
-from unittest import TestCase
+from dataclasses import dataclass, field
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -21,27 +24,10 @@ OTHER_HEADERS = {"Authorization": "Bearer fixture-other"}
 ROOT = "/deploy"
 
 
-class RemoteKeyLoginTests(TestCase):
-    def setUp(self) -> None:
-        self.saved: list[tuple[str, str, str, str]] = []
-        self.discovery_unavailable = False
-        server = AcpServer[str]()
-        server.add_agent("agent", factory=lambda _: Agent(TestModel()), deps=None)
-
-        @asynccontextmanager
-        async def lifespan(_: FastAPI):
-            async with server:
-                yield
-
-        app = FastAPI(lifespan=lifespan)
-        server.mount_acp(
-            app,
-            authenticate=self.authenticate,
-            api_key_login=ApiKeyLogin(list_providers=self.providers, save_key=self.save_key),
-        )
-        self.client = self.enterContext(
-            TestClient(app, base_url="https://testserver", root_path=ROOT)
-        )
+@dataclass
+class KeyLoginState:
+    saved: list[tuple[str, str, str, str]] = field(default_factory=list)
+    discovery_unavailable: bool = False
 
     @staticmethod
     async def authenticate(connection: HTTPConnection) -> str | None:
@@ -59,61 +45,98 @@ class RemoteKeyLoginTests(TestCase):
     ) -> None:
         self.saved.append((principal, agent_id, provider_id, key.get_secret_value()))
 
-    def initialize(self, *, opt_in: bool = True, scheme: str = "wss") -> Message:
-        with self.client.websocket_connect(
-            f"{scheme}://testserver/acp/agent", headers=WRITER_HEADERS
-        ) as websocket:
-            websocket.send_json(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": 1,
-                        "clientCapabilities": {"_meta": {CAPABILITY: opt_in}},
-                    },
-                }
-            )
-            response = as_object(websocket.receive_json())
-            websocket.close()
-            self.assertEqual(websocket.receive()["type"], "websocket.close")
-        self.assertNotIn("error", response)
-        return as_object(response["result"])
 
-    def test_discovered_https_endpoint_saves_under_authenticated_principal(self) -> None:
-        methods = json_array(self.initialize()["authMethods"])
-        self.assertEqual(len(methods), 1)
-        metadata = as_object(as_object(methods[0])["_meta"])
-        descriptor = as_object(metadata[CAPABILITY])
-        submit_path = f"{ROOT}/acp/agent/api-key-login"
-        self.assertEqual(descriptor, {"providerId": "writer-provider", "path": submit_path})
-        key = "synthetic-provider-key"
-        payload = {"providerId": descriptor["providerId"], "apiKey": key}
+@pytest.fixture
+def login_state() -> KeyLoginState:
+    return KeyLoginState()
 
-        self.assertEqual(self.client.post(submit_path, json=payload).status_code, 401)
-        self.assertEqual(
-            self.client.post(submit_path, headers=OTHER_HEADERS, json=payload).status_code, 403
+
+@pytest.fixture
+def client(login_state: KeyLoginState) -> Iterator[TestClient]:
+    server = AcpServer[str]()
+    server.add_agent("agent", factory=lambda _: Agent(TestModel()), deps=None)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
+        async with server:
+            yield
+
+    app = FastAPI(lifespan=lifespan)
+    server.mount_acp(
+        app,
+        authenticate=login_state.authenticate,
+        api_key_login=ApiKeyLogin(
+            list_providers=login_state.providers, save_key=login_state.save_key
+        ),
+    )
+    with TestClient(app, base_url="https://testserver", root_path=ROOT) as client:
+        yield client
+
+
+def initialize(client: TestClient, *, opt_in: bool = True, scheme: str = "wss") -> Message:
+    with client.websocket_connect(
+        f"{scheme}://testserver/acp/agent", headers=WRITER_HEADERS
+    ) as websocket:
+        websocket.send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"_meta": {CAPABILITY: opt_in}},
+                },
+            }
         )
-        self.assertEqual(
-            self.client.post(
-                f"http://testserver{submit_path}", headers=WRITER_HEADERS, json=payload
-            ).status_code,
-            403,
-        )
-        self.assertEqual(self.saved, [])
+        response = as_object(websocket.receive_json())
+        websocket.close()
+        assert websocket.receive()["type"] == "websocket.close"
+    assert "error" not in response
+    return as_object(response["result"])
 
-        response = self.client.post(submit_path, headers=WRITER_HEADERS, json=payload)
-        self.assertEqual(response.status_code, 204)
-        self.assertEqual(response.content, b"")
-        self.assertEqual(self.saved, [("writer", "agent", "writer-provider", key)])
 
-    def test_key_login_requires_secure_transport_and_client_opt_in(self) -> None:
-        self.assertEqual(self.initialize(opt_in=False)["authMethods"], [])
-        self.assertEqual(self.initialize(scheme="ws")["authMethods"], [])
+def test_discovered_https_endpoint_saves_under_authenticated_principal(
+    client: TestClient, login_state: KeyLoginState
+) -> None:
+    methods = json_array(initialize(client)["authMethods"])
+    assert len(methods) == 1
+    metadata = as_object(as_object(methods[0])["_meta"])
+    descriptor = as_object(metadata[CAPABILITY])
+    submit_path = f"{ROOT}/acp/agent/api-key-login"
+    assert descriptor == {"providerId": "writer-provider", "path": submit_path}
+    key = "synthetic-provider-key"
+    payload = {"providerId": descriptor["providerId"], "apiKey": key}
 
-    def test_provider_discovery_failure_keeps_acp_available(self) -> None:
-        self.discovery_unavailable = True
-        with self.assertLogs("hrns.server.acp.adapter", level="WARNING"):
-            result = self.initialize()
-        self.assertEqual(result["protocolVersion"], 1)
-        self.assertEqual(result["authMethods"], [])
+    assert client.post(submit_path, json=payload).status_code == 401
+    assert client.post(submit_path, headers=OTHER_HEADERS, json=payload).status_code == 403
+    assert (
+        client.post(
+            f"http://testserver{submit_path}", headers=WRITER_HEADERS, json=payload
+        ).status_code
+        == 403
+    )
+    assert login_state.saved == []
+
+    response = client.post(submit_path, headers=WRITER_HEADERS, json=payload)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert login_state.saved == [("writer", "agent", "writer-provider", key)]
+
+
+def test_key_login_requires_secure_transport_and_client_opt_in(client: TestClient) -> None:
+    assert initialize(client, opt_in=False)["authMethods"] == []
+    assert initialize(client, scheme="ws")["authMethods"] == []
+
+
+def test_provider_discovery_failure_keeps_acp_available(
+    client: TestClient, login_state: KeyLoginState, caplog: pytest.LogCaptureFixture
+) -> None:
+    login_state.discovery_unavailable = True
+    logger = "hrns.server.acp.adapter"
+    with caplog.at_level(logging.WARNING, logger=logger):
+        result = initialize(client)
+    assert any(
+        record.name == logger and record.levelno >= logging.WARNING for record in caplog.records
+    )
+    assert result["protocolVersion"] == 1
+    assert result["authMethods"] == []
