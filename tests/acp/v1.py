@@ -1,19 +1,14 @@
 """Common ACP v1 requests and assertions."""
 
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import IsolatedAsyncioTestCase
 
 from .peer import Message, Peer, as_object
 
 
-class V1Case(IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.workspace = Path(directory.name).resolve()
-        self.peer = await Peer.start(self.workspace)
-        self.addAsyncCleanup(self.peer.close)
+class V1Client:
+    def __init__(self, workspace: Path, peer: Peer) -> None:
+        self.workspace = workspace
+        self.peer = peer
 
     async def initialize(self, **client_capabilities: object) -> Message:
         return await self.peer.call(
@@ -30,9 +25,8 @@ class V1Case(IsolatedAsyncioTestCase):
     async def new_session(self, **params: object) -> str:
         result = await self.peer.call("session/new", **(self.setup_params | params))
         session_id = result["sessionId"]
-        self.assertIsInstance(session_id, str)
         assert isinstance(session_id, str)
-        self.assertTrue(session_id)
+        assert session_id
         return session_id
 
     async def prompt(self, session_id: str, text: str) -> Message:

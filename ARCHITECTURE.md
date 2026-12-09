@@ -616,11 +616,12 @@ not, so its `Coder` works on the server workspace instead of the client's.
 
 ## ACP runtime conformance tests
 
-Run `just test` from the repository root. The tests launch the production ACP stdio server
-with a deterministic model, a temporary session store, and local peers for client requests.
-They send raw JSON-RPC so the client SDK cannot normalize the messages being checked.
-The subprocess fixture and JSON-RPC peer are shared. The `test_v1*.py` modules and v1
-request helpers describe version-specific behavior. Assertions cite the
+Run `just test` from the repository root. The suite uses pytest with pytest-asyncio
+in auto mode. Each stdio test gets its own event loop, subprocess, and workspace
+through a function-scoped fixture. The fixture launches the production ACP stdio
+server with a deterministic model and a temporary session store. Tests use the
+shared JSON-RPC peer to inspect messages directly on the wire. The `test_v1*.py`
+modules and v1 request helpers describe version-specific behavior. Assertions cite the
 [ACP v1 specification](https://agentclientprotocol.com/protocol/v1/overview) and the
 applicable [ACP RFDs](https://agentclientprotocol.com/rfds/about). The conformance
 baseline was reviewed against [ACP revision 69b215b](https://github.com/agentclientprotocol/agent-client-protocol/tree/69b215b69a45d4fad91a767aefe0cd3cbda7b8bb/docs).
