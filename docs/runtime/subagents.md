@@ -12,11 +12,44 @@ cancellation and child-scoped approvals/questions. Subagents cannot delegate fur
 
 ```mermaid
 flowchart LR
-    parent["Parent Session"] -->|"delegate_task(agent_name, task, model?, effort?)"| child["Child ACP Session<br/>isolated context window"]
+    parent["Parent Session"] -->|"delegate_task"| child["Child ACP Session<br/>isolated context window"]
     child -->|"tool calls & thoughts"| client["ACP Client<br/>inline card + drill-down view"]
     child -->|"child-scoped permission / elicitation"| client
     child -->|"final result"| parent
 ```
+
+## Structured results
+
+Pass an object-shaped JSON Schema as `output_schema` on a direct `delegate_task` call
+or from a Code Mode script. The schema applies to that call. The default return value
+is a string. With a schema, a successful call returns a dictionary that the script can
+use immediately.
+
+```python {title="Code Mode script"}
+result = await delegate_task(
+    agent_name="self",
+    task="Find the files that define subagent roles and summarize what they do.",
+    output_schema={
+        "type": "object",
+        "properties": {
+            "files": {"type": "array", "items": {"type": "string"}},
+            "summary": {"type": "string"},
+        },
+        "required": ["files", "summary"],
+        "additionalProperties": False,
+    },
+)
+await delegate_task(
+    agent_name="self",
+    task="Check this summary against the source: " + result["summary"],
+)
+```
+
+The child uses its output retry budget to correct schema mismatches. Exhausting that
+budget fails the tool call and raises a catchable exception in Code Mode. ACP sends
+validated data as the parent tool result and shows readable JSON in the child transcript.
+Pydantic AI requires programmatic delegates to support a per-run output type. An agent
+with registered output validators reports a tool error when a schema is supplied.
 
 ## Discovery & role file formats
 

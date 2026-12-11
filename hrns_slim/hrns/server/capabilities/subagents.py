@@ -36,13 +36,13 @@ from typing import Protocol
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, ModelRetry
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, DynamicCapability
+from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgent
-from pydantic_ai_harness.sub_agents import SubAgents as _HarnessSubAgents
 
 from hrns.server._workspace import report_tool_errors
 from hrns.shared.config.settings import SubAgentsSettings
@@ -62,6 +62,7 @@ from .subagent_models import (
     _resolve_delegation_override,
     bind_subagent_model_context,
 )
+from .subagent_output import StructuredSubAgents, compile_output_schema, requested_output
 from .subagent_roles import CONVENTION_DIRS, _build_role_agent, _discover_roles, _LoadedRole
 
 __all__ = [
@@ -82,6 +83,7 @@ __all__ = [
 
 # Top-level run = 1, its direct delegates = 2. Subagents never delegate further.
 _SINGLE_LEVEL_MAX_DEPTH = 2
+_DELEGATE_EXTRA_ARGS = frozenset({"model", "effort", "output_schema"})
 
 _SELF_DESCRIPTION = (
     "A fresh run of this agent with all tools, instructions, and capabilities for a "
@@ -403,8 +405,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                         ),
                     }
                     schema["properties"] = properties
-                    updated.append(replace(tool_def, parameters_json_schema=schema))
-                    continue
+                    tool_def = replace(tool_def, parameters_json_schema=schema)
             updated.append(tool_def)
         return updated
 
@@ -418,7 +419,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
     ) -> str | dict[str, object]:
         if call.tool_name != self._tool_name:
             return args
-        # Strip hrns-owned routing fields so the harness tool's strict schema validator
+        # Strip HRNS-owned arguments so the Harness tool's strict schema validator
         # accepts the call; wrap_tool_execute reads the raw fields back from `call.args_as_dict()`.
         raw_dict = (
             args
@@ -427,9 +428,9 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             if isinstance(args, str)
             else None
         )
-        if raw_dict is None or not ({"model", "effort"} & raw_dict.keys()):
+        if raw_dict is None or not (_DELEGATE_EXTRA_ARGS & raw_dict.keys()):
             return args
-        return {key: value for key, value in raw_dict.items() if key not in {"model", "effort"}}
+        return {key: value for key, value in raw_dict.items() if key not in _DELEGATE_EXTRA_ARGS}
 
     async def wrap_tool_execute(
         self,
@@ -448,6 +449,9 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
         raw_task = args.get("task")
         task_text = raw_task if isinstance(raw_task, str) else ""
         raw_call_args = call.args_as_dict()
+        output = compile_output_schema(
+            raw_call_args.get("output_schema"), ctx.run_id, call.tool_call_id
+        )
         requested_model = _strip_optional_arg(raw_call_args, "model")
         requested_effort = _strip_optional_arg(raw_call_args, "effort")
 
@@ -504,6 +508,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
 
         delegation_token = _active_delegation.set(next_state)
         override_token = _child_model_override.set(child_override)
+        output_token = requested_output.set(output)
         model_ctx_token = (
             _model_context.set(next_model_ctx) if next_model_ctx is not model_ctx else None
         )
@@ -519,6 +524,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             if child_override is not None and child_override.effective_effort is not None
             else (_current_effort(model_ctx) if model_ctx is not None else None)
         )
+
         try:
             if lifecycle is None or current is not None:
                 return await handler(args)
@@ -582,7 +588,10 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                     error=None,
                     usage=_usage_delta(ctx.usage, usage_before),
                 )
-                return f"Subagent '{agent_name or 'subagent'}' was cancelled by the user."
+                message = f"Subagent '{agent_name or 'subagent'}' was cancelled by the user."
+                if output is not None:
+                    raise ToolFailed(message) from None
+                return message
             except BaseException as exc:
                 await lifecycle.on_finish(
                     tool_call_id=call.tool_call_id,
@@ -605,6 +614,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             if model_ctx_token is not None:
                 _model_context.reset(model_ctx_token)
             _child_model_override.reset(override_token)
+            requested_output.reset(output_token)
             _active_delegation.reset(delegation_token)
 
 
@@ -640,7 +650,7 @@ class SubAgents(CombinedCapability[AgentDepsT]):
         all_agents = [*agents, *disk_agents]
         roles_by_name = {role.name: role for role in self._roles if role.name not in explicit_names}
         self._catalog: tuple[SubAgentInfo, ...] = self._build_catalog(agents, self._roles)
-        self._inner = _HarnessSubAgents[AgentDepsT](
+        self._inner = StructuredSubAgents[AgentDepsT](
             agents=all_agents,
             include_self=include_self,
             max_depth=_SINGLE_LEVEL_MAX_DEPTH,

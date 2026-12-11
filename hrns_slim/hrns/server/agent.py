@@ -17,6 +17,7 @@ from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings, Works
 
 from ._workspace import host_overflow_store, host_workspace, report_tool_errors
 from .approvals import require_approval
+from .capabilities.subagent_output import limit_tool_output
 
 __all__ = ["build_agent"]
 
@@ -86,7 +87,10 @@ def build_agent(
             # Post-execution hooks run in reverse order, so spills see the
             # result before Coder's truncation. An explicit workspace keeps
             # the dedicated result readers available alongside read_file.
-            ToolOutputLimits(store=host_overflow_store(resolved_workspace.working_dir)),
+            ToolOutputLimits(
+                store=host_overflow_store(resolved_workspace.working_dir),
+                tool_filter=limit_tool_output,
+            ),
             Compaction(),
             Plan(),
             AskUser(),

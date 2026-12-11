@@ -1466,6 +1466,16 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   parent session` (defaulting effort to `"default"` when switching models without an
   explicit effort), and applies the resolved child model/settings via
   `_ChildModelRoutingCapability` (`shared_capabilities`).
+- Each direct or Code Mode `delegate_task` call can pass an object `output_schema`.
+  `subagent_output.py` compiles the schema with Pydantic AI's validating `StructuredDict`
+  and applies it to that child run alongside `DeferredToolRequests`. The adapter wraps
+  Harness 0.80's child agent resolution and restores the validated dictionary at the
+  toolset boundary, where Harness otherwise returns text. The schema and result are
+  scoped to the current tool call. Output validation uses the child's retry budget,
+  and failures surface as tool errors or catchable exceptions inside Code Mode.
+  HRNS's default tool output reducers skip the structured call so it preserves the
+  result's shape. ACP carries it in the parent tool's bounded `rawOutput` and renders
+  readable JSON in the child `session_message`, with chunks when needed.
 - Single-level delegation is enforced unconditionally (`max_depth=2` on the harness
   capability, with `_DelegationController` hiding `delegate_task`, `list_models`, and
   delegation routing instructions inside child runs). Subagents cannot delegate further.

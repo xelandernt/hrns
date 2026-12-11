@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.coder import Coder as _Coder
+from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 
 from .changes import ApplyChanges
+from .subagent_output import limit_tool_output
 
 __all__ = ["Coder"]
 
@@ -49,5 +51,15 @@ class Coder(_Coder[AgentDepsT]):
     def __post_init__(self) -> None:
         # Runs inside `CombinedCapability.__init__`, before the composition is normalized, so
         # the extra capabilities are flattened in like any other child.
-        self.capabilities = [*self.capabilities, ApplyChanges(), _ExecutionEfficiency()]
+        self.capabilities = [
+            *(
+                replace(capability, tool_filter=limit_tool_output)
+                if isinstance(capability, ToolOutputLimits)
+                and capability.id == "coder_tool_output_limits"
+                else capability
+                for capability in self.capabilities
+            ),
+            ApplyChanges(),
+            _ExecutionEfficiency(),
+        ]
         super().__post_init__()

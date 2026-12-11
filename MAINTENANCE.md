@@ -110,6 +110,24 @@ apply and that both setup hooks receive the resolved host path. If upstream chan
 its `local` or `windows` provider IDs, update
 [ACP session hosting](hrns_slim/hrns/server/acp/host.py).
 
+## Structured subagent output adapter
+
+When upgrading `pydantic-ai-harness`, check whether `SubAgents` can accept a per-call
+child output type or schema through a public API and return the validated object to
+the caller. Harness `0.80.0` uses the child agent's configured output type and
+converts successful results to strings. HRNS bridges both behaviors in the
+[structured subagent output adapter](hrns_slim/hrns/server/capabilities/subagent_output.py),
+which overrides private Harness toolset hooks.
+
+Remove the private-hook adapter once the supported Harness version can enforce the
+per-call schema and preserve the result as structured data. Verify that direct
+delegation and Code Mode both receive a validated dictionary, calls without a schema
+still return text, and exhausted output retries surface as tool failures that the
+script can catch. Check that the schema survives child-scoped approval and that
+ACP v1 and v2 still emit the object in the parent tool's `rawOutput` and readable
+JSON in the child transcript. Preserve the structured result through HRNS's tool
+output limits when switching to the upstream API.
+
 ## Upstream Windows bugs to track
 
 Check these upstream issues in [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai)

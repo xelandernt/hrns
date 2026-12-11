@@ -11,6 +11,7 @@ activity inline or in a dedicated child view and cancel individual subagents via
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
@@ -223,8 +224,15 @@ class SubagentSessionRegistry:
                     raw_output="Interrupted.",
                 ),
             )
-        if status == "completed" and isinstance(output, str) and output.strip():
+        reply = ""
+        if status == "completed":
+            if isinstance(output, str):
+                reply = output.strip()
+            elif isinstance(output, dict):
+                reply = json.dumps(output, ensure_ascii=False, indent=2)
+        if reply:
             reply_msg_id = f"msg-reply-{uuid4().hex[:10]}"
+            chunks = chunk_text(reply)
             await self._send_child(
                 self._turn,
                 child.session_id,
@@ -232,9 +240,18 @@ class SubagentSessionRegistry:
                     reply_msg_id,
                     sender_session_id=child.session_id,
                     recipient_session_id=self._parent_session_id,
-                    content=[updates.text_block(output.strip())],
+                    content=[updates.text_block(next(chunks))],
                 ),
             )
+            for chunk in chunks:
+                await self._send_child(
+                    self._turn,
+                    child.session_id,
+                    schema.SessionUpdateSessionMessageChunk(
+                        message_id=reply_msg_id,
+                        content=updates.text_block(chunk),
+                    ),
+                )
         stop_reason: Literal["end_turn", "cancelled", "error"] = (
             "cancelled" if status == "cancelled" else "error" if status == "error" else "end_turn"
         )
