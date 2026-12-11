@@ -1443,9 +1443,9 @@ definitions in precedence order: configured `[subagents] paths`, project `.agent
 Subagent execution implements the stable ACP Subagent Sessions RFD across both ACP v1
 (gated on `clientCapabilities.subagents: {}`) and ACP v2 (baseline via `AcpV2Bridge`):
 
-- `delegate_task` runs as a normal ACP `tool_call` (and is in `READ_ONLY_TOOLS` along
-  with `list_models` so delegation and model inspection do not prompt; only the child's
-  own mutating tools prompt).
+- `delegate_task` follows the standard ACP tool approval flow. In `ask` mode, the
+  parent session requests permission before starting the child. This applies to direct
+  calls and calls within Code Mode.
 - Each delegation creates a restricted ACP child session (`SubagentSessionRegistry` in
   `hrns/server/acp/runtime_subagents.py`) linked to the parent via `subagent_update`
   (carrying `title`, `description`, `capabilities: { cancel: {} }`, `state`, and `cwd`)

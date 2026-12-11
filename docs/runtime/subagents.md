@@ -168,6 +168,8 @@ When a session has a registered [`ModelResolver`][hrns.server.models.ModelResolv
 
 ## Standard ACP child sessions & `#agent` mentions
 
+- In `ask` mode, the parent session requests permission to run `delegate_task` before
+  starting the child, including when the call comes from a Code Mode script.
 - Each delegation creates a restricted ACP child session advertised via `subagent_update` and
   linked from the parent `delegate_task` tool call (`ToolCallContent(type="session")`).
 - Cancelling a child `session_id` (`session/cancel`, or ++x++ in the TUI) cancels only that child;

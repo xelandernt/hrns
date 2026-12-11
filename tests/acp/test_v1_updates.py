@@ -85,6 +85,9 @@ async def test_announced_child_precedes_its_updates_live_and_in_replay(acp: V1Cl
     # https://agentclientprotocol.com/rfds/subagents#announcing-and-updating-an-association
     await acp.initialize(subagents={})
     parent = await acp.new_session()
+    await acp.peer.call(
+        "session/set_config_option", sessionId=parent, configId="permissions", value="all"
+    )
     await acp.prompt(parent, "Delegate work")
     child = check_child_order(acp, parent, 0)
     start = len(acp.peer.messages)
@@ -96,6 +99,9 @@ async def test_child_updates_are_gated_live_and_in_replay(acp: V1Client) -> None
     # https://agentclientprotocol.com/rfds/subagents#capability-negotiation
     await acp.initialize()
     parent = await acp.new_session()
+    await acp.peer.call(
+        "session/set_config_option", sessionId=parent, configId="permissions", value="all"
+    )
     await acp.prompt(parent, "Delegate work")
     await acp.peer.call("session/load", sessionId=parent, **acp.setup_params)
     for message in acp.peer.messages:

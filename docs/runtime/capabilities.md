@@ -334,7 +334,7 @@ agent = Agent[None, str | DeferredToolRequests](
 1. Extends [`READ_ONLY_TOOLS`][hrns.server.approvals.READ_ONLY_TOOLS] with your own read-only tools so they run without prompting.
 
 Default [`READ_ONLY_TOOLS`][hrns.server.approvals.READ_ONLY_TOOLS]: `read_file`, `list_files`,
-`grep`, `read_plan`, `write_plan`, `ask_user_question`, `delegate_task`, `list_models`,
+`grep`, `read_plan`, `write_plan`, `ask_user_question`, `list_models`,
 `load_capability`, `search_tools`, and `read_skill_resource`.
 
 See the [Capabilities API reference](../reference/capabilities.md) for all classes, events, and helpers.
