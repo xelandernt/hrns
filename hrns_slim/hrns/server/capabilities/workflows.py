@@ -17,6 +17,9 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from ..workflow_execution import execute_workflow
 from ..workflow_store import Workflow, WorkflowStore
+from .commands import CommandContext, CommandHandled, SlashCommand
+
+WORKFLOWS_COMMAND = "workflows"
 
 _current_principal: ContextVar[object | None] = ContextVar("hrns_workflow_principal", default=None)
 
@@ -70,20 +73,47 @@ class Workflows(AbstractCapability[AgentDepsT]):
     def get_toolset(self) -> FunctionToolset[AgentDepsT]:
         return self._toolset
 
+    def get_slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
+        return (
+            SlashCommand(
+                name=WORKFLOWS_COMMAND,
+                description="List saved workflows",
+                handler=self._show_workflows,
+            ),
+        )
+
+    async def _show_workflows(self, _ctx: CommandContext[AgentDepsT]) -> CommandHandled:
+        try:
+            workflows = await self._list_definitions()
+        except ToolFailed as exc:
+            return CommandHandled(message=str(exc))
+        if not workflows:
+            return CommandHandled(message="No saved workflows.")
+
+        lines = ["Saved workflows", ""]
+        for workflow in workflows:
+            description = " ".join(workflow.description.split())
+            label = f"{workflow.name} — {description}" if description else workflow.name
+            lines.append(f"- {label}")
+        lines.extend(("", "Ask the agent to run a workflow by name."))
+        return CommandHandled(message="\n".join(lines))
+
     def _scope(self) -> str:
         value = self._principal(_current_principal.get()) if self._principal is not None else None
         return "" if value is None else f"principal:{value}"
 
+    async def _list_definitions(self) -> list[Workflow]:
+        return await asyncio.to_thread(self._store.list_workflows, self._scope())
+
     async def list_workflows(self, name: str | None = None) -> list[dict[str, object]]:
         """List workflows with their revision, input schema and required tools. Pass a name to read its source."""
-        scope = self._scope()
         if name is None:
-            workflows = await asyncio.to_thread(self._store.list_workflows, scope)
+            workflows = await self._list_definitions()
             return [
                 {**workflow.model_dump(exclude={"code"}), "revision": workflow.revision}
                 for workflow in workflows
             ]
-        workflow = await asyncio.to_thread(self._store.get, scope, name)
+        workflow = await asyncio.to_thread(self._store.get, self._scope(), name)
         return [{**workflow.model_dump(), "revision": workflow.revision}]
 
     async def create_workflow(

@@ -57,6 +57,7 @@ class TurnResult(Generic[OutputDataT]):
     stop_reason: schema.StopReason
     output: OutputDataT | None = None
     usage: schema.Usage | None = None
+    workflow_invoked: bool = False
 
 
 @dataclass(frozen=True)
@@ -176,13 +177,17 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     async def session_meta(self) -> dict[str, object]:
         return await self._runtime.config.session_meta()
 
-    async def prepare_prompt(self, prompt: Sequence[PromptContentBlock]) -> bool:
-        """Validate prompt setup when required and return whether the prompt is a slash command."""
-        is_command = self._runtime.commands.is_slash_command(prompt)
-        if self._runtime.commands.requires_model_for_prompt(prompt):
+    async def prepare_prompt(self, prompt: Sequence[PromptContentBlock]) -> str | None:
+        """Validate prompt setup when required and return the matched slash command name."""
+        commands = self._runtime.commands
+        if commands.requires_model_for_prompt(prompt):
             await self._runtime.config.ensure_model_ready(self._runtime.state.model)
             self._runtime.config.check_prompt_setup()
-        return is_command
+        if handled := commands.match_handled_command(prompt):
+            return handled[0].name
+        if builtin := commands.match_builtin_command(prompt):
+            return builtin[0]
+        return None
 
     async def accept_prompt(
         self,
@@ -287,6 +292,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 handle = self._queue.popleft()
                 self._active = handle
                 self._runtime.last_output = None
+                self._runtime.workflow_invoked = False
                 self._publish()
                 with bind_workflow_principal(handle._principal):
                     task = asyncio.create_task(
@@ -298,7 +304,10 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                     self._last_outcome = response.stop_reason
                     self._last_usage = response.usage
                     result = TurnResult[OutputDataT](
-                        response.stop_reason, self._runtime.last_output, response.usage
+                        response.stop_reason,
+                        self._runtime.last_output,
+                        response.usage,
+                        workflow_invoked=self._runtime.workflow_invoked,
                     )
                     for accepted in (handle, *self._joined):
                         accepted._future.set_result(result)
@@ -307,7 +316,9 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                     self._last_usage = None
                     self._cancel_steering()
                     for accepted in (handle, *self._joined):
-                        accepted._future.set_result(TurnResult("cancelled"))
+                        accepted._future.set_result(
+                            TurnResult("cancelled", workflow_invoked=self._runtime.workflow_invoked)
+                        )
                 except Exception as exc:
                     self._last_outcome = "error"
                     self._last_usage = None

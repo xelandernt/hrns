@@ -691,6 +691,12 @@ source reads are available without approval by default. Create, run, replace, an
 delete follow the session approval policy. Running requires the revision returned by
 the catalog, so an approval for one definition cannot execute a replacement.
 
+The capability advertises `/workflows` through ACP `available_commands_update`.
+The command reads the same scoped catalog and returns names and descriptions as
+standard agent message text without calling the model. The user can then ask the
+agent to run a workflow by name in a regular prompt. Listing and invocation
+responses, and approvals for tools called by a workflow, use standard ACP fields.
+
 Each invocation validates the inputs and checks that every declared tool is callable
 by the current agent. The script starts in a fresh Monty sandbox with arguments in
 the `inputs` dictionary. Only the declared tools are exposed. A tool call uses the

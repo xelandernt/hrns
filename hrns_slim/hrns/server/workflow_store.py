@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import sqlite3
+from collections import deque
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from hashlib import sha256
@@ -13,6 +14,39 @@ from pathlib import Path
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_ai import StructuredDict
 from pydantic_ai.exceptions import ToolFailed, UserError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012, UnknownDialect, specification_with
+
+
+def _check_schema_references(schema: dict[str, JsonValue]) -> None:
+    """Resolve references within the schema without retrieving external resources."""
+    dialect = schema.get("$schema")
+    specification = specification_with(dialect) if isinstance(dialect, str) else DRAFT202012
+    root = specification.create_resource(schema)
+    root_uri = root.id() or ""
+    registry = Registry().with_resource(root_uri, root).crawl()
+    pending = deque([(root, registry.resolver(root_uri))])
+    visited: set[int] = set()
+    while pending:
+        resource, resolver = pending.pop()
+        if id(resource.contents) in visited:
+            continue
+        visited.add(id(resource.contents))
+        if isinstance(resource.contents, dict):
+            for keyword in ("$ref", "$dynamicRef", "$recursiveRef"):
+                if isinstance(reference := resource.contents.get(keyword), str):
+                    try:
+                        resolved = resolver.lookup(reference)
+                    except Unresolvable as exc:
+                        raise ValueError(f"unresolved reference {reference!r}") from exc
+                    if not isinstance(resolved.contents, (dict, bool)):
+                        raise ValueError(f"reference {reference!r} must point to a schema")
+                    # JSON pointers can reach schemas outside a dialect's usual subschema keywords.
+                    pending.appendleft(
+                        (specification.create_resource(resolved.contents), resolved.resolver)
+                    )
+        pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
 
 
 class Workflow(BaseModel, frozen=True, allow_inf_nan=False):
@@ -33,8 +67,10 @@ class Workflow(BaseModel, frozen=True, allow_inf_nan=False):
         try:
             if self.input_schema.get("type") != "object":
                 raise ValueError("the root type must be object")
-            return TypeAdapter(StructuredDict(self.input_schema, validate=True))
-        except (UserError, ValueError, TypeError, RecursionError) as exc:
+            validator = TypeAdapter(StructuredDict(self.input_schema, validate=True))
+            _check_schema_references(self.input_schema)
+            return validator
+        except (UnknownDialect, UserError, ValueError, TypeError, RecursionError) as exc:
             raise ToolFailed(f"Invalid workflow input schema: {exc}") from exc
 
     def validate_definition(self) -> None:

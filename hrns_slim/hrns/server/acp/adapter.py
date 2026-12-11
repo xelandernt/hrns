@@ -19,6 +19,7 @@ from hrns.shared.acp_mcp import McpOverAcpCaller, SdkAcpChannel, mcp_envelope
 
 from .._types import PrincipalT
 from ..api_key_login import API_KEY_LOGIN_META, API_KEY_LOGIN_METHOD_SUFFIX
+from ..capabilities.workflows import WORKFLOWS_COMMAND
 from .content import PromptContentBlock
 from .host import RegisteredAgent, Session
 from .runtime import _MODEL_CONFIG_ID, ConfigOptions
@@ -205,11 +206,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
     async def prompt(
         self, session_id: str, prompt: list[PromptContentBlock], **kwargs: object
     ) -> schema.PromptResponse:
+        response, _ = await self.prompt_with_message_id(session_id, prompt)
+        return response
+
+    async def prompt_with_message_id(
+        self, session_id: str, prompt: list[PromptContentBlock]
+    ) -> tuple[schema.PromptResponse, str]:
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
-            is_command = await session.prepare_prompt(prompt)
+            command = await session.prepare_prompt(prompt)
             handle = await session.accept_prompt(
-                prompt, steer=not is_command, principal=self._principal
+                prompt, steer=command is None, principal=self._principal
             )
         try:
             with _store_errors():
@@ -226,10 +233,17 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
                     "The provider rejected authentication. Check its credentials in /providers.",
                 ) from exc
             raise
-        return schema.PromptResponse(
-            stop_reason=result.stop_reason,
-            usage=result.usage,
-            field_meta={"hrns/prompt/messageId": handle.message_id},
+        return (
+            schema.PromptResponse(
+                stop_reason=result.stop_reason,
+                usage=result.usage,
+                field_meta=(
+                    None
+                    if command == WORKFLOWS_COMMAND or result.workflow_invoked
+                    else {"hrns/prompt/messageId": handle.message_id}
+                ),
+            ),
+            handle.message_id,
         )
 
     async def cancel(self, session_id: str, **kwargs: object) -> None:

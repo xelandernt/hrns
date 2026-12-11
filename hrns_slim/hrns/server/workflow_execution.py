@@ -7,14 +7,14 @@ from dataclasses import dataclass, replace
 
 from pydantic import JsonValue, ValidationError
 from pydantic_ai import RunContext
-from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai_harness._code_tools import BUILTIN_NAMES, can_be_sandboxed, sanitize_tool_name
 from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE, CodeModeToolset
 
-from .code_mode import bind_code_script, current_code_script
+from .code_mode import RUN_WORKFLOW_TOOL_NAME, bind_code_script, current_code_script
 from .workflow_store import Workflow
 
 
@@ -46,13 +46,13 @@ async def execute_workflow(
     ctx: RunContext[AgentDepsT], workflow: Workflow, arguments: dict[str, JsonValue]
 ) -> object:
     active = current_code_script()
-    if active is not None and active.tool_name == "run_workflow":
+    if active is not None and active.tool_name == RUN_WORKFLOW_TOOL_NAME:
         raise ToolFailed("A workflow cannot call another workflow.")
 
     try:
         workflow.input_validator().validate_python(arguments)
         json.dumps(arguments, allow_nan=False)
-    except (ValidationError, ValueError, RecursionError) as exc:
+    except (UserError, ValidationError, ValueError, RecursionError) as exc:
         raise ToolFailed(f"Invalid arguments for workflow {workflow.name!r}: {exc}") from exc
 
     manager = ctx.tool_manager
@@ -92,7 +92,9 @@ async def execute_workflow(
         dynamic_catalog=False,
     )
     code = f"inputs = {arguments!r}\n{workflow.code}"
-    call = ToolCallPart("run_workflow", {"code": workflow.code}, tool_call_id=ctx.tool_call_id)
+    call = ToolCallPart(
+        RUN_WORKFLOW_TOOL_NAME, {"code": workflow.code}, tool_call_id=ctx.tool_call_id
+    )
     with bind_code_script(ctx.run_id, call):
         async with runner:
             tools = await runner.get_tools(ctx)

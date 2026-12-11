@@ -122,7 +122,7 @@ class SubagentSessionRegistry:
         script = current_code_script()
         if script is not None and tool_call_id not in self._turn.started:
             fields = self._build_tool_fields(call, self._cwd)
-            excerpt, meta = script_call_details(script, call)
+            excerpt, script_meta = script_call_details(script, call)
             self._turn.started.add(tool_call_id)
             self._turn.code_calls.setdefault(
                 (self._parent_session_id, script.tool_call_id), set()
@@ -138,7 +138,7 @@ class SubagentSessionRegistry:
                     content=[*(fields.content or ()), *excerpt] or None,
                     locations=fields.locations,
                     raw_input=tool_input(call),
-                    meta=meta,
+                    meta=script_meta,
                 ),
             )
         child_session_id = f"{self._parent_session_id}:sub:{uuid4().hex[:12]}"

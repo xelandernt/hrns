@@ -18,6 +18,7 @@ _script: ContextVar[tuple[str | None, ToolCallPart] | None] = ContextVar(
 )
 _DIRECT_TOOLS = frozenset({"ask_user_question", "load_capability", "search_tools"})
 RUN_CODE_KIND = "code_mode.run_code"
+RUN_WORKFLOW_TOOL_NAME = "run_workflow"
 
 _CODE_MODE_EFFICIENCY_INSTRUCTIONS = (
     "Code Mode efficiency:\n"
@@ -42,7 +43,7 @@ class _CodeModeEfficiency(AbstractCapability[AgentDepsT]):
 
 @dataclass(kw_only=True)
 class NestedToolCompleted(CapabilityEvent, namespace="hrns.code_mode", name="tool_completed"):
-    script_id: str
+    script_id: str | None
     call: ToolCallPart
     output: object
 
@@ -94,7 +95,11 @@ def code_script_tracking(_ctx: RunContext[AgentDepsT]) -> Hooks[AgentDepsT]:
         ):
             await ctx.emit(
                 NestedToolCompleted(
-                    script_id=active[1].tool_call_id,
+                    script_id=(
+                        None
+                        if active[1].tool_name == RUN_WORKFLOW_TOOL_NAME
+                        else active[1].tool_call_id
+                    ),
                     call=call,
                     output=result.return_value if isinstance(result, ToolReturn) else result,
                 )

@@ -81,6 +81,13 @@ class _SupportsSessionUsage(Protocol):
     def session_last_usage(self, session_id: str) -> v1.Usage | None: ...
 
 
+@runtime_checkable
+class _SupportsPromptMessageId(Protocol):
+    async def prompt_with_message_id(
+        self, session_id: str, prompt: list[PromptContentBlock]
+    ) -> tuple[v1.PromptResponse, str]: ...
+
+
 #: ``hrns/session/state`` is served as a standard v2 ``state_update`` instead.
 _STATE_NOTIFICATION = "hrns/session/state"
 
@@ -734,7 +741,11 @@ class AcpV2Bridge(AcpClient):
         # fall back to a fresh id for adapters that do not report one.
         fallback_id = uuid.uuid4().hex
         self._messages[(session_id, "user")] = fallback_id
-        response = await self._adapter.prompt(session_id=session_id, prompt=_content_blocks(prompt))
+        blocks = _content_blocks(prompt)
+        if isinstance(self._adapter, _SupportsPromptMessageId):
+            _, message_id = await self._adapter.prompt_with_message_id(session_id, blocks)
+            return _V2.PromptResponse(message_id=message_id)
+        response = await self._adapter.prompt(session_id=session_id, prompt=blocks)
         raw_meta = getattr(response, "field_meta", None)
         assigned = raw_meta.get("hrns/prompt/messageId") if isinstance(raw_meta, dict) else None
         message_id = assigned if isinstance(assigned, str) and assigned else fallback_id

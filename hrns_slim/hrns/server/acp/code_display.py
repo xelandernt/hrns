@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from acp import schema
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
+from ..code_mode import RUN_WORKFLOW_TOOL_NAME
 from . import updates
 from .runtime_types import _shell_tool_result, _ShellOutcome, _ToolCallFields
 from .serialize import MAX_RAW_FIELD_CHARS, bounded_jsonable, bounded_shell_output
@@ -24,12 +25,15 @@ def tool_input(call: ToolCallPart) -> object:
 
 def script_call_details(
     script: ToolCallPart, call: ToolCallPart
-) -> tuple[list[updates.ToolCallContent], dict[str, object]]:
+) -> tuple[list[updates.ToolCallContent], dict[str, object] | None]:
     info: dict[str, object] = {"script_id": script.tool_call_id}
+    meta: dict[str, object] | None = (
+        None if script.tool_name == RUN_WORKFLOW_TOOL_NAME else {CODE_CALL_META: info}
+    )
     content: list[updates.ToolCallContent] = []
     source = script.args_as_dict().get("code")
     if not isinstance(source, str) or len(source) > MAX_RAW_FIELD_CHARS:
-        return content, {CODE_CALL_META: info}
+        return content, meta
 
     # Harness does not forward Monty's source position to the approval handler.
     # Infer candidate sites from direct calls. A non-call reference may alias
@@ -38,7 +42,7 @@ def script_call_details(
     try:
         syntax = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
-        return content, {CODE_CALL_META: info}
+        return content, meta
     reference_count = 0
     call_sites: list[tuple[int, int]] = []
     for node in ast.walk(syntax):
@@ -49,7 +53,7 @@ def script_call_details(
         ):
             call_sites.append((node.lineno, node.end_lineno or node.lineno))
     if not call_sites or len(call_sites) != reference_count:
-        return content, {CODE_CALL_META: info}
+        return content, meta
 
     candidates = sorted(set(call_sites))
     if len(candidates) > 1:
@@ -65,7 +69,7 @@ def script_call_details(
         if last >= first + 4:
             excerpt += "\n  …"
         content.append(updates.tool_text_content(f"Possible Python call site\n{excerpt}"))
-    return content, {CODE_CALL_META: info}
+    return content, meta
 
 
 def nested_tool_updates(
@@ -81,7 +85,7 @@ def nested_tool_updates(
     calls = metadata.get("tool_calls")
     returns = metadata.get("tool_returns")
     if (
-        part.tool_name in {"run_code", "run_workflow"}
+        part.tool_name in {"run_code", RUN_WORKFLOW_TOOL_NAME}
         and isinstance(calls, dict)
         and isinstance(returns, dict)
     ):
@@ -92,7 +96,7 @@ def nested_tool_updates(
             succeeded = isinstance(result, ToolReturnPart) and result.outcome == "success"
             yield from settle_nested_tool(
                 call,
-                part.tool_call_id,
+                part.tool_call_id if part.tool_name == "run_code" else None,
                 "completed" if succeeded and call.tool_call_id not in denied else "failed",
                 result.content if isinstance(result, ToolReturnPart) else None,
                 fields_for,
@@ -107,7 +111,7 @@ def nested_tool_updates(
 
 def settle_nested_tool(
     call: ToolCallPart,
-    script_id: str,
+    script_id: str | None,
     status: schema.ToolCallStatus,
     output: object,
     fields_for: Callable[[ToolCallPart], _ToolCallFields],
@@ -130,7 +134,7 @@ def settle_nested_tool(
             content=fields.content,
             locations=fields.locations,
             raw_input=bounded_jsonable(call.args),
-            meta={CODE_CALL_META: {"script_id": script_id}},
+            meta={CODE_CALL_META: {"script_id": script_id}} if script_id is not None else None,
         )
     resulted.add(call_id)
     content = meta = None
@@ -140,5 +144,9 @@ def settle_nested_tool(
         if call.tool_name == "shell" and isinstance(output, str):
             raw_output = bounded_shell_output(output)
     yield updates.update_tool_call(
-        tool_call_id=call_id, status=status, content=content, raw_output=raw_output, meta=meta
+        tool_call_id=call_id,
+        status=status,
+        content=content,
+        raw_output=raw_output,
+        meta=meta if script_id is not None else None,
     )

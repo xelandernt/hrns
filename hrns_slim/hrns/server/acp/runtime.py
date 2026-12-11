@@ -61,7 +61,13 @@ from hrns.server.capabilities import (
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
-from ..code_mode import bind_code_mode, code_mode_for_run, code_script_tracking, current_code_script
+from ..code_mode import (
+    RUN_WORKFLOW_TOOL_NAME,
+    bind_code_mode,
+    code_mode_for_run,
+    code_script_tracking,
+    current_code_script,
+)
 from ..models import ModelResolver, merge_settings
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
@@ -143,6 +149,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
     ) -> None:
         self._agent = agent
         self.last_output: OutputDataT | None = None
+        self.workflow_invoked = False
         self.agent_id = agent_id
         self.observer: RunObserver | None = None
         self.on_state: Callable[[], None] = lambda: None
@@ -747,6 +754,11 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     ) as stream:
 
                         async def emit(event: AgentStreamEvent) -> None:
+                            if (
+                                isinstance(event, FunctionToolCallEvent)
+                                and event.part.tool_name == RUN_WORKFLOW_TOOL_NAME
+                            ):
+                                self.workflow_invoked = True
                             await self.events.emit_event(turn, event)
                             # A tool call means its request completed, so the gauge can
                             # follow the turn instead of waiting for it to end.
