@@ -46,6 +46,18 @@ impl App {
         true
     }
 
+    /// Queue the composer's prompt for the connection the chat is moving to. The prompt is
+    /// checked against that connection's setup when it is sent, not against this one's.
+    pub(super) fn enqueue_for_connection_change(&mut self, text: String) {
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        if let Some(prompt) = self.take_prompt(text) {
+            self.draft.submit();
+            self.queue.push_back(QueuedEntry::Prompt(prompt));
+        }
+    }
+
     pub(super) fn enqueue_nested(&mut self, text: &str) {
         if let Some(entry) = self.prepare_nested_queued_entry(text) {
             self.queue.push_back(entry);
@@ -118,6 +130,8 @@ impl App {
 
     fn queue_paused(&self) -> bool {
         !self.ready
+            // The prompt belongs to the connection the chat is about to move to.
+            || self.connection_changing()
             || self.turns > 0
             || self.remote_busy()
             || self.preparing_switch
@@ -162,7 +176,8 @@ impl App {
                     if self.local_effects.iter().any(|effect| {
                         matches!(
                             effect,
-                            LocalEffect::Connect(_)
+                            LocalEffect::Connect { .. }
+                                | LocalEffect::OpenProfile { .. }
                                 | LocalEffect::Reconnect
                                 | LocalEffect::Switch(_)
                                 | LocalEffect::TerminalAuth { .. }

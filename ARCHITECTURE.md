@@ -529,8 +529,8 @@ the current workspace.
 `/connect` switches the active ACP transport. Native accepts a WebSocket URL
 or `local` and an optional workspace. The browser accepts a WebSocket URL.
 WebSocket connections use TLS outside loopback. Native startup bearer
-credentials stay scoped to the startup endpoint. Switching creates a session
-and clears local prompts queued for the previous session. Native `wss://`
+credentials stay scoped to the startup endpoint. Switching creates a session;
+prompts queued while the switch was pending are sent there. Native `wss://`
 connections support HTTP CONNECT proxies selected from `HTTPS_PROXY`,
 `HTTP_PROXY`, then `ALL_PROXY`, preferring the lowercase variant of each.
 `NO_PROXY`/`no_proxy` and loopback endpoints bypass the proxy. Proxy URL
@@ -541,14 +541,94 @@ to the proxy. The ACP bearer token is sent only inside endpoint TLS.
 shows a session list and details for the selection. Escape or Ctrl+G returns to
 the chat. The list groups sessions by workspace, ordered by each workspace's
 latest session activity. Search filters paged ACP summaries by title, ID, and workspace.
-Tab switches between the current
-workspace and all accessible workspaces. On a Harness server the view refreshes
+The list always covers every accessible workspace.
+
+The header carries one tab per connection profile: `local` (the built-in runtime), each
+`[profile.<name>]` in the configuration document, and the chat's own connection when it
+belongs to no saved profile (an ad-hoc `--server`, `--stdio` or `/connect` target, named by
+host or program), in document order. A dot marks the chat's tab, a name shared by two tabs
+is qualified by kind (`local (built-in)`, `local (profile)`), and a row too wide for the
+terminal scrolls to keep the shown tab visible. Tab and Shift+Tab move between tabs. The
+chat's tab lists through the chat connection. Any other tab immediately opens a separate,
+list-only browsing connection (`acp::browse`): it initializes, reports list and activity
+support, and answers `session/list` pages; it never opens a session and advertises no client
+capability, so the agent asks it for nothing. Only one browsing connection exists at a time. It closes when the view closes or shows
+another tab, so Escape returns to the unchanged chat. Ctrl-R in a browsed tab reopens its
+connection. Opening a session or creating one (Ctrl+N) in a browsed tab moves the chat
+connection to that profile and makes it the connection a bare `hrns` reopens. Rename and
+delete work only on the chat's tab; other tabs explain that a session must be opened there
+first.
+
+The native client reads profiles from the same document the launcher does, re-reading the
+profile names each time the view opens. It resolves a profile when its tab is shown or the
+chat moves to it, on a thread of its own, because a keychain read may wait for the user; the
+keyring cache is locked only to read or store an entry, so one pending prompt holds up no
+other profile, a second lookup of a secret being read waits for that read's answer instead
+of prompting again, and nothing waits for a pending read when the TUI quits. These threads
+are named `profile-resolver`; the terminal's panic hook skips them, so a panic there becomes
+an error in the transcript and leaves the screen intact. A connection change
+(`/connect`, or opening a session on another tab) gets a request id. The terminal loop applies
+the prepared endpoint only if it is still the latest request and no turn, fork or switch has
+started meanwhile. A superseded request is dropped silently; a blocked one is dropped with a
+warning. From the request until the new session is ready (or the change ends otherwise) the
+prompt queue holds, and a prompt sent meanwhile joins the queue instead of going to the old
+session; it is checked against the new connection's model setup when it is sent, not against
+the old one's. While the change is being prepared the status keeps naming it. The connection
+change keeps the queue, so those prompts go to the new connection once its session is ready,
+or to the current one when the change fails, is blocked, or the stdio profile's workspace
+cannot be entered. If the new connection itself closes before its session is ready, the
+queue is cleared with a note, so the prompts never reach a session opened later elsewhere.
+`/clear-queue` also cancels a change still being prepared, such as one waiting on an
+unanswered keychain prompt. A lookup that fails
+unexpectedly still answers, so a change never stays pending. All connection state (the active
+target, the working directory of a stdio chat, `last_connection`) changes on that loop.
+Parsing follows the launcher's `Profile` model: unknown keys and an unknown `transport` or
+`client_io` are errors, text is trimmed, and `token`/`env` values resolve like
+`secret_value` (literals, `env:VAR`, `keyring:service/account`; an empty value is none, so
+an empty token sends no credentials). Successful keyring reads are kept for the life of the
+process because macOS may ask permission for each read. Each profile table is read on its
+own, so errors (a malformed table, a missing secret, an unreachable server) appear in that
+tab only. A profile's `client_io`, `cwd`/`remote_cwd` and `model_options` apply when the
+chat moves to it; the `local` tab uses `[tui].client_io` and `local_model_options`.
+`/connect local` reconnects to the startup connection when it is local (the built-in runtime
+or a stdio agent, under its own tab and identity), and opens the `local` tab's endpoint when
+the terminal started on a remote server. Built-in-style stdio profiles (`hrns agent`, `-m hrns.server.runtime`)
+are reached through the local endpoint, like the launcher.
+
+The launcher tells the TUI what it cannot know on its own. `--connection` names the startup
+connection's tab. `--builtin` is this installation's local-server command
+(`python -m hrns.local_server`), so the `local` tab never depends on `hrns` being on `PATH`.
+`--launch-cwd` is where the user ran `hrns`, the default directory of local tabs, since the
+launcher moves into a stdio profile's directory before starting the TUI. The startup
+profile's resolved `env` values that differ from the user's environment are passed as
+`HRNS_TUI_STARTUP_ENV_<NAME>`, leaving the user's own variables untouched. At startup, before
+any thread exists, the TUI moves those variables (non-UTF-8 values are reported, not passed)
+and `HRNS_TUI_TOKEN` out of its environment and onto the startup target, so agents, servers
+and MCP servers it starts for other profiles never inherit the startup profile's secrets or
+overrides. Because that edit is only sound with a single thread, `hrns_tui::run` is an
+`unsafe fn` that `main` calls first. `~` and `~user` in a profile's `cwd` expand like
+`os.path.expanduser`, including the password-database fallback when `HOME` is unset, and a
+remote workspace, from a profile or `/connect`, must be absolute by the platform's
+`Path::is_absolute`. The web client has
+no profiles; its Agents view shows only its own connection.
+
+The chat connection's targets and worker loop live in `native/connect.rs`, profile reading in
+`native/profiles.rs`, and the browsing worker in `native/browse.rs`. A browsed stdio agent
+starts in its profile's working directory (checked first, so a missing directory is named as
+such) and leads its own process group. Its last standard-error line is added to a connection
+error. When browsing ends, the group, agent included, receives SIGTERM and, if any member is
+still alive two seconds later, SIGKILL; the terminating thread holds and reaps the agent, so
+its id stays reserved until then and no zombie outlives it; on Windows `taskkill /T` ends the tree from a thread that holds the
+agent's handle. The TUI waits for these before it exits. A chat disconnect marks only the
+chat's tab as disconnected, and a chat that moves to another profile while the view shows
+the old or the new chat tab re-reads that tab, waiting for the new connection. On a Harness server the view refreshes
 while open, showing running, waiting for input, and attached-elsewhere states.
 Selecting a session loads it and releases the previous attachment. Native
 WebSocket and browser clients reattach the previous session if the switch fails
 and the server supports loading that session. Background
-status is visible in this view. Ctrl+N creates a session in the current
-workspace or opens an editable workspace path in the all-workspaces view.
+status is visible in this view. Ctrl+N opens an editable workspace path when the tab's
+agent manages sessions, prefilled with the chat's workspace or the browsed profile's
+default; otherwise it creates a session in that workspace directly.
 Path completion matches local directories on local connections and known
 workspace paths on remote connections. Delete confirms the selected session's
 name and workspace before requesting deletion. Deleting the current session
@@ -1393,7 +1473,8 @@ authenticated remote mount.
 
 A bare `hrns` reconnects to the connection this terminal used last instead of always
 defaulting to the built-in model. The identity is one string in the document's `[tui]`
-section, written by the Python dispatcher through `HrnsConfig.save()`: `builtin` for the
+section, written by the Python dispatcher through `HrnsConfig.save()`, and by the native
+client when the chat moves to a profile tab or `/connect local`: `builtin` for the
 built-in runtime, a profile name for a saved stdio or remote target. An ad-hoc
 `--server`/`--stdio` command line is not remembered, because it belongs to no file and
 there would be nothing to reopen. The identity never carries a working directory: a

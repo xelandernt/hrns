@@ -15,7 +15,7 @@ use toml_edit::{Item, Table, TableLike, value};
 use crate::acp::{Event, Events};
 use crate::options;
 
-type SavedModelOptions = BTreeMap<String, BTreeMap<String, String>>;
+pub(crate) type SavedModelOptions = BTreeMap<String, BTreeMap<String, String>>;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ModelOptionsProfile {
@@ -32,6 +32,16 @@ fn read_values<'de, D: serde::Deserializer<'de>>(
 }
 
 impl ModelOptionsProfile {
+    /// Options saved under `[profile.<profile>.model_options]`, or `local_model_options` when
+    /// `profile` is `None`, in the document at `path`.
+    pub fn new(path: PathBuf, profile: Option<String>, values: SavedModelOptions) -> Self {
+        Self {
+            path,
+            profile,
+            values: Arc::new(Mutex::new(values)),
+        }
+    }
+
     pub async fn restore(
         &self,
         connection: &ConnectionTo<Agent>,

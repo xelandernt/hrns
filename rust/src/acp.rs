@@ -49,12 +49,12 @@ pub use rpc::request_error;
 pub use tools::{ToolDisplay, status_label};
 pub use types::{
     Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, ApprovalScript,
-    AuthChoice, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget, Connection,
-    CursorAnchorKind, CursorEvent, Event, Events, ExecutionState, ExecutionStatus, ModelChange,
-    NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent, PlanUpdateEvent,
-    ProviderEdit, ProviderInfo, Services, SessionActivity, SessionConnection, SessionPage,
-    SessionTarget, SubagentEvent, SubagentPhase, SubagentStreamEvent, TerminalAuthRequest,
-    session_activity,
+    AuthChoice, Browse, BrowseInfo, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget,
+    Connection, CursorAnchorKind, CursorEvent, Event, Events, ExecutionState, ExecutionStatus,
+    ModelChange, NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent,
+    PlanUpdateEvent, ProfileId, ProviderEdit, ProviderInfo, Services, SessionActivity,
+    SessionConnection, SessionPage, SessionTarget, SubagentEvent, SubagentPhase,
+    SubagentStreamEvent, TerminalAuthRequest, session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};
@@ -441,6 +441,67 @@ pub async fn connect(
                 provider,
             )
             .await
+        })
+        .await
+}
+
+/// One page request on a browsing connection.
+#[cfg(not(target_family = "wasm"))]
+pub struct BrowsePage {
+    /// The App's session-list request this page answers.
+    pub request_id: u64,
+    pub cursor: Option<String>,
+}
+
+/// Serve the Agents view's browsing connection: initialize, report what the agent supports,
+/// then answer session-list pages until `pages` closes. It never opens a session.
+#[cfg(not(target_family = "wasm"))]
+pub async fn browse(
+    transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
+    generation: u64,
+    mut pages: mpsc::UnboundedReceiver<BrowsePage>,
+    events: Events,
+    mut info: BrowseInfo,
+) -> Result<(), Error> {
+    use agent_client_protocol::v1::schema::ListSessionsRequest;
+
+    Client
+        .v1()
+        .name("hrns")
+        .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+            // A list-only client: it advertises no capability, so the agent asks it for nothing.
+            let initialized = connection
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(ClientCapabilities::new())
+                        .client_info(Implementation::new("hrns", env!("CARGO_PKG_VERSION"))),
+                )
+                .block_task()
+                .await?;
+            let list_supported = initialized
+                .agent_capabilities
+                .session_capabilities
+                .list
+                .is_some();
+            info.managed_sessions &= meta_flag(initialized.meta.as_ref(), "hrns/session/activity");
+            let _ = events.unbounded_send(Event::BrowseReady { generation, info });
+            while let Some(BrowsePage { request_id, cursor }) = pages.next().await {
+                let result = if list_supported {
+                    connection
+                        .send_request(ListSessionsRequest::new().cursor(cursor))
+                        .block_task()
+                        .await
+                        .map(|page| SessionPage {
+                            items: page.sessions,
+                            cursor: page.next_cursor,
+                        })
+                        .map_err(|error| request_error(&error))
+                } else {
+                    Err("The agent does not advertise session listing".into())
+                };
+                let _ = events.unbounded_send(Event::Sessions { request_id, result });
+            }
+            Ok(())
         })
         .await
 }

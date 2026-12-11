@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use agent_client_protocol::v1::schema::SessionInfo;
 
-use super::{Picker, Row, SessionDetails, Source};
-use crate::acp::{Action, ExecutionStatus, SessionPage, session_activity};
-use crate::app::App;
+use super::{BrowseState, Picker, Row, SessionDetails, Source};
+use crate::acp::{Action, Browse, ExecutionStatus, SessionPage, session_activity};
+use crate::app::{App, LocalEffect};
 
 impl App {
     pub(in crate::app) fn show_sessions(&mut self) {
@@ -12,7 +12,8 @@ impl App {
             source: Source::Sessions {
                 items: Vec::new(),
                 cursor: None,
-                all_workspaces: self.features.managed_sessions,
+                profile: self.profile.clone(),
+                browse: None,
                 loading: false,
                 error: None,
                 refresh: None,
@@ -23,46 +24,60 @@ impl App {
             selected: 0,
             provider_tab: 0,
         });
+        self.push_local_effect(LocalEffect::LoadProfiles);
         self.request_sessions(false);
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub fn refresh_agents(&mut self) {
-        if self.features.managed_sessions
-            && self.ready
-            && let Some(Picker {
-                source:
-                    Source::Sessions {
-                        loading: false,
-                        error: None,
-                        refresh,
-                        ..
-                    },
-                ..
-            }) = &mut self.picker
+        let chat_live = self.features.managed_sessions && self.ready;
+        if let Some(Picker {
+            source:
+                Source::Sessions {
+                    loading: false,
+                    error: None,
+                    refresh,
+                    browse,
+                    ..
+                },
+            ..
+        }) = &mut self.picker
         {
-            *refresh = Some(Vec::new());
-            self.request_sessions(false);
+            let live = match browse {
+                Some(state) => state
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.managed_sessions),
+                None => chat_live,
+            };
+            if live {
+                *refresh = Some(Vec::new());
+                self.request_sessions(false);
+            }
         }
     }
 
     pub(in crate::app) fn load_waiting_sessions(&mut self) {
         if matches!(
             self.picker.as_ref().map(|picker| &picker.source),
-            Some(Source::Sessions { loading: true, .. })
+            Some(Source::Sessions {
+                loading: true,
+                browse: None,
+                ..
+            })
         ) {
             self.request_sessions(false);
         }
     }
 
-    pub(super) fn request_sessions(&mut self, next: bool) {
+    pub(in crate::app) fn request_sessions(&mut self, next: bool) {
         let Some(Picker {
             source:
                 Source::Sessions {
                     loading,
                     error,
                     cursor,
-                    all_workspaces,
+                    browse,
                     ..
                 },
             ..
@@ -71,17 +86,28 @@ impl App {
             return;
         };
         self.session_request = self.session_request.wrapping_add(1);
+        let cursor = if next { cursor.clone() } else { None };
+        if let Some(state) = browse {
+            // Pages are requested once the browsing connection reports it is ready.
+            if state.info.is_some() {
+                self.local_effects
+                    .push_back(LocalEffect::Browse(Browse::List {
+                        generation: state.generation,
+                        request_id: self.session_request,
+                        cursor,
+                    }));
+            }
+            *loading = true;
+            *error = None;
+            return;
+        }
         if self.ready && !self.preparing_switch {
             *loading = self
                 .actions
                 .unbounded_send(Action::ListSessions {
                     request_id: self.session_request,
-                    cursor: if next { cursor.clone() } else { None },
-                    cwd: if *all_workspaces {
-                        None
-                    } else {
-                        self.workspace.as_ref().map(Into::into)
-                    },
+                    cursor,
+                    cwd: None,
                 })
                 .is_ok();
             *error = (!*loading).then(|| "Connect to an agent to list sessions".into());
@@ -170,9 +196,17 @@ impl App {
         }
     }
 
+    /// Results of renames and deletions arrive from the chat connection, so they only change
+    /// the list while the chat's tab is shown.
     pub(in crate::app) fn remove_agent_session(&mut self, id: &str) {
         let Some(Picker {
-            source: Source::Sessions { items, refresh, .. },
+            source:
+                Source::Sessions {
+                    items,
+                    refresh,
+                    browse: None,
+                    ..
+                },
             ..
         }) = &mut self.picker
         else {
@@ -191,7 +225,13 @@ impl App {
                 .map(|row| row.value.clone())
         });
         let Some(Picker {
-            source: Source::Sessions { items, refresh, .. },
+            source:
+                Source::Sessions {
+                    items,
+                    refresh,
+                    browse: None,
+                    ..
+                },
             ..
         }) = &mut self.picker
         else {
@@ -228,19 +268,25 @@ impl App {
         }
     }
 
-    pub(super) fn session_picker_rows(&self, items: &[SessionInfo]) -> Vec<Row> {
+    pub(super) fn session_picker_rows(
+        &self,
+        items: &[SessionInfo],
+        browse: Option<&BrowseState>,
+    ) -> Vec<Row> {
+        let managed = browse.map_or(self.features.managed_sessions, |state| {
+            state
+                .info
+                .as_ref()
+                .is_some_and(|info| info.managed_sessions)
+        });
         workspace_sessions(items)
             .into_iter()
             .map(|item| {
                 let value = item.session_id.to_string();
-                let active = self.session.as_deref() == Some(&value);
+                let active = browse.is_none() && self.session.as_deref() == Some(&value);
                 let session = SessionDetails {
                     workspace: item.cwd.display().to_string(),
-                    activity: self
-                        .features
-                        .managed_sessions
-                        .then(|| session_activity(item))
-                        .flatten(),
+                    activity: managed.then(|| session_activity(item)).flatten(),
                     updated: item
                         .updated_at
                         .as_ref()

@@ -152,6 +152,21 @@ pub fn save_preferences(explicit: Option<&Path>, preferences: &Preferences) -> i
     })
 }
 
+/// Record the connection a bare `hrns` launch reopens, as the Python launcher does.
+pub fn save_last_connection(path: &Path, identity: &str) -> io::Result<()> {
+    edit(path, |document| {
+        if !document.contains_key("tui") {
+            document.insert("tui", Item::Table(Table::new()));
+        }
+        document
+            .get_mut("tui")
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| io::Error::other("Expected a table for tui"))?
+            .insert("last_connection", value(identity));
+        Ok(())
+    })
+}
+
 pub fn edit(
     path: &Path,
     update: impl FnOnce(&mut DocumentMut) -> io::Result<()>,

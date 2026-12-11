@@ -7,7 +7,7 @@ use agent_client_protocol::v1::schema::{
 
 use super::{App, Key, agents_actions::SessionDialog, mcp_view::McpDetails};
 use crate::{
-    acp::{ModelChange, SessionActivity, session_activity},
+    acp::{BrowseInfo, ModelChange, ProfileId, SessionActivity, session_activity},
     options,
     preferences::ApprovalMode,
     transcript::Role,
@@ -17,7 +17,10 @@ pub(super) enum Source {
     Sessions {
         items: Vec<SessionInfo>,
         cursor: Option<String>,
-        all_workspaces: bool,
+        /// The profile tab being shown.
+        profile: ProfileId,
+        /// The browsing connection serving `profile`, or `None` when it is the chat's.
+        browse: Option<BrowseState>,
         loading: bool,
         error: Option<String>,
         refresh: Option<Vec<SessionInfo>>,
@@ -46,6 +49,13 @@ pub(super) enum Source {
     SubAgents,
     SubagentSessions,
     Mcp(Option<McpDetails>),
+}
+
+/// A browsing connection opened for another profile's tab.
+pub(super) struct BrowseState {
+    pub generation: u64,
+    /// What the agent reported; `None` until it is connected.
+    pub info: Option<BrowseInfo>,
 }
 
 pub(super) struct Picker {
@@ -115,6 +125,10 @@ impl Picker {
             Source::Sessions {
                 error: Some(error), ..
             } => error,
+            Source::Sessions {
+                browse: Some(BrowseState { info: None, .. }),
+                ..
+            } if empty => "Connecting…",
             Source::Sessions { loading: true, .. } if empty => "Loading sessions…",
             Source::Sessions { .. } if empty && self.query.is_empty() => "No saved sessions",
             Source::Skills if empty && self.query.is_empty() => "No skills available",
@@ -387,7 +401,9 @@ impl App {
                     }
                 })
                 .collect(),
-            Source::Sessions { items, .. } => self.session_picker_rows(items),
+            Source::Sessions { items, browse, .. } => {
+                self.session_picker_rows(items, browse.as_ref())
+            }
             Source::Setting(category) => self
                 .options
                 .iter()
@@ -442,17 +458,42 @@ impl App {
             let Some(row) = rows.get(picker.selected) else {
                 return;
             };
-            if let Source::Sessions { items, .. } = &picker.source {
+            if let Source::Sessions {
+                items,
+                browse,
+                profile,
+                ..
+            } = &picker.source
+            {
                 if let Some(info) = items
                     .iter()
                     .find(|info| info.session_id.0.as_ref() == row.value)
                 {
-                    if self.features.managed_sessions
+                    let managed = browse
+                        .as_ref()
+                        .map_or(self.features.managed_sessions, |state| {
+                            state
+                                .info
+                                .as_ref()
+                                .is_some_and(|info| info.managed_sessions)
+                        });
+                    if managed
                         && session_activity(info).is_some_and(|state| state.attached_elsewhere)
                     {
                         return;
                     }
                     let cwd = info.cwd.clone();
+                    if browse.is_some() {
+                        let profile = profile.clone();
+                        self.open_profile(
+                            profile,
+                            crate::acp::SessionTarget {
+                                cwd: Some(cwd),
+                                session: Some(row.value.clone()),
+                            },
+                        );
+                        return;
+                    }
                     self.picker = None;
                     if !row.active {
                         self.load_session_at(row.value.clone(), Some(cwd));
@@ -563,38 +604,35 @@ impl App {
             self.picker = None;
             return;
         }
-        if let Some(Picker {
-            source:
-                Source::Sessions {
-                    items,
-                    cursor,
-                    all_workspaces,
-                    error,
-                    notice,
-                    refresh,
-                    ..
-                },
-            selected,
-            ..
-        }) = &mut self.picker
+        if matches!(key, Key::Tab | Key::BackTab) && picker.is_agents() {
+            self.cycle_profile(matches!(key, Key::Tab));
+            return;
+        }
+        if matches!(key, Key::Reconnect)
+            && let Some(Picker {
+                source:
+                    Source::Sessions {
+                        profile,
+                        browse,
+                        error,
+                        notice,
+                        refresh,
+                        ..
+                    },
+                ..
+            }) = &mut self.picker
         {
-            if matches!(key, Key::Tab) {
-                items.clear();
-                *notice = None;
-                *cursor = None;
-                *refresh = None;
-                *all_workspaces = !*all_workspaces;
-                *selected = 0;
-                self.request_sessions(false);
-                return;
-            }
-            if matches!(key, Key::Reconnect) {
+            if browse.is_some() {
+                // A browsing connection is reopened, which also retries a failed one.
+                let profile = profile.clone();
+                self.show_profile(profile);
+            } else {
                 *error = None;
                 *notice = None;
                 *refresh = Some(Vec::new());
                 self.request_sessions(false);
-                return;
             }
+            return;
         }
         let Some(picker) = &mut self.picker else {
             return;

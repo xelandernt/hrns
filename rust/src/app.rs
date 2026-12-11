@@ -1,4 +1,5 @@
 mod agents_actions;
+mod agents_profiles;
 mod agents_view;
 mod btw;
 mod commands;
@@ -28,8 +29,8 @@ use ratatui::layout::Rect;
 
 use self::plan::{PlanPanel, PlanState};
 use crate::acp::{
-    Action, AgentCommand, AuthChoice, ClientIoMode, ConnectTarget, ExecutionState,
-    PermissionRequest, PlanUpdateEvent, SessionTarget, TerminalAuthRequest,
+    Action, AgentCommand, AuthChoice, Browse, ClientIoMode, ConnectTarget, ExecutionState,
+    PermissionRequest, PlanUpdateEvent, ProfileId, SessionTarget, TerminalAuthRequest,
 };
 use crate::attachments::Attachment;
 use crate::composer::Composer;
@@ -77,7 +78,22 @@ pub enum LocalEffect {
     Attach(String),
     Reconnect,
     Switch(SessionTarget),
-    Connect(ConnectTarget),
+    /// `request` identifies the change; see `App::connection_resolved`.
+    Connect {
+        request: u64,
+        target: ConnectTarget,
+    },
+    /// Move the chat connection to a profile and open `target` there.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    OpenProfile {
+        request: u64,
+        profile: ProfileId,
+        target: SessionTarget,
+    },
+    /// Read the saved profile names; the answer arrives through `App::profiles_loaded`.
+    LoadProfiles,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Browse(Browse),
     SavePreferences(Preferences),
     #[cfg(not(target_family = "wasm"))]
     SaveCodeModeDefault {
@@ -92,6 +108,8 @@ pub struct Startup {
     pub theme: Option<String>,
     #[cfg(not(target_family = "wasm"))]
     pub code_mode_default: Option<bool>,
+    /// The profile tab the startup connection belongs to.
+    pub profile: ProfileId,
 }
 
 impl Default for Startup {
@@ -101,6 +119,7 @@ impl Default for Startup {
             theme: None,
             #[cfg(not(target_family = "wasm"))]
             code_mode_default: None,
+            profile: ProfileId::AdHoc(String::new()),
         }
     }
 }
@@ -408,6 +427,15 @@ struct CursorState {
     forkable: bool,
 }
 
+/// A prepared connection change on its way to a ready session. Prompts queue until it ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionChange {
+    /// Sent to the connection worker, which has not switched yet.
+    Applying,
+    /// The worker switched and is opening the new session.
+    Connecting,
+}
+
 pub struct App {
     destination: String,
     workspace: Option<PathBuf>,
@@ -477,6 +505,18 @@ pub struct App {
     btw: Option<btw::BtwModal>,
     btw_request: u64,
     session_request: u64,
+    /// The profile the chat connection belongs to.
+    profile: ProfileId,
+    /// Saved profile names, as last read from the configuration document.
+    saved_profiles: Vec<String>,
+    browse_generation: u64,
+    connection_request: u64,
+    /// The connection change still being prepared; only the latest one may happen.
+    pending_connection: Option<u64>,
+    /// How far a prepared connection change has got, until its session is ready.
+    switching: Option<ConnectionChange>,
+    /// The Agents view's open browsing connection, if any.
+    browsing: Option<u64>,
     preferences: Preferences,
     theme: String,
     approval_mode: ApprovalMode,
@@ -574,6 +614,13 @@ impl App {
             btw: None,
             btw_request: 0,
             session_request: 0,
+            profile: startup.profile,
+            saved_profiles: Vec::new(),
+            browse_generation: 0,
+            connection_request: 0,
+            pending_connection: None,
+            switching: None,
+            browsing: None,
             preferences,
             theme,
             approval_mode: ApprovalMode::Ask,

@@ -6,13 +6,14 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, List, ListState, Paragraph, Row as TableRow, Table,
     TableState, Wrap,
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::App;
 use super::agents_actions::{
     DeleteDialog, DeleteProgress, RenameDialog, RenameProgress, SessionDialog, WorkspaceInput,
 };
 use super::picker::{Picker, Row, SessionDetails, Source};
-use crate::acp::ExecutionStatus;
+use crate::acp::{ExecutionStatus, ProfileId};
 use crate::composer::Composer;
 use crate::theme::Palette;
 
@@ -25,7 +26,7 @@ impl App {
         palette: &Palette,
     ) {
         let Source::Sessions {
-            all_workspaces,
+            profile,
             dialog,
             notice,
             ..
@@ -56,43 +57,29 @@ impl App {
         ])
         .areas(area);
 
+        let tabs = self.agents_tabs(profile);
         frame.render_widget(
-            Paragraph::new(picker.title())
-                .bold()
-                .fg(palette.accent)
-                .block(
-                    Block::new()
-                        .borders(Borders::BOTTOM)
-                        .border_style(palette.border),
-                ),
+            Paragraph::new(profile_tabs_line(
+                picker.title(),
+                &tabs,
+                profile,
+                &self.profile,
+                header.width,
+                palette,
+            ))
+            .block(
+                Block::new()
+                    .borders(Borders::BOTTOM)
+                    .border_style(palette.border),
+            ),
             header,
         );
-        let (scope, short_scope) = if *all_workspaces {
-            ("All workspaces", "All")
-        } else {
-            ("Current workspace", "Current")
-        };
-        let [search, scope_area] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(if filters.width >= 48 { 19 } else { 8 }),
-        ])
-        .areas(filters);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("Search  ", Style::default().fg(palette.muted)),
                 Span::raw(picker.query.as_str()),
             ])),
-            search,
-        );
-        frame.render_widget(
-            Paragraph::new(if filters.width >= 48 {
-                scope
-            } else {
-                short_scope
-            })
-            .right_aligned()
-            .fg(palette.foreground),
-            scope_area,
+            filters,
         );
 
         let (list, details) = if content.width >= 92 {
@@ -137,10 +124,11 @@ impl App {
             ("", palette.muted)
         };
         frame.render_widget(Paragraph::new(feedback_text).fg(palette.muted), feedback);
-        let controls = if show_full_controls {
-            "Esc  Back    ↑/↓  Select    Tab  Workspace    Ctrl+R  Refresh"
-        } else {
-            "Esc  Back    ↑/↓  Select    Tab  Workspace"
+        let controls = match (tabs.len() > 1, show_full_controls) {
+            (true, true) => "Esc  Back    ↑/↓  Select    Tab  Profile    Ctrl+R  Refresh",
+            (true, false) => "Esc  Back    ↑/↓  Select    Tab  Profile",
+            (false, true) => "Esc  Back    ↑/↓  Select    Ctrl+R  Refresh",
+            (false, false) => "Esc  Back    ↑/↓  Select",
         };
         let mut footer_text = if footer.height >= 3 {
             vec![
@@ -179,6 +167,80 @@ impl App {
             None => {}
         }
     }
+}
+
+/// The title followed by one tab per profile: the shown one highlighted, the chat's marked.
+/// When the tabs do not fit, the row scrolls to keep the shown tab visible and arrows mark
+/// tabs cut off on either side.
+fn profile_tabs_line<'a>(
+    title: &'a str,
+    tabs: &[ProfileId],
+    shown: &ProfileId,
+    chat: &ProfileId,
+    width: u16,
+    palette: &Palette,
+) -> Line<'a> {
+    let labels: Vec<String> = tabs
+        .iter()
+        .map(|tab| {
+            let marker = if tab == chat { " ●" } else { "" };
+            format!(" {}{marker} ", tab_label(tab, tabs))
+        })
+        .collect();
+    // Each tab is preceded by one space.
+    let widths: Vec<usize> = labels.iter().map(|label| label.width() + 1).collect();
+    let selected = tabs.iter().position(|tab| tab == shown).unwrap_or(0);
+    let available = usize::from(width).saturating_sub(title.width() + 2);
+    // Two columns are kept for each arrow that may be needed.
+    let fits = |first: usize, last: usize| {
+        let arrows = 2 * (usize::from(first > 0) + usize::from(last < tabs.len()));
+        widths[first..last].iter().sum::<usize>() + arrows <= available
+    };
+    let mut first = 0;
+    while first < selected && !fits(first, selected + 1) {
+        first += 1;
+    }
+    let mut last = selected + 1;
+    while last < tabs.len() && fits(first, last + 1) {
+        last += 1;
+    }
+    let mut spans = vec![
+        Span::styled(title, Style::default().fg(palette.accent).bold()),
+        Span::raw("  "),
+    ];
+    if first > 0 {
+        spans.push(Span::styled(" ‹", Style::default().fg(palette.muted)));
+    }
+    for (index, label) in labels.into_iter().enumerate().take(last).skip(first) {
+        let style = if index == selected {
+            Style::default()
+                .fg(palette.background)
+                .bg(palette.accent)
+                .bold()
+        } else {
+            Style::default().fg(palette.muted)
+        };
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(label, style));
+    }
+    if last < tabs.len() {
+        spans.push(Span::styled(" ›", Style::default().fg(palette.muted)));
+    }
+    Line::from(spans)
+}
+
+/// A tab's name, qualified by its kind when another tab shares it (a profile named `local`).
+fn tab_label(tab: &ProfileId, tabs: &[ProfileId]) -> String {
+    let label = tab.label();
+    if tabs.iter().filter(|other| other.label() == label).count() < 2 {
+        return label.to_owned();
+    }
+    let kind = match tab {
+        ProfileId::Builtin => "built-in",
+        ProfileId::Saved(_) => "profile",
+        ProfileId::AdHoc(_) => "ad hoc",
+    };
+    format!("{label} ({kind})")
 }
 
 fn draw_workspace_input(frame: &mut Frame, area: Rect, input: &WorkspaceInput, palette: &Palette) {

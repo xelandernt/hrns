@@ -73,6 +73,7 @@ impl WebTerminal {
         let startup = Startup {
             client_io: ClientIoMode::Off,
             theme: theme.filter(|name| crate::theme::NAMES.contains(&name.as_str())),
+            profile: crate::acp::ProfileId::AdHoc(label.clone()),
         };
         let app = Rc::new(RefCell::new(App::new(
             label,
@@ -211,11 +212,18 @@ fn apply_effect(
         LocalEffect::Reconnect => {
             let _ = requests.unbounded_send(Connection::Reconnect);
         }
-        LocalEffect::Connect(target) => send_connect(&mut app.borrow_mut(), requests, target),
+        LocalEffect::Connect { request, target } => {
+            let mut app = app.borrow_mut();
+            if app.connection_resolved(request) {
+                send_connect(&mut app, requests, target);
+            }
+        }
         LocalEffect::Switch(target) => {
             let _ = requests.unbounded_send(Connection::Switch(target));
         }
         LocalEffect::SavePreferences(preferences) => crate::preferences::save(&preferences),
+        LocalEffect::LoadProfiles => app.borrow_mut().profiles_loaded(Ok(Vec::new())),
+        LocalEffect::OpenProfile { .. } | LocalEffect::Browse(_) => {}
         LocalEffect::OpenUrl(url) => {
             let mut app = app.borrow_mut();
             if !crate::elicitation::is_safe_http_url(&url) {
@@ -311,7 +319,10 @@ fn run_connection(
                 Some(Connection::Switch(next)) => session.switch(next, true),
                 Some(Connection::Connect(next)) => match connection_target(&next) {
                     Ok((url, cwd)) => {
-                        let _ = event_tx.unbounded_send(Event::ConnectionChanged(url.host()));
+                        let _ = event_tx.unbounded_send(Event::ConnectionChanged {
+                            label: url.host(),
+                            profile: crate::acp::ProfileId::AdHoc(url.host()),
+                        });
                         session.switch(
                             SessionTarget {
                                 cwd: Some(cwd),

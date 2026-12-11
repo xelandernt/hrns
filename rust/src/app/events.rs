@@ -132,6 +132,7 @@ impl App {
                     self.activate_provider_model();
                 }
                 self.update_execution();
+                self.connection_change_ready();
                 self.flush_queue();
             }
             Event::Execution(state) => {
@@ -525,6 +526,7 @@ impl App {
                 self.trim_activity();
             }
             Event::Disconnected => {
+                self.connection_change_lost();
                 self.transcript.finish_actions();
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
@@ -539,10 +541,13 @@ impl App {
                 self.open_agents_after_delete = None;
                 self.agents_delete_interrupted();
                 self.agents_rename_interrupted();
-                self.sessions_received(
-                    self.session_request,
-                    Err("Disconnected from the agent".into()),
-                );
+                // A browsed tab lists through its own connection, which is still open.
+                if self.agents_on_chat_tab() {
+                    self.sessions_received(
+                        self.session_request,
+                        Err("Disconnected from the agent".into()),
+                    );
+                }
                 self.replay_plans.clear();
                 if !self
                     .interrupt_api_key_login("API-key sign-in ended when the connection closed.")
@@ -570,7 +575,13 @@ impl App {
                 self.activity.push_back("disconnected".into());
                 self.trim_activity();
             }
-            Event::ConnectionChanged(destination) => {
+            Event::BrowseReady { generation, info } => self.browse_ready(generation, info),
+            Event::BrowseFailed { generation, error } => self.browse_failed(generation, error),
+            Event::ConnectionChanged {
+                label: destination,
+                profile,
+            } => {
+                let previous = std::mem::replace(&mut self.profile, profile);
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
                 self.mcp_grants.clear();
@@ -615,8 +626,18 @@ impl App {
                 self.btw = None;
                 self.selected_provider = None;
                 self.pending_prompts.clear();
-                self.clear_queue_for_switch();
+                // The queue is kept: what was queued while the change was pending goes to the
+                // new connection once its session is ready.
+                self.connection_switched();
                 self.refresh_completion();
+                // The chat now belongs to another tab: an open view showing the old or the new
+                // chat tab re-reads it, waiting for the new connection where it is the chat's.
+                self.status = "Connecting";
+                if let Some(shown) = self.shown_profile()
+                    && (shown == previous || shown == self.profile)
+                {
+                    self.show_profile(shown);
+                }
             }
             Event::Connecting => {
                 self.interrupt_api_key_login("API-key sign-in ended when the connection changed.");

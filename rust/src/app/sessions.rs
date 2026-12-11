@@ -14,6 +14,7 @@ use super::{App, LocalEffect, QueuedCommandOutcome, SessionInput, session_worksp
 
 impl App {
     pub fn take_local_effect(&mut self) -> Option<LocalEffect> {
+        self.sync_browse();
         self.local_effects.pop_front()
     }
 
@@ -759,6 +760,11 @@ impl App {
             }
             return None;
         }
+        self.take_prompt(text)
+    }
+
+    /// Build a prompt from `text` and the staged attachments, once they are loaded and fit.
+    pub(super) fn take_prompt(&mut self, text: String) -> Option<Prompt> {
         if self.attachment_reads > 0 {
             self.transcript.push(
                 Role::Warning,

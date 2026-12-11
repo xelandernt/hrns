@@ -1,14 +1,16 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::schema::SessionInfo;
 
 use super::{
     App, Key,
-    picker::{Picker, Source},
+    picker::{BrowseState, Picker, Source},
     session_workspace_path,
 };
 use crate::acp::SessionTarget;
 use crate::composer::Composer;
+
+const OTHER_PROFILE: &str = "Open a session on this profile to rename or delete its sessions";
 
 pub(super) enum SessionDialog {
     Workspace(WorkspaceInput),
@@ -84,23 +86,30 @@ pub(super) struct WorkspaceInput {
     pub suggestions: Vec<String>,
     pub selected: usize,
     pub error: Option<&'static str>,
+    /// The workspace relative paths resolve against.
+    base: PathBuf,
+    /// Whether the path names a directory on another machine.
+    remote: bool,
 }
 
 impl WorkspaceInput {
-    fn new(workspace: &Path) -> Self {
+    fn new(base: PathBuf, remote: bool) -> Self {
         let mut editor = Composer::default();
-        editor.set_text(&workspace.to_string_lossy());
+        editor.set_text(&base.to_string_lossy());
         Self {
             editor,
             suggestions: Vec::new(),
             selected: 0,
             error: None,
+            base,
+            remote,
         }
     }
 
-    fn complete(&mut self, workspace: &Path, items: &[SessionInfo], remote: bool, browse: bool) {
+    fn complete(&mut self, items: &[SessionInfo], browse: bool) {
+        let workspace = self.base.as_path();
         let path = self.editor.text();
-        self.suggestions = if remote {
+        self.suggestions = if self.remote {
             let query = path.to_lowercase();
             let paths =
                 std::iter::once(workspace).chain(items.iter().map(|item| item.cwd.as_path()));
@@ -130,7 +139,7 @@ impl WorkspaceInput {
         self.error = None;
     }
 
-    fn key(&mut self, key: Key, workspace: &Path, items: &[SessionInfo], remote: bool) {
+    fn key(&mut self, key: Key, items: &[SessionInfo]) {
         match key {
             Key::HistoryUp => self.selected = self.selected.saturating_sub(1),
             Key::HistoryDown => {
@@ -141,7 +150,7 @@ impl WorkspaceInput {
                 self.suggestions.clear();
                 self.selected = 0;
             }
-            Key::Tab => self.complete(workspace, items, remote, true),
+            Key::Tab => self.complete(items, true),
             Key::Escape => {
                 self.suggestions.clear();
                 self.selected = 0;
@@ -152,7 +161,7 @@ impl WorkspaceInput {
             Key::End => self.editor.end(),
             Key::Text(ch) if !ch.is_control() => {
                 self.editor.insert(ch.encode_utf8(&mut [0; 4]));
-                self.complete(workspace, items, remote, false);
+                self.complete(items, false);
             }
             Key::Backspace | Key::Delete => {
                 if matches!(key, Key::Backspace) {
@@ -160,7 +169,7 @@ impl WorkspaceInput {
                 } else {
                     self.editor.delete();
                 }
-                self.complete(workspace, items, remote, false);
+                self.complete(items, false);
             }
             _ => {}
         }
@@ -169,11 +178,16 @@ impl WorkspaceInput {
 
 impl App {
     pub(super) fn agents_action_key(&mut self, key: Key) -> bool {
-        let blocker = self.agents_new_blocker();
+        let chat_blocker = self.agents_new_blocker();
+        let profile_blocker = self.profile_switch_blocker();
+        let chat_managed = self.features.managed_sessions;
+        let chat_workspace = self.workspace.clone();
+        let chat_remote = self.remote;
         let Some(Picker {
             source:
                 Source::Sessions {
-                    all_workspaces,
+                    profile,
+                    browse,
                     dialog,
                     notice,
                     items,
@@ -197,26 +211,42 @@ impl App {
                 || matches!(key, Key::Escape) && input.suggestions.is_empty()
             {
                 *dialog = None;
-            } else if let Some(workspace) = self.workspace.as_deref() {
-                if matches!(key, Key::Enter) && input.suggestions.is_empty() {
-                    let path = input.editor.text();
-                    input.error =
-                        blocker.or_else(|| workspace_path_error(workspace, path, self.remote));
-                    if input.error.is_none() {
-                        let cwd = session_workspace_path(workspace, path, self.remote);
-                        self.picker = None;
-                        self.switch_session(SessionTarget {
-                            cwd: Some(cwd),
-                            session: None,
-                        });
-                    }
+            } else if matches!(key, Key::Enter) && input.suggestions.is_empty() {
+                let path = input.editor.text();
+                let blocker = if browse.is_some() {
+                    profile_blocker
                 } else {
-                    input.key(key, workspace, items, self.remote);
+                    chat_blocker
+                };
+                input.error =
+                    blocker.or_else(|| workspace_path_error(&input.base, path, input.remote));
+                if input.error.is_none() {
+                    let target = SessionTarget {
+                        cwd: Some(session_workspace_path(&input.base, path, input.remote)),
+                        session: None,
+                    };
+                    if browse.is_some() {
+                        let profile = profile.clone();
+                        self.open_profile(profile, target);
+                    } else {
+                        self.picker = None;
+                        self.switch_session(target);
+                    }
                 }
+            } else {
+                input.key(key, items);
             }
             return true;
         }
         match key {
+            Key::Delete if browse.is_some() => {
+                *notice = Some(OTHER_PROFILE.into());
+                return true;
+            }
+            Key::RenameSession if browse.is_some() => {
+                *notice = Some(OTHER_PROFILE.into());
+                return true;
+            }
             Key::Delete => {
                 self.begin_agents_delete();
                 return true;
@@ -228,17 +258,47 @@ impl App {
             Key::NewSession => *notice = None,
             _ => return false,
         }
-        if let Some(message) = blocker {
-            *notice = Some(message.into());
-        } else if *all_workspaces {
-            if let Some(workspace) = self.workspace.as_deref() {
-                *dialog = Some(Box::new(SessionDialog::Workspace(WorkspaceInput::new(
-                    workspace,
-                ))));
+        match browse {
+            Some(BrowseState { info: None, .. }) => {
+                *notice = Some("Wait for the profile to connect".into());
             }
-        } else {
-            self.picker = None;
-            self.new_session();
+            Some(BrowseState {
+                info: Some(info), ..
+            }) => {
+                if let Some(message) = profile_blocker {
+                    *notice = Some(message.into());
+                } else if info.managed_sessions {
+                    *dialog = Some(Box::new(SessionDialog::Workspace(WorkspaceInput::new(
+                        info.workspace.clone(),
+                        info.remote,
+                    ))));
+                } else {
+                    let profile = profile.clone();
+                    let cwd = info.workspace.clone();
+                    self.open_profile(
+                        profile,
+                        SessionTarget {
+                            cwd: Some(cwd),
+                            session: None,
+                        },
+                    );
+                }
+            }
+            None => {
+                if let Some(message) = chat_blocker {
+                    *notice = Some(message.into());
+                } else if chat_managed {
+                    if let Some(workspace) = chat_workspace {
+                        *dialog = Some(Box::new(SessionDialog::Workspace(WorkspaceInput::new(
+                            workspace,
+                            chat_remote,
+                        ))));
+                    }
+                } else {
+                    self.picker = None;
+                    self.new_session();
+                }
+            }
         }
         true
     }
@@ -256,11 +316,9 @@ impl App {
         {
             match dialog.as_mut() {
                 SessionDialog::Workspace(input) => {
-                    if let Some(workspace) = self.workspace.as_deref() {
-                        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-                        input.editor.insert(&text);
-                        input.complete(workspace, items, self.remote, false);
-                    }
+                    let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                    input.editor.insert(&text);
+                    input.complete(items, false);
                 }
                 SessionDialog::Rename(dialog)
                     if !matches!(dialog.progress, RenameProgress::Pending) =>

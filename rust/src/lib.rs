@@ -29,9 +29,16 @@ mod terminal_title;
 #[cfg(target_family = "wasm")]
 mod web;
 
+/// Run the native client.
+///
+/// # Safety
+///
+/// The process must have no other thread yet: startup moves variables out of the process
+/// environment, which is only sound while no other thread can read it.
 #[cfg(not(target_family = "wasm"))]
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    native::run()?;
+pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: the caller guarantees the process has no other thread.
+    unsafe { native::run() }?;
     Ok(())
 }
 

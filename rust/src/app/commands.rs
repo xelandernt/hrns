@@ -12,8 +12,17 @@ use crate::transcript::Role;
 
 impl App {
     pub(super) fn submit(&mut self) {
-        self.command_status = None;
         let draft = self.draft.text().to_owned();
+        if self.connection_changing() && slash_command(&draft).is_none() {
+            // The prompt waits for the connection the chat is moving to.
+            let input = self.draft.expanded_text().trim().to_owned();
+            self.enqueue_for_connection_change(input);
+            return;
+        }
+        // "Connecting to …" stays up while a change is being prepared.
+        if self.pending_connection.is_none() {
+            self.command_status = None;
+        }
         if slash_command(&draft).is_none() {
             self.send_message(self.draft.expanded_text().into_owned());
             return;
@@ -381,10 +390,14 @@ impl App {
                     .split_once(char::is_whitespace)
                     .unwrap_or((text["/connect ".len()..].trim(), ""));
                 let cwd = (!workspace.trim().is_empty()).then(|| workspace.trim().into());
-                self.push_local_effect(LocalEffect::Connect(ConnectTarget {
-                    endpoint: endpoint.into(),
-                    cwd,
-                }));
+                let request = self.begin_connection_change(endpoint);
+                self.push_local_effect(LocalEffect::Connect {
+                    request,
+                    target: ConnectTarget {
+                        endpoint: endpoint.into(),
+                        cwd,
+                    },
+                });
             }
             "/reconnect" => {
                 finish_draft(self);
@@ -463,6 +476,7 @@ impl App {
             "/clear-queue" => {
                 finish_draft(self);
                 self.queue.clear();
+                self.cancel_pending_connection();
             }
             text if text.starts_with("/queue ") => {
                 let text = text["/queue ".len()..].trim();

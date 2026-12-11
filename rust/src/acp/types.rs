@@ -541,7 +541,21 @@ pub enum Event {
     Error(String),
     Connecting,
     SwitchReplayReset,
-    ConnectionChanged(String),
+    ConnectionChanged {
+        label: String,
+        profile: ProfileId,
+    },
+    /// The Agents view's browsing connection opened; `generation` names the browse it belongs to.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    BrowseReady {
+        generation: u64,
+        info: BrowseInfo,
+    },
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    BrowseFailed {
+        generation: u64,
+        error: String,
+    },
     Disconnected,
     Permission(PermissionRequest),
     Elicitation {
@@ -590,7 +604,54 @@ pub struct SessionPage {
 pub enum Connection {
     Reconnect,
     Switch(SessionTarget),
+    /// The web client's `/connect`; the native client resolves it into an endpoint first.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     Connect(ConnectTarget),
+}
+
+/// Which connection a profile tab in the Agents view stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileId {
+    /// The built-in hrns runtime, shown as `local`.
+    Builtin,
+    /// A `[profile.<name>]` table in the configuration document.
+    Saved(String),
+    /// A connection from the command line or `/connect`; it belongs to no file.
+    AdHoc(String),
+}
+
+impl ProfileId {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Builtin => "local",
+            Self::Saved(name) | Self::AdHoc(name) => name,
+        }
+    }
+}
+
+/// What a browsing connection reports once it is initialized.
+#[derive(Clone, Debug)]
+pub struct BrowseInfo {
+    pub managed_sessions: bool,
+    /// Where a new session on this profile starts unless another path is chosen.
+    pub workspace: PathBuf,
+    pub remote: bool,
+}
+
+/// Requests for the Agents view's browsing connection, which lists another profile's sessions
+/// without touching the chat connection.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub enum Browse {
+    Open {
+        generation: u64,
+        profile: ProfileId,
+    },
+    List {
+        generation: u64,
+        request_id: u64,
+        cursor: Option<String>,
+    },
+    Close,
 }
 
 pub struct ConnectTarget {

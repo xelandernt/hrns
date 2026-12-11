@@ -1,12 +1,15 @@
+mod browse;
+mod connect;
+mod profiles;
 mod quit;
 mod websocket;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Channel};
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -16,25 +19,23 @@ use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, 
 use crossterm::style::Print;
 use futures::channel::mpsc;
 use ratatui::layout::Position;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::{WebSocketConfig, frame::coding::CloseCode};
 
 use crate::acp::{
-    self, Actions, ClientIoMode, Connection, Event, Events, Services, SessionConnection,
-    SessionTarget,
+    self, ClientIoMode, Connection, Event, Events, ProfileId, Services, SessionTarget,
 };
 use crate::app::{App, CopyOutcome, Key, LocalEffect, Startup};
 use crate::attachments;
 use crate::model_options::ModelOptionsProfile;
-use crate::socket;
 use crate::terminal_title::TerminalTitle;
 use crate::transcript::ACTION_FRAME_MILLIS;
+use connect::{Process, Request, Target, connection_target, destination, supervise, url_host};
 
 const HELP: &str =
     "Usage: hrns-tui [--cwd PATH] [--session ID] [--server URL | --stdio COMMAND [ARGS...]]
        [--client-io off|read|all] [--theme NAME]
-       [--mcp-config PATH]
+       [--mcp-config PATH] [--connection builtin|PROFILE]
+       [--builtin JSON-ARGV] [--launch-cwd PATH]
+       HRNS_TUI_STARTUP_ENV_<NAME> sets NAME for the startup agent only.
        Native WebSocket authentication reads HRNS_TUI_TOKEN.
        With no transport option, starts the built-in hrns agent.";
 
@@ -55,22 +56,6 @@ const MOUSE_ENCODING: &str = if cfg!(windows) {
 
 const MOUSE_ENCODING_DISABLE: &str = if cfg!(windows) { "\x1b[?1006l" } else { "" };
 
-#[derive(Clone, PartialEq, Eq)]
-enum Target {
-    Remote(String),
-    Local { command: String, args: Vec<String> },
-    Stdio { command: String, args: Vec<String> },
-}
-
-impl Target {
-    fn builtin() -> Self {
-        Self::Local {
-            command: "hrns".into(),
-            args: vec!["agent".into(), "--local-endpoint".into()],
-        }
-    }
-}
-
 struct Options {
     session: SessionTarget,
     target: Target,
@@ -78,6 +63,11 @@ struct Options {
     theme: Option<String>,
     config_path: Option<PathBuf>,
     model_options_profile: Option<ModelOptionsProfile>,
+    connection: Option<String>,
+    /// How this installation starts its local Harness server.
+    builtin: Process,
+    /// Where the user ran `hrns`, before the launcher moved into a profile's directory.
+    launch_cwd: PathBuf,
 }
 
 impl Options {
@@ -90,6 +80,9 @@ impl Options {
         let mut theme = None;
         let mut config_path = None;
         let mut model_options_profile = None;
+        let mut connection = None;
+        let mut builtin = None;
+        let mut launch_cwd = None;
         while let Some(arg) = argv.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
@@ -115,6 +108,30 @@ impl Options {
                             .map_err(|_| "Invalid model options profile settings")?,
                     );
                 }
+                "--connection" if connection.is_none() => {
+                    connection = Some(
+                        argv.next()
+                            .filter(|name| !name.is_empty())
+                            .ok_or("--connection requires a name")?,
+                    );
+                }
+                "--builtin" if builtin.is_none() => {
+                    let argv: Vec<String> =
+                        serde_json::from_str(&argv.next().ok_or("--builtin requires a command")?)
+                            .map_err(|_| "--builtin expects a JSON array of strings")?;
+                    let (command, args) =
+                        argv.split_first().ok_or("--builtin requires a command")?;
+                    builtin = Some(Process {
+                        command: command.clone(),
+                        args: args.to_vec(),
+                        env: BTreeMap::new(),
+                    });
+                }
+                "--launch-cwd" if launch_cwd.is_none() => {
+                    launch_cwd = Some(PathBuf::from(
+                        argv.next().ok_or("--launch-cwd requires a path")?,
+                    ));
+                }
                 "--cwd" if cwd.is_none() => {
                     cwd = Some(PathBuf::from(argv.next().ok_or("--cwd requires a path")?));
                 }
@@ -130,32 +147,43 @@ impl Options {
                     if !url.starts_with("ws://") && !url.starts_with("wss://") {
                         return Err("Expected a ws:// or wss:// endpoint".into());
                     }
-                    target = Some(Target::Remote(url));
+                    target = Some(Target::Remote {
+                        url,
+                        token: env::var("HRNS_TUI_TOKEN").ok(),
+                    });
                 }
                 "--stdio" if target.is_none() => {
-                    target = Some(Target::Stdio {
+                    target = Some(Target::Stdio(Process {
                         command: argv.next().ok_or("--stdio requires a command")?,
                         args: argv.by_ref().collect(),
-                    });
+                        env: BTreeMap::new(),
+                    }));
                 }
                 "--local" if target.is_none() => {
-                    target = Some(Target::Local {
+                    target = Some(Target::Local(Process {
                         command: argv.next().ok_or("--local requires a command")?,
                         args: argv.by_ref().collect(),
-                    });
+                        env: BTreeMap::new(),
+                    }));
                 }
                 _ => return Err(format!("Unknown or repeated option {arg:?}\n{HELP}")),
             }
         }
         let cwd = match cwd {
-            Some(cwd) if matches!(target, Some(Target::Remote(_))) => Some(cwd),
+            Some(cwd) if matches!(target, Some(Target::Remote { .. })) => Some(cwd),
             Some(cwd) => Some(std::path::absolute(cwd).map_err(|error| error.to_string())?),
             None if session.is_some() && !matches!(target, Some(Target::Stdio { .. })) => None,
             None => Some(env::current_dir().map_err(|error| error.to_string())?),
         };
-        let target = target.unwrap_or_else(Target::builtin);
+        let launch_cwd = match launch_cwd {
+            Some(path) => std::path::absolute(path),
+            None => env::current_dir(),
+        }
+        .map_err(|error| error.to_string())?;
+        let builtin = builtin.unwrap_or_else(Process::default_builtin);
+        let target = target.unwrap_or_else(|| Target::Local(builtin.clone()));
         let client_io = client_io.unwrap_or(match &target {
-            Target::Remote(_) => ClientIoMode::Off,
+            Target::Remote { .. } => ClientIoMode::Off,
             _ => ClientIoMode::All,
         });
         let config_path = config_path
@@ -170,23 +198,93 @@ impl Options {
             theme,
             config_path,
             model_options_profile,
+            connection,
+            builtin,
+            launch_cwd,
         }))
     }
 
     fn label(&self) -> String {
-        let location = match &self.target {
-            Target::Remote(url) => url
-                .split_once("://")
-                .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-                .and_then(|authority| authority.rsplit('@').next())
-                .unwrap_or("remote"),
-            Target::Local { .. } | Target::Stdio { .. } => "local",
+        match &self.target {
+            Target::Remote { url, .. } => url_host(url).to_owned(),
+            Target::Local(_) | Target::Stdio(_) => "local".into(),
+        }
+    }
+
+    /// The connection the terminal starts with, named the way its profile tab is.
+    fn endpoint(&self) -> profiles::Endpoint {
+        let profile = match self.connection.as_deref() {
+            Some(identity) => profiles::from_identity(identity),
+            None if self.target == Target::Local(self.builtin.clone()) => ProfileId::Builtin,
+            None => ProfileId::AdHoc(match &self.target {
+                // `local` names the built-in tab, so a command line is named by its program.
+                Target::Local(process) | Target::Stdio(process) => {
+                    Path::new(&process.command).file_name().map_or_else(
+                        || process.command.clone(),
+                        |name| name.to_string_lossy().into_owned(),
+                    )
+                }
+                Target::Remote { .. } => self.label(),
+            }),
         };
-        location.to_owned()
+        profiles::Endpoint {
+            profile,
+            target: self.target.clone(),
+            client_io: self.client_io,
+            model_options: self.model_options_profile.clone(),
+            workspace: self
+                .session
+                .cwd
+                .clone()
+                .or_else(|| env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("/")),
+        }
     }
 }
 
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Prefix of the variables the launcher sets for the startup agent only (a profile's resolved
+/// `env`). They never become the TUI's own variables, so agents and servers it starts for other
+/// profiles do not inherit them, while the user's own environment stays as it was.
+const STARTUP_ENV_PREFIX: &str = "HRNS_TUI_STARTUP_ENV_";
+
+/// Move the startup agent's variables, and the startup server's token, out of the environment.
+/// Returns warnings for variables that could not be passed on.
+fn take_startup_env(target: &mut Target) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut taken = vec![std::ffi::OsString::from("HRNS_TUI_TOKEN")];
+    for (key, value) in env::vars_os() {
+        let Some(name) = key
+            .to_str()
+            .and_then(|key| key.strip_prefix(STARTUP_ENV_PREFIX))
+        else {
+            continue;
+        };
+        match (value.into_string(), &mut *target) {
+            (Ok(value), Target::Local(process) | Target::Stdio(process)) => {
+                process.env.insert(name.to_owned(), value);
+            }
+            (Ok(_), Target::Remote { .. }) => {}
+            (Err(_), _) => warnings.push(format!(
+                "{name} was not passed to the agent because it is not valid UTF-8"
+            )),
+        }
+        taken.push(key);
+    }
+    for key in taken {
+        // SAFETY: `run` calls this before starting any thread, and its caller guarantees the
+        // process has no other thread, so nothing reads the environment concurrently.
+        unsafe { env::remove_var(key) };
+    }
+    warnings
+}
+
+/// Run the native client.
+///
+/// # Safety
+///
+/// The process must have no other thread yet: this edits the process environment (see
+/// `take_startup_env`), which is only sound while no other thread can read it.
+pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
     if env::args()
         .nth(1)
         .as_deref()
@@ -195,12 +293,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("hrns-tui {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let Some(options) = Options::parse()? else {
+    let Some(mut options) = Options::parse()? else {
         println!("{HELP}");
         return Ok(());
     };
+    let startup_warnings = take_startup_env(&mut options.target);
 
-    if matches!(options.target, Target::Stdio { .. })
+    if matches!(options.target, Target::Stdio(_))
         && let Some(cwd) = &options.session.cwd
     {
         env::set_current_dir(cwd)?;
@@ -209,8 +308,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (event_tx, mut event_rx) = mpsc::unbounded();
     let local_events = event_tx.clone();
     let (requests_tx, requests_rx) = mpsc::unbounded();
-    let destination = options.label();
-    let startup_transport = options.target.clone();
+    let (browse_tx, browse_rx) = mpsc::unbounded();
+    let startup_endpoint = options.endpoint();
+    let destination = destination(&startup_endpoint);
     let config_path = options.config_path.clone();
     let startup = Startup {
         client_io: options.client_io,
@@ -218,6 +318,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         code_mode_default: crate::config_file::code_mode_default(config_path.as_deref())
             .ok()
             .flatten(),
+        profile: startup_endpoint.profile.clone(),
     };
     let services = Services {
         client_io: options.client_io,
@@ -234,30 +335,45 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some(format!("Could not read TUI preferences ({error})")),
             ),
         };
+    let resolver = profiles::Resolver::new(
+        crate::config_file::resolve_path(config_path.as_deref()),
+        options.launch_cwd.clone(),
+        options.builtin.clone(),
+        startup_endpoint.clone(),
+    );
     let config_writer = ConfigWriter::spawn(config_path, local_events.clone());
-    let mut terminal = ratatui::try_init()?;
+    let mut terminal = init_terminal()?;
     let mut effects = LocalEffectContext {
         events: local_events,
         requests: requests_tx,
-        startup: startup_transport,
-        active_transport: options.target.clone(),
+        browse: Some(browse_tx),
+        active: startup_endpoint.target.clone(),
+        resolutions: std::sync::mpsc::channel(),
+        resolver: resolver.clone(),
         config_writer,
         title: TerminalTitle::new(),
     };
+    let session = options.session.clone();
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| error.to_string())
             .map(|runtime| {
-                runtime.block_on(supervise(
-                    &options,
-                    &mut action_rx,
-                    event_tx.clone(),
-                    requests_rx,
-                    stop_rx,
-                    services,
-                ));
+                runtime.block_on(async {
+                    futures::join!(
+                        supervise(
+                            session,
+                            startup_endpoint,
+                            &mut action_rx,
+                            event_tx.clone(),
+                            requests_rx,
+                            stop_rx,
+                            services,
+                        ),
+                        browse::run(browse_rx, event_tx.clone(), resolver),
+                    );
+                });
             });
         if let Err(error) = result {
             let _ = event_tx.unbounded_send(Event::Error(error));
@@ -265,7 +381,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let mut app = App::new(destination, action_tx, preferences, startup);
-    if let Some(warning) = preferences_warning {
+    for warning in preferences_warning.into_iter().chain(startup_warnings) {
         app.event(Event::Warning(warning));
     }
     let result = (|| -> io::Result<()> {
@@ -297,6 +413,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             if Instant::now() >= next_refresh {
                 app.refresh_agents();
                 next_refresh = Instant::now() + Duration::from_secs(2);
+            }
+            while let Ok(resolution) = effects.resolutions.1.try_recv() {
+                effects.finish_open(resolution, &mut app);
+                dirty = true;
             }
             while let Some(effect) = app.take_local_effect() {
                 local_effect(effect, &mut app, &mut effects, &mut terminal);
@@ -374,8 +494,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     effects.title.reset();
     let restore = ratatui::try_restore();
     let _ = shutdown.unbounded_send(());
+    effects.browse.take();
     effects.config_writer.finish();
     let _ = worker.join();
+    // Browsed agents' trees get their final signal before the process exits.
+    browse::finish_terminations();
     result?;
     paste?;
     restore?;
@@ -384,6 +507,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 enum ConfigWrite {
     Preferences(crate::preferences::Preferences),
+    LastConnection(String),
     CodeModeDefault {
         enabled: bool,
         applies_next_turn: bool,
@@ -408,6 +532,18 @@ impl ConfigWriter {
                         ) {
                             let _ = events.unbounded_send(Event::Warning(format!(
                                 "Could not save TUI preferences ({error})"
+                            )));
+                        }
+                    }
+                    ConfigWrite::LastConnection(identity) => {
+                        let result = crate::config_file::resolve_path(config_path.as_deref())
+                            .ok_or_else(|| io::Error::other("Missing configuration directory"))
+                            .and_then(|path| {
+                                crate::config_file::save_last_connection(&path, &identity)
+                            });
+                        if let Err(error) = result {
+                            let _ = events.unbounded_send(Event::Warning(format!(
+                                "Could not remember the connection ({error})"
                             )));
                         }
                     }
@@ -451,11 +587,101 @@ impl ConfigWriter {
 
 struct LocalEffectContext {
     events: Events,
-    requests: mpsc::UnboundedSender<Connection>,
-    startup: Target,
-    active_transport: Target,
+    requests: mpsc::UnboundedSender<Request>,
+    browse: Option<mpsc::UnboundedSender<acp::Browse>>,
+    /// The chat connection's target, as last requested.
+    active: Target,
+    resolver: profiles::Resolver,
+    /// Connection changes prepared on other threads, handed back to the terminal loop.
+    resolutions: (
+        std::sync::mpsc::Sender<Resolution>,
+        std::sync::mpsc::Receiver<Resolution>,
+    ),
     config_writer: ConfigWriter,
     title: TerminalTitle,
+}
+
+/// A prepared connection change: the endpoint, and the session to open there (a new one in
+/// the endpoint's workspace when `None`).
+type Resolved = Result<(profiles::Endpoint, Option<SessionTarget>), String>;
+
+struct Resolution {
+    request: u64,
+    result: Resolved,
+}
+
+impl LocalEffectContext {
+    fn send_browse(&self, request: acp::Browse) {
+        if let Some(browse) = &self.browse {
+            let _ = browse.unbounded_send(request);
+        }
+    }
+
+    /// Prepare a connection change on its own thread, since reading a keychain secret may wait
+    /// for the user. The terminal loop applies the result, if it is still wanted.
+    fn open(
+        &self,
+        request: u64,
+        resolve: impl FnOnce(&profiles::Resolver) -> Resolved + Send + 'static,
+    ) {
+        let resolver = self.resolver.clone();
+        let resolutions = self.resolutions.0.clone();
+        // A failure must still answer, or the change would stay pending and hold the queue.
+        if let Err(error) = profiles::spawn_resolver(
+            move || resolve(&resolver),
+            move |result| {
+                let _ = resolutions.send(Resolution { request, result });
+            },
+        ) {
+            let _ = self.resolutions.0.send(Resolution {
+                request,
+                result: Err(format!("Could not prepare the connection: {error}")),
+            });
+        }
+    }
+
+    fn finish_open(&mut self, resolution: Resolution, app: &mut App) {
+        match resolution.result {
+            Err(error) => app.connection_failed(resolution.request, error),
+            Ok((endpoint, target)) => {
+                if app.connection_resolved(resolution.request)
+                    && let Err(error) = self.open_endpoint(endpoint, target)
+                {
+                    app.connection_not_opened(error);
+                }
+            }
+        }
+    }
+
+    /// Point the chat connection at `endpoint`, opening `target` there or a new session in the
+    /// endpoint's workspace. A saved profile or the built-in runtime becomes the connection a
+    /// bare `hrns` launch reopens.
+    fn open_endpoint(
+        &mut self,
+        endpoint: profiles::Endpoint,
+        target: Option<SessionTarget>,
+    ) -> Result<(), String> {
+        let target = target.unwrap_or_else(|| SessionTarget {
+            cwd: Some(endpoint.workspace.clone()),
+            session: None,
+        });
+        if matches!(endpoint.target, Target::Stdio(_))
+            && let Some(cwd) = &target.cwd
+        {
+            env::set_current_dir(cwd)
+                .map_err(|error| format!("Could not open the local workspace: {error}"))?;
+        }
+        if let Some(identity) = profiles::identity(&endpoint.profile) {
+            self.config_writer
+                .send(ConfigWrite::LastConnection(identity.to_owned()));
+        }
+        self.active = endpoint.target.clone();
+        let _ = self.requests.unbounded_send(Request::Open {
+            endpoint: Box::new(endpoint),
+            target,
+        });
+        Ok(())
+    }
 }
 
 fn local_effect(
@@ -466,25 +692,28 @@ fn local_effect(
 ) {
     match effect {
         LocalEffect::Reconnect => {
-            let _ = ctx.requests.unbounded_send(Connection::Reconnect);
+            let _ = ctx
+                .requests
+                .unbounded_send(Request::Session(Connection::Reconnect));
         }
-        LocalEffect::Connect(target) => match connection_target(&ctx.startup, &target) {
-            Ok((transport, cwd, _)) => {
-                if matches!(transport, Target::Stdio { .. })
-                    && let Err(error) = env::set_current_dir(cwd)
-                {
-                    app.event(Event::Error(format!(
-                        "Could not open the local workspace: {error}"
-                    )));
-                    return;
-                }
-                ctx.active_transport = transport;
-                let _ = ctx.requests.unbounded_send(Connection::Connect(target));
-            }
-            Err(error) => app.event(Event::Error(error)),
-        },
+        LocalEffect::Connect { request, target } => ctx.open(request, move |resolver| {
+            connection_target(resolver, &target).map(|endpoint| (endpoint, None))
+        }),
+        LocalEffect::OpenProfile {
+            request,
+            profile,
+            target,
+        } => ctx.open(request, move |resolver| {
+            resolver
+                .resolve(&profile)
+                .map(|endpoint| (endpoint, Some(target)))
+        }),
+        LocalEffect::LoadProfiles => app.profiles_loaded(ctx.resolver.saved_names()),
+        LocalEffect::Browse(request) => ctx.send_browse(request),
         LocalEffect::Switch(target) => {
-            let _ = ctx.requests.unbounded_send(Connection::Switch(target));
+            let _ = ctx
+                .requests
+                .unbounded_send(Request::Session(Connection::Switch(target)));
         }
         LocalEffect::SavePreferences(preferences) => {
             ctx.config_writer
@@ -517,12 +746,14 @@ fn local_effect(
             }
         }
         LocalEffect::TerminalAuth { request, respond } => {
-            let outcome = run_terminal_auth(&ctx.active_transport, &request, terminal);
+            let outcome = run_terminal_auth(&ctx.active, &request, terminal);
             // The login command owned the terminal and may have set its own title.
             ctx.title.forget();
             if outcome.is_ok() {
                 app.event(Event::Connecting);
-                let _ = ctx.requests.unbounded_send(Connection::Reconnect);
+                let _ = ctx
+                    .requests
+                    .unbounded_send(Request::Session(Connection::Reconnect));
             }
             if let Some(sender) = respond {
                 let _ = sender.send(acp::AuthChoice::TerminalFinished(outcome.clone()));
@@ -568,28 +799,43 @@ fn local_effect(
     }
 }
 
+/// Take over the terminal like `ratatui::try_init`, whose panic hook restores the screen. That
+/// hook is skipped for profile resolver threads: their panics become errors in the transcript
+/// and the TUI keeps running on the screen it has.
+fn init_terminal() -> io::Result<ratatui::DefaultTerminal> {
+    let terminal = ratatui::try_init()?;
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() != Some(profiles::RESOLVER_THREAD) {
+            restore(info);
+        }
+    }));
+    Ok(terminal)
+}
+
 fn run_terminal_auth(
     transport: &Target,
     request: &acp::TerminalAuthRequest,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<(), String> {
-    let (command, base_args) = match transport {
-        Target::Local { command, args } | Target::Stdio { command, args } => (command, args),
-        Target::Remote(_) => {
+    let process = match transport {
+        Target::Local(process) | Target::Stdio(process) => process,
+        Target::Remote { .. } => {
             return Err("Terminal authentication is unavailable on remote connections.".into());
         }
     };
     let _ = disable_terminal_modes();
     let _ = ratatui::try_restore();
 
-    let status = std::process::Command::new(command)
-        .args(base_args)
+    let status = std::process::Command::new(&process.command)
+        .args(&process.args)
+        .envs(&process.env)
         .args(&request.args)
         .envs(&request.env)
         .status()
         .map_err(|error| format!("Could not launch terminal authentication: {error}"));
 
-    if let Ok(reinit) = ratatui::try_init() {
+    if let Ok(reinit) = init_terminal() {
         *terminal = reinit;
     }
     let _ = crossterm::execute!(
@@ -638,19 +884,92 @@ fn prepare_export_base(app: &App, explicit: Option<&str>, default_name: &str) ->
     }
 }
 
+/// Expand a leading `~` or `~user`, as Python's `os.path.expanduser`; a user without a known
+/// home leaves the path as it is.
 fn expand_home(path: &str) -> PathBuf {
-    let home = || env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
-    if path == "~"
-        && let Some(home) = home()
-    {
-        PathBuf::from(home)
-    } else if let Some(relative) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
-        && let Some(home) = home()
-    {
-        PathBuf::from(home).join(relative)
+    let Some(rest) = path.strip_prefix('~') else {
+        return PathBuf::from(path);
+    };
+    // Like Python, only Windows also ends the user name at a backslash.
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let (user, relative) = rest.split_once(separators).unwrap_or((rest, ""));
+    let home = if user.is_empty() {
+        own_home()
     } else {
-        PathBuf::from(path)
+        user_home(user)
+    };
+    match home {
+        Some(home) if relative.is_empty() => home,
+        Some(home) => home.join(relative),
+        None => PathBuf::from(path),
     }
+}
+
+/// The user's home directory: `HOME`, or the password database when it is unset.
+#[cfg(unix)]
+fn own_home() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    // SAFETY: `getuid` cannot fail and has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    password_home(|entry, buffer, length, found| {
+        // SAFETY: the pointers come from `password_home`, which sizes and owns them.
+        unsafe { libc::getpwuid_r(uid, entry, buffer, length, found) }
+    })
+}
+
+/// The user's home directory, from `USERPROFILE` as Python reads it on Windows.
+#[cfg(not(unix))]
+fn own_home() -> Option<PathBuf> {
+    env::var_os("USERPROFILE").map(PathBuf::from)
+}
+
+/// Another user's home directory, from the password database.
+#[cfg(unix)]
+fn user_home(user: &str) -> Option<PathBuf> {
+    let name = std::ffi::CString::new(user).ok()?;
+    password_home(|entry, buffer, length, found| {
+        // SAFETY: `name` is NUL-terminated and outlives the call; the other pointers come from
+        // `password_home`, which sizes and owns them.
+        unsafe { libc::getpwnam_r(name.as_ptr(), entry, buffer, length, found) }
+    })
+}
+
+/// The home directory of the password database entry `lookup` finds. `lookup` is a reentrant
+/// `getpw*_r` call, which keeps its result in the entry and buffer it is given.
+#[cfg(unix)]
+fn password_home(
+    lookup: impl FnOnce(
+        *mut libc::passwd,
+        *mut libc::c_char,
+        libc::size_t,
+        *mut *mut libc::passwd,
+    ) -> libc::c_int,
+) -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: `passwd` is plain data; an all-zero value is valid and is only read after the
+    // lookup filled it in.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    let status = lookup(&mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found);
+    if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: the lookup succeeded, so `pw_dir` points to a NUL-terminated string in `buffer`,
+    // which is still alive.
+    let directory = unsafe { CStr::from_ptr(entry.pw_dir) };
+    Some(PathBuf::from(OsStr::from_bytes(directory.to_bytes())))
+}
+
+/// Another user's home directory: a sibling of the current one, as Python assumes on Windows.
+#[cfg(not(unix))]
+fn user_home(user: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(env::var_os("USERPROFILE")?);
+    Some(home.parent()?.join(user))
 }
 
 fn write_export_file(
@@ -774,259 +1093,6 @@ fn over_ssh() -> bool {
 fn send_terminal_clipboard(text: &str) -> io::Result<CopyOutcome> {
     crossterm::execute!(stdout(), CopyToClipboard::to_clipboard_from(text))?;
     Ok(CopyOutcome::Sent)
-}
-
-async fn supervise(
-    options: &Options,
-    actions: &mut Actions,
-    events: Events,
-    mut requests: mpsc::UnboundedReceiver<Connection>,
-    mut stop: mpsc::UnboundedReceiver<()>,
-    services: Services,
-) {
-    use futures::{FutureExt, StreamExt, select_biased};
-    let mut session = SessionConnection::new(options.session.clone());
-    let mut transport = options.target.clone();
-    loop {
-        let request = {
-            let (scoped_events, scoped_receiver) = mpsc::unbounded();
-            let mut scoped_receiver = scoped_receiver.fuse();
-            let connection = connect(
-                &transport,
-                &options.target,
-                session.begin_attempt(),
-                actions,
-                scoped_events,
-                services.clone(),
-            )
-            .fuse();
-            futures::pin_mut!(connection);
-            loop {
-                select_biased! {
-                    _ = stop.next() => return,
-                    request = requests.next() => break Ok(request),
-                    event = scoped_receiver.select_next_some() => session.forward(event, &events),
-                    result = connection => break Err(result),
-                }
-            }
-        };
-        let request = match request {
-            Ok(request) => request,
-            Err(result) => {
-                if session.finish(result, &events) {
-                    continue;
-                }
-                select_biased! {
-                    _ = stop.next() => return,
-                    request = requests.next() => request,
-                }
-            }
-        };
-        let Some(request) = request else { return };
-        apply(options, &mut transport, &mut session, request, &events);
-    }
-}
-
-fn apply(
-    options: &Options,
-    transport: &mut Target,
-    session: &mut SessionConnection,
-    request: Connection,
-    events: &Events,
-) {
-    match request {
-        Connection::Reconnect => {}
-        Connection::Switch(next) => {
-            session.switch(next, !matches!(transport, Target::Stdio { .. }))
-        }
-        Connection::Connect(next) => match connection_target(&options.target, &next) {
-            Ok((next_transport, cwd, label)) => {
-                *transport = next_transport;
-                session.switch(
-                    SessionTarget {
-                        cwd: Some(cwd),
-                        session: None,
-                    },
-                    false,
-                );
-                let _ = events.unbounded_send(Event::ConnectionChanged(label));
-            }
-            Err(error) => {
-                let _ = events.unbounded_send(Event::Error(error));
-            }
-        },
-    }
-    let _ = events.unbounded_send(Event::Connecting);
-}
-
-fn connection_target(
-    startup: &Target,
-    next: &acp::ConnectTarget,
-) -> Result<(Target, PathBuf, String), String> {
-    if next.endpoint == "local" {
-        let cwd = next
-            .cwd
-            .as_ref()
-            .map_or_else(env::current_dir, std::path::absolute)
-            .map_err(|error| error.to_string())?;
-        let target = match startup {
-            target @ (Target::Local { .. } | Target::Stdio { .. }) => target.clone(),
-            Target::Remote(_) => Target::builtin(),
-        };
-        return Ok((target, cwd, "local".into()));
-    }
-    let uri = next
-        .endpoint
-        .parse::<tokio_tungstenite::tungstenite::http::Uri>()
-        .map_err(|_| "Invalid ACP endpoint")?;
-    let host = uri.host().ok_or("Invalid ACP endpoint")?;
-    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
-    if !(uri.scheme_str() == Some("wss") || uri.scheme_str() == Some("ws") && loopback)
-        || uri
-            .authority()
-            .is_some_and(|authority| authority.as_str().contains('@'))
-        || uri.query().is_some()
-        || next.endpoint.contains('#')
-    {
-        return Err("Use a wss:// ACP endpoint without credentials, query or fragment (ws:// works on loopback)".into());
-    }
-    let cwd = next.cwd.clone().unwrap_or_else(|| PathBuf::from("/"));
-    if !cwd.to_string_lossy().starts_with('/') {
-        return Err("Enter an absolute remote workspace path".into());
-    }
-    Ok((Target::Remote(next.endpoint.clone()), cwd, host.to_owned()))
-}
-
-async fn connect(
-    transport: &Target,
-    startup: &Target,
-    target: SessionTarget,
-    actions: &mut Actions,
-    events: Events,
-    mut services: Services,
-) -> Result<(), String> {
-    if transport != startup {
-        services.model_options_profile = None;
-    }
-    match transport {
-        Target::Local { command, args } => {
-            services.managed_sessions = true;
-            services.terminal_auth = true;
-            let output = tokio::process::Command::new(command)
-                .args(args)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .map_err(|error| format!("Could not start the local Harness server: {error}"))?;
-            if !output.status.success() {
-                return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-            }
-            #[derive(serde::Deserialize)]
-            struct Endpoint {
-                port: u16,
-                token: String,
-                store_id: String,
-            }
-            let endpoint: Endpoint = serde_json::from_slice(&output.stdout)
-                .map_err(|_| "Invalid local Harness endpoint")?;
-            services.local_provider_management = true;
-            services.approval_scope = format!("store:{}", endpoint.store_id);
-            let url = format!("ws://127.0.0.1:{}/acp/agent", endpoint.port);
-            connect_websocket(
-                &url,
-                Some(&endpoint.token),
-                target,
-                actions,
-                events,
-                services,
-            )
-            .await
-        }
-        Target::Stdio { command, args } => {
-            let identity =
-                serde_json::to_string(&(command, args)).map_err(|error| error.to_string())?;
-            services.approval_scope = format!("stdio:{identity}");
-            services.terminal_auth = true;
-            services.local_provider_management = matches!(
-                args.as_slice(),
-                [module_flag, module, ..] if module_flag == "-m" && module == "hrns.server.runtime"
-            ) || (matches!(
-                Path::new(command)
-                    .file_name()
-                    .and_then(|name| name.to_str()),
-                Some("hrns" | "hrns.exe")
-            ) && args
-                .first()
-                .is_some_and(|arg| arg == "agent"));
-            let agent = AcpAgent::new(AcpAgentConfig::new(command.clone()).args(args.clone()));
-            acp::connect(agent, target, actions, events, services)
-                .await
-                .map_err(|error| error.message)
-        }
-        Target::Remote(url) => {
-            services.remote = true;
-            services.managed_sessions = true;
-            services.approval_scope = format!("websocket:{url}");
-            let token = if transport == startup {
-                env::var("HRNS_TUI_TOKEN").ok()
-            } else {
-                services.client_io = ClientIoMode::Off;
-                None
-            };
-            connect_websocket(url, token.as_deref(), target, actions, events, services).await
-        }
-    }
-}
-
-async fn connect_websocket(
-    url: &str,
-    token: Option<&str>,
-    target: SessionTarget,
-    actions: &mut Actions,
-    events: Events,
-    mut services: Services,
-) -> Result<(), String> {
-    let mut request = url
-        .into_client_request()
-        .map_err(|_| "Invalid ACP endpoint")?;
-    let uri = request.uri();
-    if uri.scheme_str() != Some("wss") && !uri.host().is_some_and(websocket::is_loopback) {
-        return Err("Use wss:// for remote ACP connections".into());
-    }
-    if let Some(token) = token {
-        if services.remote {
-            services.api_key_login = acp::key_login::RemoteApiKeyLogin::new(url, token);
-        }
-        let mut header = format!("Bearer {token}")
-            .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()
-            .map_err(|_| "Invalid ACP bearer token")?;
-        header.set_sensitive(true);
-        request.headers_mut().insert("authorization", header);
-    }
-    // Match the Harness WebSocket bridge's message limit even for unfragmented frames.
-    let config = WebSocketConfig::default().max_frame_size(Some(64 * 1024 * 1024));
-    let ws = tokio::time::timeout(Duration::from_secs(15), websocket::open(request, config))
-        .await
-        .map_err(|_| "Timed out connecting to the ACP endpoint")??;
-    let (transport, bridge) = Channel::duplex();
-    let (wire, session) = futures::join!(
-        socket::pump(ws, bridge, |text| Message::Text(text.into()), message_text),
-        acp::connect(transport, target, actions, events, services),
-    );
-    wire?;
-    session.map_err(|error| acp::request_error(&error))
-}
-
-fn message_text(message: Message) -> Result<Option<String>, String> {
-    match message {
-        Message::Text(text) => Ok(Some(text.to_string())),
-        Message::Binary(_) => Err("The ACP endpoint sent a binary WebSocket frame".into()),
-        Message::Close(Some(frame)) if frame.code != CloseCode::Normal => Err(format!(
-            "ACP WebSocket closed ({}) {}",
-            frame.code, frame.reason
-        )),
-        _ => Ok(None),
-    }
 }
 
 fn translate(key: KeyEvent) -> Option<Key> {
