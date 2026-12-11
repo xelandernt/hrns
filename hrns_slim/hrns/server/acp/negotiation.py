@@ -10,14 +10,11 @@ performs the same selection over the public connection classes instead of the ro
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 
 from acp import schema as v1
 from acp.agent.connection import AgentSideConnection as V1AgentConnection
 from acp.connection import Connection, JsonValue, MethodHandler, StreamObserver
 from acp.exceptions import RequestError
-from acp.experimental import v2
-from acp.experimental.v2 import AgentSideConnection as V2AgentConnection
 from acp.interfaces import Agent as V1Agent
 from acp.meta import PROTOCOL_VERSION as V1_PROTOCOL_VERSION
 from acp.stdio import stdio_streams
@@ -29,6 +26,8 @@ __all__ = ["AcpProtocolRouter", "STDIO_BUFFER_LIMIT"]
 STDIO_BUFFER_LIMIT = 50 * 1024 * 1024
 
 _INITIALIZE = "initialize"
+# The wire version lets v1 connections negotiate without importing the v2 schema.
+_V2_PROTOCOL_VERSION = 2
 
 
 def _protocol_version(params: object) -> int:
@@ -46,7 +45,11 @@ def _normalized_initialize(params: object, version: int) -> dict[str, object]:
     A client that asks for v2 with v1-shaped params gets a plain "invalid params"
     answer instead of the schema's own wording.
     """
-    schema = v2.schema.InitializeRequest if version == v2.PROTOCOL_VERSION else v1.InitializeRequest
+    schema = v1.InitializeRequest
+    if version == _V2_PROTOCOL_VERSION:
+        from acp.experimental.v2.schema import InitializeRequest
+
+        schema = InitializeRequest
     try:
         request = schema.model_validate(params)
     except ValidationError as exc:
@@ -62,13 +65,8 @@ def _normalized_initialize(params: object, version: int) -> dict[str, object]:
 class _VersionSelection:
     """Send the first request to one protocol version and reuse its handler after."""
 
-    def __init__(
-        self,
-        agent: V1Agent,
-        v2_factory: Callable[[V2AgentConnection], object],
-    ) -> None:
+    def __init__(self, agent: V1Agent) -> None:
         self._agent = agent
-        self._v2_factory = v2_factory
         self._connection: Connection | None = None
         self._handler: MethodHandler | None = None
         self._lock = asyncio.Lock()
@@ -96,8 +94,12 @@ class _VersionSelection:
                 {"details": "the first ACP request must be initialize"}
             )
         version = _protocol_version(params)
-        if version >= v2.PROTOCOL_VERSION:
-            _, handler = V2AgentConnection.attach(self._v2_factory, connection)
+        if version >= _V2_PROTOCOL_VERSION:
+            from acp.experimental.v2 import AgentSideConnection as V2AgentConnection
+
+            from .v2_bridge import bridge_factory
+
+            _, handler = V2AgentConnection.attach(bridge_factory(self._agent), connection)
         elif version >= V1_PROTOCOL_VERSION:
             _, handler = V1AgentConnection.attach(
                 self._agent, connection, use_unstable_protocol=True
@@ -113,13 +115,8 @@ class _VersionSelection:
 class AcpProtocolRouter:
     """Serve one agent over ACP v1 and v2, selecting per connection at initialize."""
 
-    def __init__(
-        self,
-        agent: V1Agent,
-        v2_factory: Callable[[V2AgentConnection], object],
-    ) -> None:
+    def __init__(self, agent: V1Agent) -> None:
         self._agent = agent
-        self._v2_factory = v2_factory
 
     def connect(
         self,
@@ -135,7 +132,7 @@ class AcpProtocolRouter:
         ``input_stream`` is the writer this side sends on and ``output_stream`` the
         reader it receives from, matching the SDK's ``Connection`` argument order.
         """
-        selection = _VersionSelection(self._agent, self._v2_factory)
+        selection = _VersionSelection(self._agent)
         connection = Connection(
             selection,
             input_stream,

@@ -90,7 +90,6 @@ _SAME_NAME_UPDATES: frozenset[str] = frozenset(
         "AgentMessageChunk",
         "AgentThoughtChunk",
         "AvailableCommandsUpdate",
-        "ConfigOptionUpdate",
         "SessionInfoUpdate",
         "UsageUpdate",
         "UserMessageChunk",
@@ -198,7 +197,11 @@ def _config_options(
     converted: list[_V2ConfigOption] = []
     for option in options:
         if option.type == "select":
-            converted.append(_convert(_V2.SelectSessionConfigOption, option, renames=renames))
+            payload = _renamed(_payload(option), renames)
+            payload["options"] = [
+                _renamed(_payload(choice), {"group": "groupId"}) for choice in option.options
+            ]
+            converted.append(_V2.SelectSessionConfigOption.model_validate(payload))
         elif option.type == "boolean":
             converted.append(_convert(_V2.BooleanSessionConfigOption, option, renames=renames))
         else:
@@ -495,6 +498,11 @@ class AcpV2Bridge(AcpClient):
 
     def _translate(self, session_id: str, update: BaseModel) -> _V2SessionUpdate | None:
         """Return the v2 form of a v1 session update, or ``None`` when v2 dropped it."""
+        if isinstance(update, v1.ConfigOptionUpdate):
+            return _V2.ConfigOptionUpdate(
+                config_options=_config_options(update.config_options) or [],
+                field_meta=update.field_meta,
+            )
         name = type(update).__name__
         if name in _DROPPED_UPDATES:
             return None

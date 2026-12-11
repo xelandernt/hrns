@@ -610,6 +610,9 @@ SDK (`>=1.0.0,<2`), which provides the full ACP v1 method table, including
 `session/delete`.
 `hrns` implements the adapter itself in `hrns_slim/hrns/server/acp/`, derived from the design
 of `pydantic-ai-harness`'s experimental ACP adapter but targeting ACP 1.x directly.
+Stdio and WebSocket connections select an ACP version on `initialize`. The ACP v2
+schema and bridge load only when a client selects v2, so the daemon starts and
+serves native v1 clients without loading them.
 
 `pydantic-ai-harness`'s `[acp]` extra still declares `agent-client-protocol<0.12`,
 so `hrns` depends on the base package and declares ACP directly; the extra
@@ -1193,8 +1196,10 @@ adapter keeps emitting v1 session updates, and converts those plus
 and ``usage`` on idle, reading per-turn usage from the session rather than from the
 v1 state extension) and standard updates for everything else, and never
 `_hrns/session/state` itself. v2 replaced `session/load` with `session/resume`, so the
-bridge answers `session/resume` with the v1 attach-with-replay. v2 requires a message
-id on every streamed chunk; the bridge allocates one per prompt and starts a new one
+bridge answers `session/resume` with the v1 attach-with-replay. Session responses and
+configuration updates translate v1 option IDs and select-group IDs to v2's
+`configId` and `groupId` fields. v2 requires a message id on every streamed chunk;
+the bridge allocates one per prompt and starts a new one
 whenever a tool call ends the assistant message, since v1 carries no ids at all. Three v1 channels have no v2 counterpart and are not
 forwarded: current-mode updates, prompt suggestions and cursor updates. Plan entries
 are sent in their v2 plan-content form rather than the v1 entry list. A v2 client also

@@ -18,7 +18,6 @@ from .negotiation import AcpProtocolRouter
 from .permission import PermissionPolicy
 from .session import AttachmentConfigFunc, SessionConfigFunc, SessionContext
 from .store import SessionStore
-from .v2_bridge import bridge_factory
 
 
 def run_acp_stdio(
@@ -90,7 +89,7 @@ def run_acp_stdio(
             adapter._authenticate_handler = _authenticate
             adapter._remember_model = _remember_model
             startup_task = asyncio.create_task(_on_start(registration)) if _on_start else None
-            router = AcpProtocolRouter(adapter, bridge_factory(adapter))
+            router = AcpProtocolRouter(adapter)
             try:
                 await router.run()
             finally:
