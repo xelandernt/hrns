@@ -28,6 +28,7 @@ from .acp import (
 )
 from .acp.store import SessionStoreError
 from .agent import build_agent
+from .capabilities import Workflows
 from .catalog import _LIVE_CATALOG_PROVIDERS
 from .local_sessions import LocalSessionStore
 from .model_resolver import RuntimeModelResolver, _thinking_support
@@ -176,8 +177,12 @@ def run(
     mcp_capabilities = schema.McpCapabilities(acp=True, http=True, sse=True)
     background_refresh = has_live_catalogs and not env_only
 
+    workflows = Workflows[None](store.path.with_name("workflows.db"))
+
     def session_config(_session: SessionContext) -> AcpSessionConfig[None]:
-        return AcpSessionConfig(deps=None, code_mode_default=settings.code_mode)
+        return AcpSessionConfig(
+            deps=None, capabilities=[workflows], code_mode_default=settings.code_mode
+        )
 
     if local_daemon:
         from .local_daemon import serve

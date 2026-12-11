@@ -674,6 +674,30 @@ or truncated by the transport. In a short terminal it reserves room for tool
 details and requires a visible tool preview before confirming Allow. The approval
 stays scoped to the nested invocation ID.
 
+## Saved workflows
+
+The built-in agent and local daemon expose `create_workflow`, `list_workflows`,
+`run_workflow`, `replace_workflow`, and `delete_workflow` with Code Mode on or off.
+The default SQLite catalog is `workflows.db` beside the configured session database
+and is shared across workspaces. Embeddings can add the `Workflows` capability
+with their own path and a `principal` callback. The callback receives the
+authenticated principal that submitted the turn and returns a stable catalog key.
+Returning `None` selects the shared catalog. A turn retains its principal while
+queued and through approval continuations.
+
+Each definition contains a name, description, object JSON Schema, script, and
+required tool names. Listing can also read a named definition's source. Listing and
+source reads are available without approval by default. Create, run, replace, and
+delete follow the session approval policy. Running requires the revision returned by
+the catalog, so an approval for one definition cannot execute a replacement.
+
+Each invocation validates the inputs and checks that every declared tool is callable
+by the current agent. The script starts in a fresh Monty sandbox with arguments in
+the `inputs` dictionary. Only the declared tools are exposed. A tool call uses the
+calling session's workspace and the same dispatch, approvals, and delegation as Code
+Mode. The sandbox returns the final expression. Workflow tools stay direct and
+workflow invocations cannot nest.
+
 ## ACP runtime conformance tests
 
 Run `just test` from the repository root. The suite uses pytest with pytest-asyncio

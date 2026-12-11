@@ -26,6 +26,7 @@ from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
 from .._types import PrincipalT
+from ..capabilities.workflows import bind_workflow_principal
 from ..models import ModelResolver
 from .content import PromptContentBlock
 from .permission import DEFAULT_PERMISSION_MODES, PermissionPolicy, validate_permission_modes
@@ -66,6 +67,7 @@ class TurnHandle(Generic[OutputDataT]):
     prompt: tuple[PromptContentBlock, ...]
     _future: asyncio.Future[TurnResult[OutputDataT]]
     message_id: str = field(default_factory=lambda: f"msg_{uuid4().hex}")
+    _principal: object | None = field(default=None, repr=False)
 
     async def result(self) -> TurnResult[OutputDataT]:
         """Wait for the turn to finish without transferring execution ownership."""
@@ -187,8 +189,9 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         prompt: str | Sequence[PromptContentBlock],
         *,
         steer: bool = False,
+        principal: PrincipalT | None = None,
     ) -> TurnHandle[OutputDataT]:
-        return await self._accept(prompt, steer=steer)
+        return await self._accept(prompt, steer=steer, principal=principal)
 
     def has_active_subagent(self, child_session_id: str) -> bool:
         return self._runtime.has_active_subagent(child_session_id)
@@ -216,23 +219,28 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             remember_model=remember_model,
         )
 
-    async def submit(self, prompt: str | Sequence[PromptContentBlock]) -> TurnHandle[OutputDataT]:
+    async def submit(
+        self, prompt: str | Sequence[PromptContentBlock], *, principal: PrincipalT | None = None
+    ) -> TurnHandle[OutputDataT]:
         """Queue a separate turn, even when another turn is running."""
-        return await self._accept(prompt)
+        return await self._accept(prompt, principal=principal)
 
-    async def steer(self, prompt: str | Sequence[PromptContentBlock]) -> TurnHandle[OutputDataT]:
+    async def steer(
+        self, prompt: str | Sequence[PromptContentBlock], *, principal: PrincipalT | None = None
+    ) -> TurnHandle[OutputDataT]:
         """Join the active turn at its next model request, or queue a follow-up.
 
         A consumed message shares the active turn's result. Messages left unconsumed
         when it ends become separate turns.
         """
-        return await self._accept(prompt, steer=True)
+        return await self._accept(prompt, steer=True, principal=principal)
 
     async def _accept(
         self,
         prompt: str | Sequence[PromptContentBlock],
         *,
         steer: bool = False,
+        principal: PrincipalT | None = None,
     ) -> TurnHandle[OutputDataT]:
         self._registration._server._require_running()
         if self._closed:
@@ -241,13 +249,14 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             (schema.TextContentBlock(text=prompt),) if isinstance(prompt, str) else tuple(prompt)
         )
         handle = TurnHandle[OutputDataT](
-            uuid4().hex, blocks, asyncio.get_running_loop().create_future()
+            uuid4().hex, blocks, asyncio.get_running_loop().create_future(), _principal=principal
         )
         # Consume unobserved failures without changing what result() raises.
         handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         if (
             steer
             and self._active is not None
+            and self._active._principal == principal
             and not self._runtime.commands.is_slash_command(blocks)
         ):
             self._steering.append(handle)
@@ -279,9 +288,10 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 self._active = handle
                 self._runtime.last_output = None
                 self._publish()
-                task = asyncio.create_task(
-                    self._runtime.execute(list(handle.prompt), message_id=handle.message_id)
-                )
+                with bind_workflow_principal(handle._principal):
+                    task = asyncio.create_task(
+                        self._runtime.execute(list(handle.prompt), message_id=handle.message_id)
+                    )
                 self._execution = task
                 try:
                     response = await task

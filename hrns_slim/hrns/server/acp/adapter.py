@@ -208,7 +208,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[PrincipalT, AgentDepsT, OutputDataT]
         async with self._prompt_admission:
             session = await self._session(session_id, "session/prompt")
             is_command = await session.prepare_prompt(prompt)
-            handle = await session.accept_prompt(prompt, steer=not is_command)
+            handle = await session.accept_prompt(
+                prompt, steer=not is_command, principal=self._principal
+            )
         try:
             with _store_errors():
                 result = await handle.result()

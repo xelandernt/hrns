@@ -42,6 +42,7 @@ from .subagents import (
     bind_subagent_model_context,
     find_subagents,
 )
+from .workflows import Workflows
 
 __all__ = [
     "AskUser",
@@ -76,6 +77,7 @@ __all__ = [
     "SubAgentLifecycle",
     "SubAgentModelContext",
     "SubAgents",
+    "Workflows",
     "SupportsSlashCommands",
     "bind_invoked_skills",
     "bind_plan_store",

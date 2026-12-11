@@ -27,6 +27,7 @@ READ_ONLY_TOOLS = frozenset(
         "write_plan",
         "ask_user_question",
         "list_models",
+        "list_workflows",
         "load_capability",
         "search_tools",
         "read_skill_resource",

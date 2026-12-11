@@ -61,7 +61,7 @@ from hrns.server.capabilities import (
 from hrns.shared.acp_mcp import AcpChannel, McpOverAcpCaller
 from hrns.shared.config import PermissionMode
 
-from ..code_mode import bind_code_mode, code_mode_for_run, current_code_script
+from ..code_mode import bind_code_mode, code_mode_for_run, code_script_tracking, current_code_script
 from ..models import ModelResolver, merge_settings
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
@@ -732,7 +732,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                         deps=config.deps,
                         capabilities=[
                             *(config.capabilities or ()),
-                            *([code_mode_for_run, code_approval] if code_mode else []),
+                            code_mode_for_run if code_mode else code_script_tracking,
+                            code_approval,
                             steering,
                         ],
                         toolsets=[

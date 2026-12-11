@@ -53,28 +53,15 @@ def current_code_script() -> ToolCallPart | None:
 
 
 @contextmanager
-def bind_code_mode(enabled: bool) -> Generator[None]:
-    token = _enabled.set(enabled)
+def bind_code_script(run_id: str | None, call: ToolCallPart) -> Generator[None]:
+    token = _script.set((run_id, call))
     try:
         yield
     finally:
-        _enabled.reset(token)
+        _script.reset(token)
 
 
-def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-    if not _enabled.get():
-        return None
-
-    from pydantic_ai_harness import CodeMode
-    from pydantic_ai_harness._code_tools import BUILTIN_NAMES, sanitize_tool_name
-    from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
-
-    def select(_ctx: RunContext[AgentDepsT], tool: ToolDefinition) -> bool:
-        return tool.name not in _DIRECT_TOOLS and sanitize_tool_name(tool.name) not in BUILTIN_NAMES
-
-    def executes_code(ctx: RunContext[AgentDepsT], tool: ToolDefinition) -> bool:
-        return select(ctx, tool) and "code_arg_name" in (tool.metadata or {})
-
+def code_script_tracking(_ctx: RunContext[AgentDepsT]) -> Hooks[AgentDepsT]:
     async def track_script(
         ctx: RunContext[AgentDepsT],
         /,
@@ -86,11 +73,8 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
     ) -> object:
         if tool_def.tool_kind != RUN_CODE_KIND:
             return await handler(args)
-        token = _script.set((ctx.run_id, call))
-        try:
+        with bind_code_script(ctx.run_id, call):
             return await handler(args)
-        finally:
-            _script.reset(token)
 
     async def report_completed(
         ctx: RunContext[AgentDepsT],
@@ -117,11 +101,37 @@ def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentD
             )
         return result
 
+    return Hooks(tool_execute=track_script, after_tool_execute=report_completed)
+
+
+@contextmanager
+def bind_code_mode(enabled: bool) -> Generator[None]:
+    token = _enabled.set(enabled)
+    try:
+        yield
+    finally:
+        _enabled.reset(token)
+
+
+def code_mode_for_run(_ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+    if not _enabled.get():
+        return None
+
+    from pydantic_ai_harness import CodeMode
+    from pydantic_ai_harness._code_tools import BUILTIN_NAMES, sanitize_tool_name
+    from pydantic_ai_harness.code_mode import FOLD_INTO_CODE_MODE
+
+    def select(_ctx: RunContext[AgentDepsT], tool: ToolDefinition) -> bool:
+        return tool.name not in _DIRECT_TOOLS and sanitize_tool_name(tool.name) not in BUILTIN_NAMES
+
+    def executes_code(ctx: RunContext[AgentDepsT], tool: ToolDefinition) -> bool:
+        return select(ctx, tool) and "code_arg_name" in (tool.metadata or {})
+
     return CombinedCapability[AgentDepsT](
         [
             CodeMode[AgentDepsT](tools=select),
             SetToolMetadata[AgentDepsT](tools=executes_code, **{FOLD_INTO_CODE_MODE: True}),
-            Hooks[AgentDepsT](tool_execute=track_script, after_tool_execute=report_completed),
+            code_script_tracking(_ctx),
             _CodeModeEfficiency[AgentDepsT](),
         ]
     )

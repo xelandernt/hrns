@@ -80,7 +80,11 @@ def nested_tool_updates(
     metadata = part.metadata or {}
     calls = metadata.get("tool_calls")
     returns = metadata.get("tool_returns")
-    if part.tool_name == "run_code" and isinstance(calls, dict) and isinstance(returns, dict):
+    if (
+        part.tool_name in {"run_code", "run_workflow"}
+        and isinstance(calls, dict)
+        and isinstance(returns, dict)
+    ):
         for call in calls.values():
             if not isinstance(call, ToolCallPart):
                 continue
