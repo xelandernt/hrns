@@ -24,6 +24,25 @@ fn sanitize_single_line(mut text: String) -> String {
     text
 }
 
+/// Clean a session title from the agent before any view shows it: drop control
+/// characters plus bidi overrides and zero-width characters, which could reorder
+/// or hide text in the status bar or the terminal window title.
+pub(super) fn sanitize_title(mut title: String) -> String {
+    title.retain(|ch| {
+        !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    });
+    title.trim().to_owned()
+}
+
 fn sanitize_multiline(mut text: String) -> String {
     text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
     text.replace('\t', "    ")
@@ -133,7 +152,10 @@ pub(super) fn text_update(
         // `_meta` still updates the title. An update that omits the title field
         // leaves the current title alone instead of clearing it.
         SessionUpdate::SessionInfoUpdate(update) => match update.title {
-            MaybeUndefined::Value(title) => Some(Event::SessionTitle(Some(title))),
+            MaybeUndefined::Value(title) => {
+                let title = sanitize_title(title);
+                Some(Event::SessionTitle((!title.is_empty()).then_some(title)))
+            }
             MaybeUndefined::Null => Some(Event::SessionTitle(None)),
             MaybeUndefined::Undefined => None,
         },

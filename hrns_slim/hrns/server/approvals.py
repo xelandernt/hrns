@@ -9,6 +9,7 @@ from pydantic_ai.capabilities import PrepareTools
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 from pydantic_ai_harness.tool_output_limits import GREP_TOOL_RESULT_KIND, READ_TOOL_RESULT_KIND
 
+from .capabilities.session_title import RENAME_SESSION_TOOL_NAME
 from .code_mode import RUN_CODE_KIND
 
 __all__ = ["READ_ONLY_TOOLS", "require_approval"]
@@ -25,6 +26,7 @@ READ_ONLY_TOOLS = frozenset(
         "grep",
         "read_plan",
         "write_plan",
+        RENAME_SESSION_TOOL_NAME,
         "ask_user_question",
         "list_models",
         "list_workflows",

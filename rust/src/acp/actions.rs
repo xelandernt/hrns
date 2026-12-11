@@ -15,6 +15,7 @@ use super::btw::{cancel_active_btw, spawn_btw_start};
 use super::rpc::{delete_session, flush_prompts, provider_call, request_error};
 #[cfg(not(target_family = "wasm"))]
 use super::rpc::{only_active_session, prune_for_quit};
+use super::tools::sanitize_title;
 use super::types::ProviderList;
 use super::{Action, Event, ModelChange, SessionPage, SessionRunner, send_fork_request};
 
@@ -324,8 +325,15 @@ impl SessionRunner<'_> {
                 .send_request(SetSessionTitleRequest::new(id.clone(), title))
                 .block_task()
                 .await
-                .map(|response| response.title)
                 .map_err(|error| request_error(&error))
+                .and_then(|response| {
+                    let title = sanitize_title(response.title);
+                    if title.is_empty() {
+                        Err("The agent returned a blank title".into())
+                    } else {
+                        Ok(title)
+                    }
+                })
         } else {
             Err("The agent does not advertise session/set_title".into())
         };

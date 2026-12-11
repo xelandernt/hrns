@@ -105,6 +105,8 @@ pub struct Preferences {
     pub sidebar_width: u16,
     pub show_thoughts: bool,
     pub show_details: bool,
+    /// Mirror the session title into the terminal window/tab title (native TUI only).
+    pub terminal_title: bool,
     pub theme: Option<String>,
 }
 
@@ -115,6 +117,7 @@ impl Default for Preferences {
             sidebar_width: 0,
             show_thoughts: true,
             show_details: true,
+            terminal_title: true,
             theme: None,
         }
     }

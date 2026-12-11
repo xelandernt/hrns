@@ -114,6 +114,7 @@ Terminal preferences owned by the native client and updated in `config.toml` as 
 | `sidebar_width` | integer | `0` | Saved activity sidebar width (`0` uses the default width) |
 | `show_thoughts` | bool | `true` | Whether reasoning blocks are expanded |
 | `show_details` | bool | `true` | Default inline agent action visibility (`/details always-on` / `always-off`) |
+| `terminal_title` | bool | `true` | Set the terminal window/tab title to `hrns \| <session title>` (reset on exit) |
 
 !!! note "How `client_io` interacts with agents"
     `client_io` advertises ACP client capabilities (`fs/read_text_file`, `fs/write_text_file`,

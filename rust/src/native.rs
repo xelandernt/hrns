@@ -28,6 +28,7 @@ use crate::app::{App, CopyOutcome, Key, LocalEffect, Startup};
 use crate::attachments;
 use crate::model_options::ModelOptionsProfile;
 use crate::socket;
+use crate::terminal_title::TerminalTitle;
 use crate::transcript::ACTION_FRAME_MILLIS;
 
 const HELP: &str =
@@ -241,6 +242,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         startup: startup_transport,
         active_transport: options.target.clone(),
         config_writer,
+        title: TerminalTitle::new(),
     };
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
@@ -300,6 +302,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 local_effect(effect, &mut app, &mut effects, &mut terminal);
                 dirty = true;
             }
+            effects.title.show(app.terminal_title());
             let animation_tick = started.elapsed().as_millis() / ACTION_FRAME_MILLIS;
             if dirty || (animation_tick != last_draw_tick && app.animating_actions()) {
                 terminal.draw(|frame| {
@@ -368,6 +371,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })();
     let paste = disable_terminal_modes();
+    effects.title.reset();
     let restore = ratatui::try_restore();
     let _ = shutdown.unbounded_send(());
     effects.config_writer.finish();
@@ -451,6 +455,7 @@ struct LocalEffectContext {
     startup: Target,
     active_transport: Target,
     config_writer: ConfigWriter,
+    title: TerminalTitle,
 }
 
 fn local_effect(
@@ -513,6 +518,8 @@ fn local_effect(
         }
         LocalEffect::TerminalAuth { request, respond } => {
             let outcome = run_terminal_auth(&ctx.active_transport, &request, terminal);
+            // The login command owned the terminal and may have set its own title.
+            ctx.title.forget();
             if outcome.is_ok() {
                 app.event(Event::Connecting);
                 let _ = ctx.requests.unbounded_send(Connection::Reconnect);

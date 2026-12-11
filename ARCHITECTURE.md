@@ -1282,6 +1282,38 @@ session (falling back to an agent-advertised `/rename` prompt command only when 
 does not advertise `sessionCapabilities.title`), and `F2` in `/agents` opens a rename dialog
 for any listed session.
 
+The agent can name the session too. `hrns.server.capabilities.SessionTitle`, enabled in
+`build_agent()`, adds a `rename_session(title)` tool. Its static instructions tell the model to
+call the tool once at the start of a new session and not again unless the user asks. The
+instruction text never changes between turns, so the prompt-cache prefix stays stable.
+`SessionRuntime` binds its `rename` method via `bind_session_title` for each prompt turn and
+for `/btw`. In `/btw` the tool and instruction are present but tool execution is blocked, so
+the system prompt and tool list match a main turn and the prompt-cache prefix still applies.
+`rename` normalizes the title and goes through the same `set_title` path as
+`session/set_title`, so the title is stored in `StoredSession.title` and announced with
+`session_info_update` immediately, mid-turn. The agent may overwrite any title, including one
+the user set, and there is no record of who set it. Any run that inherits the binding can
+rename the session, including self-subagent children. Runs with no binding (direct
+`agent.run`, the compaction summarizer) get neither the tool nor its instructions,
+because `for_run` resolves the binding before toolsets and instructions are extracted.
+`rename_session` is in `READ_ONLY_TOOLS`, so it never asks for approval.
+
+The native TUI mirrors the active session's title into the terminal window/tab title
+(e.g. PyCharm terminal tabs) with OSC 0 via crossterm's `SetTitle`: `hrns | <title>`, or
+`hrns` while the session is untitled (`rust/src/terminal_title.rs`). The title comes from the
+same `session_info_update` events, so a `/rename`, an F2 rename, or an agent `rename_session`
+call all update it. Titles are sanitized once where they enter the client (`session_info_update`
+and the `session/set_title` response): control characters, bidi overrides and zero-width
+characters are removed, so the status bar, sidebar and terminal title all show the same text.
+The terminal title is capped at 240 characters, written only when the text changes, written
+again after terminal login hands the terminal to another program, and skipped when
+`TERM=dumb`. crossterm writes OSC 0 on ANSI terminals and calls `SetConsoleTitleW` on legacy
+Windows consoles. On exit, Windows restores the console title read at startup
+(`GetConsoleTitleW`), because PowerShell and cmd do not reset it; other platforms write an
+empty title so the terminal falls back to its default, since the xterm title stack is not
+portable. `[tui] terminal_title = false` in `config.toml` disables it. The browser frontend does not set a title. This is client-only;
+the server is unchanged.
+
 `/btw <question>` is advertised automatically by `SessionRuntime` via standard ACP
 `available_commands_update` (strictly standard ACP v1, with no custom extension methods or
 `_meta` fields; a capability defining the same command name takes precedence). Running `/btw <question>` (in `hrns_slim/hrns/server/acp/runtime_commands.py`) executes a

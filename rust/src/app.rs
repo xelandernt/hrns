@@ -624,6 +624,20 @@ impl App {
         theme::palette(&self.theme)
     }
 
+    /// The terminal window title for the current session, or `None` when disabled.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn terminal_title(&self) -> Option<String> {
+        if !self.preferences.terminal_title {
+            return None;
+        }
+        // Titles are sanitized when they arrive from the agent; only the length is
+        // capped here, since other agents may not limit it the way hrns does.
+        Some(match self.session_title.as_deref() {
+            Some(title) => format!("hrns | {}", title.chars().take(240).collect::<String>()),
+            None => "hrns".to_owned(),
+        })
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn animating_actions(&self) -> bool {
         self.transcript.animating_actions()

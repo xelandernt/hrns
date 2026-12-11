@@ -39,6 +39,7 @@ from hrns.server.capabilities import (
     SlashCommand,
     bind_invoked_skills,
     bind_plan_store,
+    bind_session_title,
     find_slash_commands,
     parse_slash_command,
 )
@@ -243,6 +244,7 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
         try:
             with (
                 bind_plan_store(PlanStore(items=state.plan.items)),
+                bind_session_title(self._runtime.rename),
                 bind_invoked_skills(set(state.invoked_skills)),
                 capture_run_messages() as captured,
             ):

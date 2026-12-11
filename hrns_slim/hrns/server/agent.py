@@ -12,7 +12,15 @@ from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 
-from hrns.server.capabilities import AskUser, Coder, Compaction, Plan, Skills, SubAgents
+from hrns.server.capabilities import (
+    AskUser,
+    Coder,
+    Compaction,
+    Plan,
+    SessionTitle,
+    Skills,
+    SubAgents,
+)
 from hrns.shared.config.settings import SkillsSettings, SubAgentsSettings, WorkspaceSettings
 
 from ._workspace import host_overflow_store, host_workspace, report_tool_errors
@@ -93,6 +101,7 @@ def build_agent(
             ),
             Compaction(),
             Plan(),
+            SessionTitle(),
             AskUser(),
             *([resolved_subagents] if resolved_subagents is not None else []),
             *([resolved_skills] if resolved_skills is not None else []),

@@ -86,6 +86,9 @@ pub fn load_preferences(explicit: Option<&Path>) -> io::Result<Preferences> {
     if let Some(show_details) = tui.get("show_details").and_then(Item::as_bool) {
         preferences.show_details = show_details;
     }
+    if let Some(terminal_title) = tui.get("terminal_title").and_then(Item::as_bool) {
+        preferences.terminal_title = terminal_title;
+    }
     if let Some(name) = tui
         .get("theme")
         .and_then(Item::as_str)
@@ -127,6 +130,11 @@ pub fn save_preferences(explicit: Option<&Path>, preferences: &Preferences) -> i
             tui.remove("show_details");
         } else {
             tui.insert("show_details", value(preferences.show_details));
+        }
+        if preferences.terminal_title == defaults.terminal_title {
+            tui.remove("terminal_title");
+        } else {
+            tui.insert("terminal_title", value(preferences.terminal_title));
         }
         match preferences.theme.as_deref() {
             Some(name) if name != theme::DEFAULT && theme::NAMES.contains(&name) => {

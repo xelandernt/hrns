@@ -51,6 +51,7 @@ from hrns.server.capabilities import (
     SubAgents,
     bind_invoked_skills,
     bind_plan_store,
+    bind_session_title,
     bind_subagent_deferred_handler,
     bind_subagent_event_handler,
     bind_subagent_lifecycle,
@@ -115,6 +116,7 @@ from .session import (
 from .store import (
     SessionPersistence,
     StoredSession,
+    normalize_title,
     title_from_updates,
 )
 
@@ -720,6 +722,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 )
                 with (
                     bind_plan_store(state.plan),
+                    bind_session_title(self.rename),
                     bind_invoked_skills(state.invoked_skills),
                     bind_subagent_event_handler(handle_subagent_stream),
                     bind_subagent_deferred_handler(handle_subagent_deferred),
@@ -940,6 +943,13 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         if self._title != title:
             self._title = title
             await self.deliver_update(schema.SessionInfoUpdate(title=title))
+
+    async def rename(self, title: str) -> str | None:
+        """Normalize and persist an agent-chosen title, returning what was stored."""
+        normalized = normalize_title(title)
+        if normalized is not None:
+            await self.set_title(normalized)
+        return normalized
 
     async def _announce_title(self, state: SessionState[AgentDepsT]) -> None:
         """Name the session from its explicit title or first user text, matching ``session/list``.

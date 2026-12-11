@@ -782,9 +782,9 @@ impl App {
                 ..
             } => match key {
                 Key::Enter if secret.trim().is_empty() => {
-                    if dialog.error.is_none() {
-                        dialog.error = Some("Enter an API key.".into());
-                    }
+                    dialog
+                        .error
+                        .get_or_insert_with(|| "Enter an API key.".into());
                 }
                 Key::Enter => {
                     if let Some(Dialog {

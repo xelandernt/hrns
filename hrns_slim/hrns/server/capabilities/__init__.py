@@ -27,6 +27,7 @@ from .compaction import (
     CompactionSummaryChunkEvent,
 )
 from .plan import Plan, PlanItem, PlanStore, PlanUpdated, bind_plan_store
+from .session_title import SessionTitle, bind_session_title
 from .skills import SkillInfo, Skills, bind_invoked_skills, find_skills
 from .subagents import (
     LIST_MODELS_TOOL_NAME,
@@ -67,6 +68,7 @@ __all__ = [
     "PlanItem",
     "PlanStore",
     "PlanUpdated",
+    "SessionTitle",
     "SkillInfo",
     "Skills",
     "SlashCommand",
@@ -81,6 +83,7 @@ __all__ = [
     "SupportsSlashCommands",
     "bind_invoked_skills",
     "bind_plan_store",
+    "bind_session_title",
     "bind_subagent_deferred_handler",
     "bind_subagent_event_handler",
     "bind_subagent_lifecycle",

@@ -24,6 +24,8 @@ mod mcp;
 mod model_options;
 #[cfg(not(target_family = "wasm"))]
 mod native;
+#[cfg(not(target_family = "wasm"))]
+mod terminal_title;
 #[cfg(target_family = "wasm")]
 mod web;
 
