@@ -1,7 +1,11 @@
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
 use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema::{SessionConfigOption, SessionConfigOptionCategory};
 
+#[cfg(not(target_family = "wasm"))]
+use crate::acp::ProfileId;
 use crate::acp::{Action, ExecutionStatus, ModelChange, PlanUpdateEvent, SessionTarget};
 use crate::attachments::{MAX_PROMPT_BYTES, Prompt};
 use crate::options;
@@ -24,7 +28,7 @@ impl App {
     /// discarded on quit, and one the agent cannot load again could not be resumed.
     #[cfg(not(target_family = "wasm"))]
     fn sync_last_session(&mut self) {
-        if !(self.ready && self.prompted && self.features.load) || self.connection_changing() {
+        if !self.session_reopenable() {
             return;
         }
         let (Some(session), Some(cwd)) = (&self.session, &self.workspace) else {
@@ -39,6 +43,25 @@ impl App {
             session: session.clone(),
             cwd: cwd.clone(),
         });
+    }
+
+    /// Whether a later launch could reopen the open session: it holds a turn and the agent can
+    /// load it again.
+    #[cfg(not(target_family = "wasm"))]
+    fn session_reopenable(&self) -> bool {
+        self.ready && self.prompted && self.features.load && !self.connection_changing()
+    }
+
+    /// The open session and its workspace when a later launch could reopen it. A session
+    /// recorded as reopenable stays so once its connection has dropped, whatever a failed
+    /// reconnect did to the transcript since.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn resumable_session(&self) -> Option<(&ProfileId, &str, &Path)> {
+        let (session, workspace) = (self.session.as_deref()?, self.workspace.as_deref()?);
+        let recorded = !self.ready
+            && !self.connection_changing()
+            && self.remembered_session.as_deref() == Some(session);
+        (self.session_reopenable() || recorded).then_some((&self.profile, session, workspace))
     }
 
     pub(super) fn push_local_effect(&mut self, effect: LocalEffect) {
@@ -443,6 +466,11 @@ impl App {
         }
         self.session_inputs.remove(&id);
         self.session_details.remove(&id);
+        #[cfg(not(target_family = "wasm"))]
+        if active {
+            // A deleted session is not offered for resuming while its replacement opens.
+            self.remembered_session = None;
+        }
         self.command_status = Some(format!("Deleted session {id}"));
         self.agents_delete_completed(&id, active);
         if active {

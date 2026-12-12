@@ -1521,6 +1521,35 @@ and opens the Agents view. The built-in runtime, stdio profiles and ad-hoc `--se
 or `/connect` targets are never recorded: an ad-hoc target belongs to no file, so a bare
 `hrns` after one still reopens the last saved connection.
 
+Every connection gets a resume line instead. After the native client restores the terminal
+it prints `Resume this session with:` and the launcher command that reopens the session
+the chat had open (`App::resumable_session`, `native/resume.rs`). The native client prints
+it because the launcher `exec`s it on POSIX and is gone by then. The line uses only
+existing launcher flags, and the rule for when it appears is the one for
+`[tui.last_sessions]` (`App::session_reopenable`): the session holds a turn and the agent
+advertises `loadSession`. A session that met the rule keeps its line after its connection
+drops, including after a reconnect that failed; deleting the session withdraws it.
+
+The line always names the connection (`--local`, `--profile NAME`, `--server URL` or
+`--stdio … -- COMMAND`), because a bare `hrns --session ID` goes to `last_connection`. A
+stdio target also gets `--cwd`, since the launcher would otherwise start the agent where
+the line is pasted; a remote target does not, and relies on the agent listing its sessions
+to find the workspace. `--config PATH` is added when the launcher was given a file that
+`HRNS_CONFIG_FILE` does not already select. A connection the launcher cannot spell (an
+ad-hoc `hrns-tui --local COMMAND`) prints nothing.
+
+No secret is printed: the token of an ad-hoc `--server` is left out, and the URL loses its
+user information, query and fragment, the way Codex prints a sanitized address.
+
+The session id and the workspace come from the agent, so the line is treated as untrusted
+text. A line holding a control character is not printed, because it could redraw the
+terminal to show a different command than the one built. Each word is spelled so that
+POSIX shells, fish, PowerShell and `cmd.exe` read the same literal: bare when no shell
+gives its characters a meaning, otherwise in double quotes (the only quoting `cmd.exe`
+knows) when nothing inside them expands, otherwise in single quotes. A word that needs
+both kinds has no spelling common to those shells, and then nothing is printed rather
+than a line that is wrong in one of them.
+
 A missing remembered profile opens the native client with the reason in the transcript;
 an unreachable endpoint opens it on the Agents view with the reason there. A profile deleted from disk is forgotten. `_remembered_target()`
 in `cli.py` owns the identity→target mapping and only the interactive command uses it;

@@ -527,7 +527,8 @@ pub struct App {
     switching: Option<ConnectionChange>,
     /// The Agents view's open browsing connection, if any.
     browsing: Option<u64>,
-    /// The session last recorded for the next launch, so it is recorded once.
+    /// The session last recorded for the next launch, so it is recorded once. It is also the
+    /// session known to be reopenable after its connection drops.
     #[cfg(not(target_family = "wasm"))]
     remembered_session: Option<String>,
     preferences: Preferences,

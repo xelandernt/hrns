@@ -2,11 +2,12 @@ mod browse;
 mod connect;
 mod profiles;
 mod quit;
+mod resume;
 mod websocket;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -502,6 +503,16 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
     result?;
     paste?;
     restore?;
+    let resume = app
+        .resumable_session()
+        .and_then(|(profile, session, workspace)| {
+            let config = resume::config(options.config_path.as_deref());
+            resume::command(profile, &effects.active, session, workspace, config)
+        });
+    if let Some(command) = resume {
+        // The terminal may already be gone; there is nobody left to tell.
+        let _ = writeln!(stdout(), "Resume this session with:\n{command}");
+    }
     Ok(())
 }
 
