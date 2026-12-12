@@ -32,6 +32,8 @@ jobs:
           version=$(python scripts/release_rust_version.py --python-version "$RELEASE_TAG")
           echo "UV_DYNAMIC_VERSIONING_BYPASS=$version" >> "$GITHUB_ENV"
       - run: uv sync --locked --all-extras --all-packages --no-install-package hrns-tui
+      # `just check` lints the Rust client for the native and browser targets.
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
       - run: just check
       - name: Verify the Python release version
         env:

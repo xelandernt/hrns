@@ -1,7 +1,10 @@
+# the native and browser terminal client
+mod rust
+
 [default]
 [private]
 _:
-    @just --list
+    @just --list --list-submodules
 # update dependencies
 upgrade:
     uv lock --upgrade
@@ -20,16 +23,19 @@ docs-build:
 fix:
     uv run ruff format hrns_slim examples scripts tests
     uv run ruff check . --fix
+    @just rust::fix
     just --format
 # verify formatting, lint, and types without changing files
 lint:
     uv run ruff format --check hrns_slim examples scripts tests
     uv run ruff check .
     uv run pyrefly check hrns_slim examples scripts tests --no-progress-bar
+    @just rust::lint
     just --fmt --check
-# run the ACP runtime conformance suite
+# run the ACP runtime conformance suite and the Rust tests
 test:
     uv run --locked python -m pytest -v
+    @just rust::test
 # A wheel built from the unpacked sdist has no git history, so uv-dynamic-versioning
 # falls back to `fallback-version` and pins the sibling packages to the wrong version.
 # Build the sdist and the wheel from the source tree in separate invocations.

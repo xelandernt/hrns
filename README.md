@@ -238,7 +238,10 @@ hrns agent
 
 ```sh
 just install      # sync Python workspace + build local Rust native TUI + install git hooks
-just lint         # ruff format/lint + pyrefly type check + justfile format check
+just fix          # apply ruff, cargo fmt and clippy fixes
+just lint         # ruff format/lint + pyrefly type check + cargo fmt/clippy (native and wasm) + justfile format check
+just test         # pytest suite + cargo test
+just rust::lint   # only the Rust part, from rust/justfile (also rust::fix and rust::test)
 just docs         # preview Zensical documentation locally
 just docs-build   # build static docs into site/
 just build        # build sdist and wheel artifacts into dist/

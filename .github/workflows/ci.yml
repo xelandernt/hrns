@@ -43,6 +43,11 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - uses: extractions/setup-just@v4
+      # `just check` lints the Rust client for the native and browser targets.
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
       - run: uv sync --locked --all-extras --all-packages --no-install-package hrns-tui
       - run: just check
 
