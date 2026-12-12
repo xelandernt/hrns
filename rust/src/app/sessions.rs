@@ -621,7 +621,7 @@ impl App {
                 self.status = "Waiting";
             }
             ExecutionStatus::Running if self.status != "Cancelling" => {
-                self.status = "Streaming";
+                self.set_streaming();
             }
             _ => {}
         }
@@ -856,7 +856,7 @@ impl App {
         }
         self.turns += 1;
         self.transcript.follow();
-        self.status = "Streaming";
+        self.set_streaming();
         self.activity.push_back("prompt sent".into());
         self.trim_activity();
         Ok(())

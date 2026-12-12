@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 use super::super::picker::{Picker, Row, Source};
 use super::super::plan::PlanRenderCache;
 use super::super::{App, ScrollDrag};
+use super::busy;
 use super::draw_scrollbar;
 use super::overlays::{draw_choice_list, draw_modal_frame};
 use crate::acp::PlanContent;
@@ -273,6 +274,7 @@ impl App {
         hint: Span<'_>,
         command_status: Option<&str>,
         palette: &Palette,
+        animation_tick: u128,
     ) {
         let width = usize::from(area.width);
         let model_ready = !self.model_change_pending && !self.provider_model_missing();
@@ -308,7 +310,14 @@ impl App {
             "Waiting" | "Cancelling" => palette.warning,
             _ => palette.accent,
         };
-        let mut left = Line::from(vec!["● ".fg(status_color), self.status.fg(status_color)]);
+        let label = self.status_label();
+        let mut left = if self.status_busy() {
+            let mut spans = vec![busy::icon(animation_tick).fg(status_color), " ".into()];
+            spans.extend(busy::wave(label, status_color, palette, animation_tick));
+            Line::from(spans)
+        } else {
+            Line::from(vec!["● ".fg(status_color), label.fg(status_color)])
+        };
         let left_reserve = left
             .width()
             .max(command_status.map_or(0, UnicodeWidthStr::width));
@@ -589,8 +598,12 @@ impl App {
         let mut lines = vec![
             heading("Connection"),
             Line::from(self.destination.clone()).fg(palette.muted),
-            Line::from(format!("{} · io {}", self.status, self.client_io.label()))
-                .fg(palette.muted),
+            Line::from(format!(
+                "{} · io {}",
+                self.status_label(),
+                self.client_io.label()
+            ))
+            .fg(palette.muted),
         ];
         if let Some(provider) = &self.selected_provider {
             lines.push(

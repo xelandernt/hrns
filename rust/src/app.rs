@@ -15,6 +15,7 @@ mod providers;
 mod queue;
 mod render;
 mod sessions;
+mod status_words;
 mod subagent_sessions;
 
 #[cfg(not(target_family = "wasm"))]
@@ -444,6 +445,8 @@ pub struct App {
     session_title: Option<String>,
     mode: Option<String>,
     status: &'static str,
+    /// Shown in place of "Streaming"; picked anew for each turn.
+    streaming_word: &'static str,
     command_status: Option<String>,
     ready: bool,
     turns: usize,
@@ -554,6 +557,7 @@ impl App {
             session_title: None,
             mode: None,
             status: "Connecting",
+            streaming_word: status_words::pick(""),
             command_status: None,
             ready: false,
             turns: 0,
@@ -686,8 +690,34 @@ impl App {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn animating_actions(&self) -> bool {
-        self.transcript.animating_actions()
+    pub fn animating(&self) -> bool {
+        self.status_busy()
+            || self.transcript.animating_actions()
             || self.btw.as_ref().is_some_and(|modal| modal.streaming)
+    }
+
+    /// Whether the current state is in progress, which animates its status-bar label.
+    fn status_busy(&self) -> bool {
+        matches!(
+            self.status,
+            "Streaming" | "Cancelling" | "Connecting" | "Reconnecting" | "Forking"
+        )
+    }
+
+    /// The text shown for the current state: the turn's word while the agent runs.
+    fn status_label(&self) -> &'static str {
+        if self.status == "Streaming" {
+            self.streaming_word
+        } else {
+            self.status
+        }
+    }
+
+    /// Enters the running state. A turn that starts from idle gets a fresh word.
+    fn set_streaming(&mut self) {
+        if self.status == "Connected" {
+            self.streaming_word = status_words::pick(self.streaming_word);
+        }
+        self.status = "Streaming";
     }
 }

@@ -1,3 +1,4 @@
+mod busy;
 mod overlays;
 mod panels;
 
@@ -495,6 +496,7 @@ impl App {
             status_hint.fg(hint_color),
             command_status,
             &palette,
+            animation_tick,
         );
         if !in_subagent_view && sidebar.width > 0 {
             if self.plan_panel.open {

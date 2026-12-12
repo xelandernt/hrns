@@ -424,7 +424,7 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             effects.title.show(app.terminal_title());
             let animation_tick = started.elapsed().as_millis() / ACTION_FRAME_MILLIS;
-            if dirty || (animation_tick != last_draw_tick && app.animating_actions()) {
+            if dirty || (animation_tick != last_draw_tick && app.animating()) {
                 terminal.draw(|frame| {
                     app.draw(frame, animation_tick);
                     quit.draw(frame, &app.palette());

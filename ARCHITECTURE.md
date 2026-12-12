@@ -414,6 +414,16 @@ width, reasoning visibility, details default, and theme: native stores them unde
 `[tui]` in `config.toml` and the browser uses local storage. The activity sidebar is suppressed below 96 columns. The status
 bar shows the connection and contextual keyboard hints. When space allows it
 also shows the session, model, context usage, cost, effort and approvals.
+In-progress states (running, cancelling, connecting, reconnecting, forking)
+animate their status-bar label: a rotating half-circle replaces the dot and a
+wave travels left to right through the word, capitalising the crest letter and
+brightening the letters near it. `Waiting`, `Connected` and `Disconnected` stay
+still, so a pause that needs the user reads differently. While the agent runs,
+the label is a word from `STREAMING_WORDS` in `rust/src/app/status_words.rs`,
+picked from the clock when a turn starts from idle and kept until it ends.
+`App::status` keeps the literal `"Streaming"` because other code branches on
+it. The native loop redraws on the 100 ms animation tick while such a state is
+active.
 Routine slash-command feedback appears in the status bar until the next
 submission. Warnings, errors and command output can appear in the transcript.
 `/theme`, `/settings`, and the `theme` page parameter expose theme settings.
