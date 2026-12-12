@@ -25,7 +25,7 @@ impl App {
             provider_tab: 0,
         });
         self.push_local_effect(LocalEffect::LoadProfiles);
-        self.request_sessions(false);
+        self.show_profile(self.profile.clone());
     }
 
     #[cfg(not(target_family = "wasm"))]

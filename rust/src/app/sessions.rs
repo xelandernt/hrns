@@ -15,7 +15,30 @@ use super::{App, LocalEffect, QueuedCommandOutcome, SessionInput, session_worksp
 impl App {
     pub fn take_local_effect(&mut self) -> Option<LocalEffect> {
         self.sync_browse();
+        #[cfg(not(target_family = "wasm"))]
+        self.sync_last_session();
         self.local_effects.pop_front()
+    }
+
+    /// Record the open session for the next launch once it holds something: an empty one is
+    /// discarded on quit, and one the agent cannot load again could not be resumed.
+    #[cfg(not(target_family = "wasm"))]
+    fn sync_last_session(&mut self) {
+        if !(self.ready && self.prompted && self.features.load) || self.connection_changing() {
+            return;
+        }
+        let (Some(session), Some(cwd)) = (&self.session, &self.workspace) else {
+            return;
+        };
+        if self.remembered_session.as_ref() == Some(session) {
+            return;
+        }
+        self.remembered_session = Some(session.clone());
+        self.local_effects.push_back(LocalEffect::RememberSession {
+            profile: self.profile.clone(),
+            session: session.clone(),
+            cwd: cwd.clone(),
+        });
     }
 
     pub(super) fn push_local_effect(&mut self, effect: LocalEffect) {

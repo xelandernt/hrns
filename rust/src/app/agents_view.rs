@@ -42,11 +42,20 @@ impl App {
             .unwrap_or(if rows.is_empty() { "" } else { message });
         let area = area.inner(Margin::new(if area.width >= 48 { 2 } else { 1 }, 0));
         let show_full_controls = area.width >= 92;
+        // A connection failure can be longer than the view is wide.
+        let feedback_line = Paragraph::new(feedback_text)
+            .fg(palette.muted)
+            .wrap(Wrap { trim: true });
+        let feedback_height = if feedback_text.is_empty() {
+            0
+        } else {
+            u16::try_from(feedback_line.line_count(area.width).clamp(1, 3)).unwrap_or(1)
+        };
         let [header, filters, content, feedback, footer] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Length(2),
             Constraint::Min(1),
-            Constraint::Length(u16::from(!feedback_text.is_empty())),
+            Constraint::Length(feedback_height),
             Constraint::Length(if area.height < 8 {
                 1
             } else if show_full_controls || area.height < 13 {
@@ -123,7 +132,7 @@ impl App {
         } else {
             ("", palette.muted)
         };
-        frame.render_widget(Paragraph::new(feedback_text).fg(palette.muted), feedback);
+        frame.render_widget(feedback_line, feedback);
         let controls = match (tabs.len() > 1, show_full_controls) {
             (true, true) => "Esc  Back    ↑/↓  Select    Tab  Profile    Ctrl+R  Refresh",
             (true, false) => "Esc  Back    ↑/↓  Select    Tab  Profile",

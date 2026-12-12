@@ -152,6 +152,15 @@ class Profile(BaseModel):
 ThemeName = Literal["dark", "light"]
 
 
+class LastSession(BaseModel):
+    """The session a remote connection had open last, and the workspace it lives in."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session: str
+    cwd: str
+
+
 class TuiSettings(BaseModel):
     """Terminal preferences; the client owns this section and saves it as it changes."""
 
@@ -160,10 +169,13 @@ class TuiSettings(BaseModel):
     theme: ThemeName = "dark"
     client_io: ClientIoMode = "all"
     last_connection: str = ""
+    #: Keyed by saved remote profile name; the terminal writes it.
+    last_sessions: dict[str, LastSession] = Field(default_factory=dict)
     sidebar: bool = False
     sidebar_width: int = Field(default=0, ge=0, le=65535)
     show_thoughts: bool = True
     show_details: bool = True
+    terminal_title: bool = True
 
 
 class ThinkingSettings(BaseModel):

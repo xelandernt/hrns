@@ -508,6 +508,11 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
 enum ConfigWrite {
     Preferences(crate::preferences::Preferences),
     LastConnection(String),
+    LastSession {
+        connection: String,
+        session: String,
+        cwd: String,
+    },
     CodeModeDefault {
         enabled: bool,
         applies_next_turn: bool,
@@ -544,6 +549,27 @@ impl ConfigWriter {
                         if let Err(error) = result {
                             let _ = events.unbounded_send(Event::Warning(format!(
                                 "Could not remember the connection ({error})"
+                            )));
+                        }
+                    }
+                    ConfigWrite::LastSession {
+                        connection,
+                        session,
+                        cwd,
+                    } => {
+                        let result = crate::config_file::resolve_path(config_path.as_deref())
+                            .ok_or_else(|| io::Error::other("Missing configuration directory"))
+                            .and_then(|path| {
+                                crate::config_file::save_last_session(
+                                    &path,
+                                    &connection,
+                                    &session,
+                                    &cwd,
+                                )
+                            });
+                        if let Err(error) = result {
+                            let _ = events.unbounded_send(Event::Warning(format!(
+                                "Could not remember the session ({error})"
                             )));
                         }
                     }
@@ -718,6 +744,24 @@ fn local_effect(
         LocalEffect::SavePreferences(preferences) => {
             ctx.config_writer
                 .send(ConfigWrite::Preferences(preferences));
+        }
+        LocalEffect::RememberSession {
+            profile,
+            session,
+            cwd,
+        } => {
+            // Only a saved remote profile resumes: a local connection starts in the launch
+            // directory, and an ad-hoc server belongs to no file, like `last_connection`.
+            if let ProfileId::Saved(connection) = profile
+                && matches!(ctx.active, Target::Remote { .. })
+                && let Some(cwd) = cwd.to_str()
+            {
+                ctx.config_writer.send(ConfigWrite::LastSession {
+                    connection,
+                    session,
+                    cwd: cwd.to_owned(),
+                });
+            }
         }
         LocalEffect::SaveCodeModeDefault {
             enabled,

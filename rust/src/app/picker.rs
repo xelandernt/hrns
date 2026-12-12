@@ -609,10 +609,11 @@ impl App {
             return;
         }
         if matches!(key, Key::Reconnect)
+            && let Some(shown) = self.shown_profile()
+            && let through_chat = self.lists_through_chat(&shown)
             && let Some(Picker {
                 source:
                     Source::Sessions {
-                        profile,
                         browse,
                         error,
                         notice,
@@ -622,10 +623,10 @@ impl App {
                 ..
             }) = &mut self.picker
         {
-            if browse.is_some() {
-                // A browsing connection is reopened, which also retries a failed one.
-                let profile = profile.clone();
-                self.show_profile(profile);
+            if browse.is_some() || !through_chat {
+                // A browsing connection is reopened, which also retries a failed one. The
+                // chat's tab moves to one once the chat connection has closed, and back.
+                self.show_profile(shown);
             } else {
                 *error = None;
                 *notice = None;

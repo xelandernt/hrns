@@ -110,6 +110,7 @@ Terminal preferences owned by the native client and updated in `config.toml` as 
 | `theme` | `dark` \| `light` | `"dark"` | Terminal color theme |
 | `client_io` | `off` \| `read` \| `all` | `"all"` | Default client filesystem/terminal capability for local and stdio connections |
 | `last_connection` | string | `""` | `builtin` or profile name reopened by bare `hrns` |
+| `last_sessions` | table | `{}` | Session each saved remote profile resumes, written by the terminal: `{ session, cwd }` keyed by profile name |
 | `sidebar` | bool | `false` | Whether the activity sidebar is open |
 | `sidebar_width` | integer | `0` | Saved activity sidebar width (`0` uses the default width) |
 | `show_thoughts` | bool | `true` | Whether reasoning blocks are expanded |
@@ -135,7 +136,7 @@ Terminal preferences owned by the native client and updated in `config.toml` as 
 | `url` | string | `""` | WebSocket URL (`wss://` for remote hosts; `ws://` loopback only) |
 | `agent` | string | `""` | Optional agent label |
 | `token` | string | `""` | Bearer token or secret reference (`env:NAME`, `keyring:service/user`) |
-| `remote_cwd` | string | `""` | Workspace path sent to a remote agent |
+| `remote_cwd` | string | `""` | Workspace path sent to a remote agent for a new session, when there is no last session to resume |
 | `auth_method` | string | `""` | Agent-advertised auth method id to try automatically |
 | `client_io` | `off` \| `read` \| `all` | unset | Profile client I/O mode (overridden by `--client-io`) |
 | `default` | bool | `false` | Candidate for launches without an explicit target |

@@ -575,6 +575,11 @@ impl App {
                 self.activity.push_back("disconnected".into());
                 self.trim_activity();
             }
+            Event::StartFailed(reason) => {
+                self.transcript.cancel_replay();
+                self.event(Event::Disconnected);
+                self.start_failed(reason);
+            }
             Event::BrowseReady { generation, info } => self.browse_ready(generation, info),
             Event::BrowseFailed { generation, error } => self.browse_failed(generation, error),
             Event::ConnectionChanged {

@@ -37,6 +37,45 @@ impl App {
         )
     }
 
+    /// Whether `profile`'s tab lists through the chat connection: the chat's own profile does
+    /// while that connection is open or opening. Once it has closed, the tab browses like any
+    /// other, so the profile's sessions stay reachable. The web client cannot browse.
+    pub(super) fn lists_through_chat(&self, profile: &ProfileId) -> bool {
+        cfg!(target_family = "wasm")
+            || *profile == self.profile
+                && (self.ready
+                    || self.preparing_switch
+                    || matches!(self.status, "Connecting" | "Reconnecting"))
+    }
+
+    /// No session has opened since launch, so there is no chat to show: open the Agents view
+    /// on the chat's profile, where another session can be opened or created. The web client
+    /// cannot browse, so it reports the failure in the chat.
+    pub(super) fn start_failed(&mut self, reason: String) {
+        if cfg!(target_family = "wasm") {
+            self.transcript.push(Role::Error, reason);
+            return;
+        }
+        match self.shown_profile() {
+            // Its tab was waiting on the chat connection; list through a browsing one.
+            Some(shown) if shown == self.profile => self.show_profile(shown),
+            // Another profile is being browsed; the notice names the one that failed.
+            Some(_) => {}
+            None => self.show_sessions(),
+        }
+        let message = format!(
+            "Could not open a session on {}: {reason}",
+            self.profile.label()
+        );
+        if let Some(Picker {
+            source: Source::Sessions { notice, .. },
+            ..
+        }) = &mut self.picker
+        {
+            *notice = Some(message);
+        }
+    }
+
     /// The tabs of the open view: the profile tabs, plus the shown one when it has left the
     /// list (removed from the document, or no longer the chat's ad-hoc connection).
     pub(super) fn agents_tabs(&self, shown: &ProfileId) -> Vec<ProfileId> {
@@ -83,7 +122,7 @@ impl App {
         self.show_profile(tabs[next].clone());
     }
 
-    /// Show `next`'s sessions: the chat connection's own, or a browsing connection's.
+    /// Show `next`'s sessions: through the chat connection, or through a browsing one.
     pub(super) fn show_profile(&mut self, next: ProfileId) {
         // The web client cannot browse; it only ever shows its own connection.
         let next = if cfg!(target_family = "wasm") {
@@ -91,7 +130,7 @@ impl App {
         } else {
             next
         };
-        let browse = (next != self.profile).then(|| {
+        let browse = (!self.lists_through_chat(&next)).then(|| {
             self.browse_generation = self.browse_generation.wrapping_add(1);
             BrowseState {
                 generation: self.browse_generation,

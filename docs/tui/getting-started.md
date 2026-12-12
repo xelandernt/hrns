@@ -111,6 +111,8 @@ See [Local provider setup](configuration.md#local-provider-setup) for provider-s
 Press ++ctrl+g++ or run `/agents` to open the Agents view.
 
 - The header shows one tab per connection: `local`, every saved profile, and the current ad-hoc connection. ++tab++ / ++shift+tab++ switch tabs and load that connection's sessions right away; a dot marks the connection the chat uses. Opening or creating a session (++ctrl+n++) in another tab moves the chat there, and a bare `hrns` reopens it next time. ++esc++ returns to the chat unchanged.
+- A saved remote profile (`transport = "server"`) reopens the session you had open there last, since your local directory means nothing to a remote agent. Pass `--cwd PATH` to start a new session instead, or `--session ID` to open another one. The built-in `local` runtime, stdio profiles and an ad-hoc `--server URL` always start a new session and are not remembered.
+- If the connection cannot open a session at startup (for example the server rejects the workspace path), the Agents view opens on that connection's tab with the reason at the bottom. Open one of its sessions, create one with ++ctrl+n++, or switch tabs.
 - Turns keep running in the background when you switch sessions or exit the terminal.
 - The Agents view shows which sessions are running, waiting for approval/input, or open in another terminal.
 - `/new` starts a fresh session in the current workspace; `/new /path/to/workspace` opens one in another directory.

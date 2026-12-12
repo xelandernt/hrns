@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from types import SimpleNamespace
 
 from ..client.launch import ConnectionTarget, local_cwd, profile_target, transport_for
@@ -255,6 +256,8 @@ def _command_profiles(args: SimpleNamespace) -> int:
         if args.name not in config.profile:
             raise HrnsClientError(f"No profile named '{args.name}'.")
         del config.profile[args.name]
+        # Its last session would otherwise be resumed by a new profile of the same name.
+        config.tui.last_sessions.pop(args.name, None)
         path = config.save()
         print(f"Removed '{args.name}' from {path}")
         return EXIT_OK
@@ -342,10 +345,24 @@ def _command_connect(args: SimpleNamespace) -> int:
     config.remember_connection(config.connection_identity(target.profile))
     default_client_io = "off" if target.kind == "remote" else config.tui.client_io
     client_io = args.client_io or target.profile.client_io or default_client_io
+    session, session_cwd = args.session, args.cwd
+    if (
+        target.kind == "remote"
+        and target.profile_name is not None
+        and session is None
+        and session_cwd is None
+    ):
+        # The launch directory means nothing to a remote agent, so a saved remote profile
+        # resumes the session it had open last; --cwd or --session says otherwise. An
+        # ad-hoc --server belongs to no file and is never recorded, like last_connection.
+        last = config.tui.last_sessions.get(target.profile_name)
+        if last is not None:
+            session, session_cwd = last.session, last.cwd
+            target = replace(target, cwd=last.cwd)
     return run_native_tui(
         target,
-        session=args.session,
-        explicit_cwd=args.cwd,
+        session=session,
+        explicit_cwd=session_cwd,
         client_io=client_io,
         theme=config.tui.theme,
         config=config,

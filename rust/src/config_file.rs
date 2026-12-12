@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, value};
 
 use crate::preferences::Preferences;
 use crate::theme;
@@ -163,6 +163,31 @@ pub fn save_last_connection(path: &Path, identity: &str) -> io::Result<()> {
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| io::Error::other("Expected a table for tui"))?
             .insert("last_connection", value(identity));
+        Ok(())
+    })
+}
+
+/// Record the session a remote connection had open last; the Python launcher resumes it.
+pub fn save_last_session(
+    path: &Path,
+    connection: &str,
+    session: &str,
+    cwd: &str,
+) -> io::Result<()> {
+    edit(path, |document| {
+        let sessions = document
+            .entry("tui")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| io::Error::other("Expected a table for tui"))?
+            .entry("last_sessions")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| io::Error::other("Expected a table for tui.last_sessions"))?;
+        let mut record = InlineTable::new();
+        record.insert("session", session.into());
+        record.insert("cwd", cwd.into());
+        sessions.insert(connection, value(record));
         Ok(())
     })
 }

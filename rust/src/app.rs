@@ -101,6 +101,13 @@ pub enum LocalEffect {
         enabled: bool,
         applies_next_turn: bool,
     },
+    /// Record the session a remote connection resumes on its next launch.
+    #[cfg(not(target_family = "wasm"))]
+    RememberSession {
+        profile: ProfileId,
+        session: String,
+        cwd: PathBuf,
+    },
 }
 
 #[derive(Clone)]
@@ -520,6 +527,9 @@ pub struct App {
     switching: Option<ConnectionChange>,
     /// The Agents view's open browsing connection, if any.
     browsing: Option<u64>,
+    /// The session last recorded for the next launch, so it is recorded once.
+    #[cfg(not(target_family = "wasm"))]
+    remembered_session: Option<String>,
     preferences: Preferences,
     theme: String,
     approval_mode: ApprovalMode,
@@ -625,6 +635,8 @@ impl App {
             pending_connection: None,
             switching: None,
             browsing: None,
+            #[cfg(not(target_family = "wasm"))]
+            remembered_session: None,
             preferences,
             theme,
             approval_mode: ApprovalMode::Ask,

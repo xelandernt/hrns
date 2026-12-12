@@ -559,15 +559,30 @@ belongs to no saved profile (an ad-hoc `--server`, `--stdio` or `/connect` targe
 host or program), in document order. A dot marks the chat's tab, a name shared by two tabs
 is qualified by kind (`local (built-in)`, `local (profile)`), and a row too wide for the
 terminal scrolls to keep the shown tab visible. Tab and Shift+Tab move between tabs. The
-chat's tab lists through the chat connection. Any other tab immediately opens a separate,
+chat's tab lists through the chat connection while that connection is open or opening;
+once it has closed, the tab browses like any other, so the profile's sessions stay
+reachable. Any other tab immediately opens a separate,
 list-only browsing connection (`acp::browse`): it initializes, reports list and activity
 support, and answers `session/list` pages; it never opens a session and advertises no client
 capability, so the agent asks it for nothing. Only one browsing connection exists at a time. It closes when the view closes or shows
 another tab, so Escape returns to the unchanged chat. Ctrl-R in a browsed tab reopens its
-connection. Opening a session or creating one (Ctrl+N) in a browsed tab moves the chat
+connection; on the chat's tab it re-lists, moving the tab to a browsing connection when the
+chat connection has closed and back once it is open again. Opening a session or creating one (Ctrl+N) in a browsed tab moves the chat
 connection to that profile and makes it the connection a bare `hrns` reopens. Rename and
 delete work only on the chat's tab; other tabs explain that a session must be opened there
 first.
+
+A launch that has not opened a session yet has no chat to show. When a connection attempt
+ends in that state (the agent cannot be reached, or rejects `session/new` or `session/load`,
+for example a sandbox server refusing the launch directory as workspace), the worker's
+`SessionConnection` sends `Event::StartFailed` instead of `Error` and `Disconnected`. The
+app then opens the Agents view on the chat's profile through a browsing connection and shows
+the JSON-RPC error text in the view's notice line, not in the transcript. The user opens a
+listed session, creates one with another workspace path (Ctrl+N), or moves to another tab.
+This holds for every attempt until the first session opens, whichever target the launch
+named; later failures are reported in the chat. Recovery uses only `initialize` and
+`session/list` behind the agent's advertised `sessionCapabilities.list`, with no ACP
+extension. The web client cannot browse, so it reports the failure in the chat.
 
 The native client reads profiles from the same document the launcher does, re-reading the
 profile names each time the view opens. It resolves a profile when its tab is shown or the
@@ -1477,8 +1492,9 @@ native wheel keep every non-interactive command but cannot open the full-screen 
 
 The native client draws an editable composer immediately and connects on its worker
 thread. The draft stays in place while startup is in progress and moves into the session
-when it opens. A failed auto-connect leaves the draft and the disconnected state visible;
-`Ctrl-R` retries with the same target. The browser runs the same shared state against an
+when it opens. A failed auto-connect before the launch's first session opens the Agents
+view on that profile (see the Agents view above); a later one leaves the draft and the
+disconnected state visible. `Ctrl-R` retries with the same target. The browser runs the same shared state against an
 authenticated remote mount.
 
 A bare `hrns` reconnects to the connection this terminal used last instead of always
@@ -1488,10 +1504,25 @@ client when the chat moves to a profile tab or `/connect local`: `builtin` for t
 built-in runtime, a profile name for a saved stdio or remote target. An ad-hoc
 `--server`/`--stdio` command line is not remembered, because it belongs to no file and
 there would be nothing to reopen. The identity never carries a working directory: a
-reopened connection starts where the new launch stands, or where its profile says.
+reopened local or stdio connection starts a new session where the new launch stands, or
+where its profile says.
 
-A missing remembered profile or an unreachable endpoint opens the native client with the
-reason in the transcript. A profile deleted from disk is forgotten. `_remembered_target()`
+A remote connection resumes instead, because the launch directory means nothing to its
+agent. The native client records the session the chat has open under
+`[tui.last_sessions]`, keyed by saved profile name, with the
+workspace path the agent accepted (`App::sync_last_session`, `save_last_session`). It
+records a session once it has content and only when the agent advertises `loadSession`:
+an empty session is discarded on quit, and one that cannot be loaded could not be resumed.
+`_command_connect()` passes the record as `--session` and `--cwd` for every launch of a
+saved remote profile (bare or `--profile`) that names neither flag itself, so the client goes
+straight to `session/load` with the exact stored path; `remote_cwd` applies only when
+nothing is recorded. A session that can no longer be loaded fails like any other start
+and opens the Agents view. The built-in runtime, stdio profiles and ad-hoc `--server`
+or `/connect` targets are never recorded: an ad-hoc target belongs to no file, so a bare
+`hrns` after one still reopens the last saved connection.
+
+A missing remembered profile opens the native client with the reason in the transcript;
+an unreachable endpoint opens it on the Agents view with the reason there. A profile deleted from disk is forgotten. `_remembered_target()`
 in `cli.py` owns the identity→target mapping and only the interactive command uses it;
 `hrns run` takes its target from its own arguments every time.
 

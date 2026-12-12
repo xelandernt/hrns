@@ -557,6 +557,8 @@ pub enum Event {
         error: String,
     },
     Disconnected,
+    /// A connection attempt ended while no session had opened since launch; carries the reason.
+    StartFailed(String),
     Permission(PermissionRequest),
     Elicitation {
         session_id: Option<String>,
@@ -665,11 +667,15 @@ pub struct SessionTarget {
     pub session: Option<String>,
 }
 
+const NOT_OPENED: &str = "Disconnected before the session opened";
+
 pub struct SessionConnection {
     target: SessionTarget,
     previous: Option<SessionTarget>,
     warning: Option<String>,
     ready: bool,
+    /// Whether any session has opened since launch.
+    opened: bool,
 }
 
 impl SessionConnection {
@@ -679,6 +685,7 @@ impl SessionConnection {
             previous: None,
             warning: None,
             ready: false,
+            opened: false,
         }
     }
 
@@ -706,6 +713,7 @@ impl SessionConnection {
                     self.target.session = Some(session.clone());
                 }
                 self.ready = true;
+                self.opened = true;
                 self.previous = None;
             }
             Event::SessionForked { session, .. } if self.target.session.is_some() => {
@@ -726,17 +734,21 @@ impl SessionConnection {
         self.ready = false;
         if let Some(previous) = self.previous.take() {
             self.target = previous;
-            let reason = result
-                .err()
-                .unwrap_or_else(|| "Disconnected before the session opened".into());
+            let reason = result.err().unwrap_or_else(|| NOT_OPENED.into());
             self.warning = Some(format!("Could not switch sessions: {reason}"));
             let _ = events.unbounded_send(Event::SwitchReplayReset);
             return true;
         }
-        if let Err(error) = result {
-            let _ = events.unbounded_send(Event::Error(error));
+        if self.opened {
+            if let Err(error) = result {
+                let _ = events.unbounded_send(Event::Error(error));
+            }
+            let _ = events.unbounded_send(Event::Disconnected);
+        } else {
+            // The launch has no session to fall back to, so the app offers the profile's others.
+            let reason = result.err().unwrap_or_else(|| NOT_OPENED.into());
+            let _ = events.unbounded_send(Event::StartFailed(reason));
         }
-        let _ = events.unbounded_send(Event::Disconnected);
         if let Some(warning) = self.warning.take() {
             let _ = events.unbounded_send(Event::Warning(warning));
         }
