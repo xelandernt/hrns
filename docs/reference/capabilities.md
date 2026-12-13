@@ -14,7 +14,7 @@ Reusable Pydantic AI capabilities shipped in `hrns.server.capabilities`.
     options:
       members:
         - Compaction
-        - CompactionMode
+        - CompactionLifecycleEvent
         - CompactionStarted
         - CompactionSummaryChunkEvent
         - CompactionCompleted

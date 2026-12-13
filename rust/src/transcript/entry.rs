@@ -85,33 +85,18 @@ pub enum ManualApproval {
 #[derive(Clone)]
 pub(super) struct CompactionMeta {
     pub(super) status: CompactionPhase,
-    pub(super) mode: Option<String>,
+    /// Context size from the last `usage_update` seen before the compaction was reported.
     pub(super) tokens_before: Option<u64>,
+    /// Context size from the `usage_update` that directly followed its completion.
     pub(super) tokens_after: Option<u64>,
-    pub(super) messages_before: Option<u64>,
-    pub(super) messages_after: Option<u64>,
-    pub(super) focus: Option<String>,
     pub(super) error: Option<String>,
 }
 
 impl CompactionMeta {
     pub(super) fn title(&self) -> String {
-        let manual = self.mode.as_deref() == Some("manual");
         let label = match self.status {
-            CompactionPhase::InProgress => {
-                if manual {
-                    "Compacting context…"
-                } else {
-                    "Auto-compacting context…"
-                }
-            }
-            CompactionPhase::Completed => {
-                if manual {
-                    "Context compacted"
-                } else {
-                    "Context auto-compacted"
-                }
-            }
+            CompactionPhase::InProgress => "Compacting context…",
+            CompactionPhase::Completed => "Context compacted",
             CompactionPhase::Failed => "Compaction failed",
             CompactionPhase::Cancelled => "Compaction cancelled",
         };
@@ -132,14 +117,6 @@ impl CompactionMeta {
             && self.status == CompactionPhase::InProgress
         {
             parts.push(format!("~{} tok", format_compact_count(before)));
-        }
-        if let (Some(before), Some(after)) = (self.messages_before, self.messages_after)
-            && before != after
-        {
-            parts.push(format!("{before} → {after} msgs"));
-        }
-        if let Some(focus) = self.focus.as_deref().filter(|text| !text.is_empty()) {
-            parts.push(format!("focus: {focus}"));
         }
         if let Some(error) = self.error.as_deref().filter(|text| !text.is_empty()) {
             parts.push(error.to_owned());

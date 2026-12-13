@@ -1,6 +1,8 @@
 """Opt-in ACP v1 updates and the associated fallback behavior."""
 
-from .peer import as_object
+import asyncio
+
+from .peer import HOLD_MODEL_FILE, TIMEOUT, as_object
 from .v1 import V1Client, json_array, message_text
 
 
@@ -79,6 +81,58 @@ async def test_compaction_reports_a_terminal_status_for_the_same_id(acp: V1Clien
     compactions = [row for row in updates if row["sessionUpdate"] == "compaction_update"]
     assert [row["status"] for row in compactions] == ["in_progress", "completed"]
     assert compactions[0]["compactionId"] == compactions[-1]["compactionId"]
+
+
+async def test_compaction_is_reported_before_its_summary_is_written(acp: V1Client) -> None:
+    # https://agentclientprotocol.com/protocol/v1/prompt-turn#session-compaction
+    await acp.initialize(session={"compaction": {}})
+    session_id = await acp.new_session()
+    for index in range(3):
+        await acp.prompt(session_id, f"Turn {index}")
+    hold = acp.workspace / HOLD_MODEL_FILE
+    hold.touch()
+    try:
+        start = len(acp.peer.messages)
+        request = await acp.peer.request(
+            "session/prompt", sessionId=session_id, prompt=[{"type": "text", "text": "/compact"}]
+        )
+        async with asyncio.timeout(TIMEOUT):
+            while "compaction_update" not in [
+                row["sessionUpdate"] for row in acp.peer.updates(session_id, since=start)
+            ]:
+                await acp.peer.receive()
+        updates = acp.peer.updates(session_id, since=start)
+        assert [row["sessionUpdate"] for row in updates] == [
+            "user_message_chunk",
+            "compaction_update",
+        ]
+        assert updates[-1]["status"] == "in_progress"
+        assert request not in acp.peer.responses
+    finally:
+        hold.unlink()
+    await acp.peer.response(request)
+    compactions = [
+        row
+        for row in acp.peer.updates(session_id, since=start)
+        if row["sessionUpdate"] == "compaction_update"
+    ]
+    assert [row["status"] for row in compactions] == ["in_progress", "completed"]
+
+
+async def test_automatic_compaction_reports_each_status_once(acp: V1Client) -> None:
+    # https://agentclientprotocol.com/protocol/v1/prompt-turn#session-compaction
+    await acp.initialize(session={"compaction": {}})
+    session_id = await acp.new_session()
+    for index in range(3):
+        await acp.prompt(session_id, f"Turn {index}")
+    start = len(acp.peer.messages)
+    await acp.prompt(session_id, "Compact automatically")
+    updates = acp.peer.updates(session_id, since=start)
+    compactions = [row for row in updates if row["sessionUpdate"] == "compaction_update"]
+    assert [row["status"] for row in compactions] == ["in_progress", "completed"]
+    assert compactions[0]["compactionId"] == compactions[-1]["compactionId"]
+    kinds = [row["sessionUpdate"] for row in updates]
+    assert kinds.index("agent_message_chunk") > kinds.index("compaction_update")
 
 
 async def test_announced_child_precedes_its_updates_live_and_in_replay(acp: V1Client) -> None:

@@ -394,9 +394,7 @@ class _TurnState:
         default_factory=dict[str, schema.ToolCallStatus]
     )
     shell_outcomes: dict[str, _ShellOutcome] = field(default_factory=dict[str, _ShellOutcome])
-    active_compactions: dict[str, dict[str, object] | None] = field(
-        default_factory=dict[str, dict[str, object] | None]
-    )
+    active_compactions: set[str] = field(default_factory=set[str])
     updates: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
     subagent_updates: dict[str, list[SessionUpdate]] = field(
         default_factory=dict[str, list[SessionUpdate]]

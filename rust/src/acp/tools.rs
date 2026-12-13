@@ -245,35 +245,12 @@ pub(super) fn text_update(
                 MaybeUndefined::Value(error) if !error.is_empty() => Some(error),
                 _ => None,
             };
-            let compaction_meta = match update.meta {
-                MaybeUndefined::Value(meta) => meta.get("hrns/compaction").cloned(),
-                _ => None,
-            };
-            let meta_str = |key: &str| {
-                compaction_meta
-                    .as_ref()
-                    .and_then(|value| value.get(key))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            };
-            let meta_u64 = |key: &str| {
-                compaction_meta
-                    .as_ref()
-                    .and_then(|value| value.get(key))
-                    .and_then(serde_json::Value::as_u64)
-            };
             Some(Event::Compaction(CompactionEvent {
                 id: update.compaction_id.to_string(),
                 status,
                 summary,
                 clear_summary,
                 error,
-                mode: meta_str("mode"),
-                tokens_before: meta_u64("tokens_before"),
-                tokens_after: meta_u64("tokens_after"),
-                messages_before: meta_u64("messages_before"),
-                messages_after: meta_u64("messages_after"),
-                focus: meta_str("focus"),
             }))
         }
         SessionUpdate::CompactionSummaryChunk(chunk) => {

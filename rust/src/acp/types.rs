@@ -357,12 +357,6 @@ pub struct CompactionEvent {
     pub summary: Option<String>,
     pub clear_summary: bool,
     pub error: Option<String>,
-    pub mode: Option<String>,
-    pub tokens_before: Option<u64>,
-    pub tokens_after: Option<u64>,
-    pub messages_before: Option<u64>,
-    pub messages_after: Option<u64>,
-    pub focus: Option<String>,
 }
 
 #[derive(Clone, Debug)]

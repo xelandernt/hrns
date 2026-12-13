@@ -22,7 +22,7 @@ from .compaction import (
     CompactionCancelled,
     CompactionCompleted,
     CompactionFailed,
-    CompactionMode,
+    CompactionLifecycleEvent,
     CompactionStarted,
     CompactionSummaryChunkEvent,
 )
@@ -59,7 +59,7 @@ __all__ = [
     "CompactionCancelled",
     "CompactionCompleted",
     "CompactionFailed",
-    "CompactionMode",
+    "CompactionLifecycleEvent",
     "CompactionStarted",
     "CompactionSummaryChunkEvent",
     "LIST_MODELS_TOOL_NAME",

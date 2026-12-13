@@ -223,21 +223,15 @@ impl App {
             }
             Event::Compaction(event) => {
                 let activity = match event.status {
-                    crate::acp::CompactionPhase::InProgress => "compacting context".into(),
-                    crate::acp::CompactionPhase::Completed => {
-                        match (event.tokens_before, event.tokens_after) {
-                            (Some(before), Some(after)) => {
-                                format!("compacted ~{before} → ~{after} tok")
-                            }
-                            _ => "context compacted".into(),
-                        }
-                    }
-                    crate::acp::CompactionPhase::Failed => "compaction failed".into(),
-                    crate::acp::CompactionPhase::Cancelled => "compaction cancelled".into(),
+                    crate::acp::CompactionPhase::InProgress => "compacting context",
+                    crate::acp::CompactionPhase::Completed => "context compacted",
+                    crate::acp::CompactionPhase::Failed => "compaction failed",
+                    crate::acp::CompactionPhase::Cancelled => "compaction cancelled",
                 };
-                self.activity.push_back(activity);
+                self.activity.push_back(activity.into());
                 self.trim_activity();
-                self.transcript.compaction(event);
+                let context_tokens = self.usage.context.map(|(used, _)| used);
+                self.transcript.compaction(event, context_tokens);
             }
             Event::CompactionSummaryChunk { id, text } => {
                 self.transcript.compaction_summary_chunk(&id, text);
@@ -315,6 +309,9 @@ impl App {
                 }
             }
             Event::Usage { context, cost } => {
+                if let Some((used, _)) = context {
+                    self.transcript.compaction_context_after(used);
+                }
                 self.usage.context = context;
                 // Preserve the last reported cost when a context-only UsageUpdate omits it;
                 // session and model switches clear `self.usage` explicitly.

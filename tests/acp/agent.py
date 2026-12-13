@@ -1,5 +1,6 @@
 """Run the production ACP server with a deterministic model."""
 
+import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
@@ -7,8 +8,10 @@ from pathlib import Path
 
 from acp import schema
 from acp.interfaces import Client
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 from hrns.server.acp import (
@@ -26,6 +29,11 @@ from hrns.server.model_resolver import RuntimeModelResolver
 from hrns.server.models import ResolvedModel
 from hrns.server.providers import ProviderConfig
 from hrns.shared.config.settings import HrnsConfig, ProviderEntry
+
+from .peer import HOLD_MODEL_FILE
+
+#: A prompt that makes the agent compact its context before answering, as a threshold would.
+AUTO_COMPACT_PROMPT = "Compact automatically"
 
 TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
     "Run permission tool": ("permission_tool", {}),
@@ -58,9 +66,30 @@ TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
 }
 
 
+def prompt_text(part: UserPromptPart) -> str:
+    if isinstance(part.content, str):
+        return part.content
+    return next((item for item in part.content if isinstance(item, str)), "")
+
+
+async def compact_on_request(
+    ctx: RunContext[None], request_context: ModelRequestContext
+) -> ModelRequestContext:
+    last = request_context.messages[-1]
+    if isinstance(last, ModelRequest) and any(
+        isinstance(part, UserPromptPart) and prompt_text(part) == AUTO_COMPACT_PROMPT
+        for part in last.parts
+    ):
+        ctx.request_compaction(reason="threshold")
+    return request_context
+
+
 async def stream(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
+    hold = Path(sys.argv[1]) / HOLD_MODEL_FILE
+    while hold.exists():
+        await asyncio.sleep(0.01)
     echo_name = next(
         (
             tool.name
@@ -73,11 +102,7 @@ async def stream(
     if isinstance(last, ModelRequest):
         for part in last.parts:
             if isinstance(part, UserPromptPart):
-                content = part.content
-                if isinstance(content, str):
-                    text = content
-                else:
-                    text = next((item for item in content if isinstance(item, str)), "")
+                text = prompt_text(part)
                 if text in TOOL_CALLS:
                     name, args = TOOL_CALLS[text]
                     if name == "echo":
@@ -111,6 +136,7 @@ def factory(session: SessionContext) -> Agent[None, str]:
             Plan(),
             AskUser(),
             Compaction(keep_messages=2),
+            Hooks(before_model_request=compact_on_request),
             SubAgents(cwd=session.cwd),
         ],
     )

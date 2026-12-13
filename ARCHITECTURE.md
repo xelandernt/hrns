@@ -516,14 +516,38 @@ paths use Pydantic AI's public `compact_history` lifecycle to commit the rewrite
 and track the retained tail. Harness adds
 protocol-agnostic `CapabilityEvent`s (`CompactionStarted`, `CompactionSummaryChunkEvent`,
 `CompactionCompleted`, `CompactionFailed`, `CompactionCancelled`), which `SessionRuntime`
-translates into ACP `compaction_update` and `compaction_summary_chunk` updates with
-`hrns/compaction` `_meta` (falling back to agent text for v1 clients that do not
-advertise `session.compaction`), refreshes the context usage gauge, and renders as
-an expandable transcript banner with live spinner, token delta, and summary.
+translates into ACP `compaction_update` and `compaction_summary_chunk` updates
+(falling back to a `[Context compacted]` agent message with the summary for v1 clients
+that do not advertise `session.compaction`), refreshes the context usage gauge, and
+renders as an expandable transcript banner with live spinner and summary.
+
+Compaction updates carry only the standard ACP fields (`compactionId`, `status`,
+`summary`, `error`) and no `_meta`, so any ACP client renders them the same way and the
+TUI treats every agent's compaction alike. The client never infers compaction from the
+`/compact` command name: slash commands are opaque prompt text in ACP, and a banner
+appears only when the agent reports a compaction. ACP has no field for the trigger,
+token counts, message counts or focus, so the banner has one label for automatic and
+manual compaction. The TUI derives the token saving from the standard `usage_update`:
+the context size last reported before a compaction first appears, and the one reported
+directly after it completes, counted only while the banner is still the last transcript
+entry. A replayed transcript has no usage history, so reloaded sessions show the banner
+without numbers.
+
+Compaction is announced when the summary run starts, not when its first output arrives.
+Pydantic AI holds events emitted during `compact_history` in the run's event stream
+until the hook returns, which is after the summary is written. The compaction events
+therefore share the `CompactionLifecycleEvent` base, declared with
+`dispatch="immediate"`, and are delivered through `on_event` listeners: one on the
+turn's run for automatic compaction (which skips the same events when they later reach
+their stream position), and one on the compaction-only run behind `/compact`.
+`CompactionStarted` is emitted from a `before_run` hook on the summary agent
+(`summarization_capabilities`), which only runs once the summarizer has found something
+to summarize, so a `/compact` with nothing to compact produces only its notice and no
+compaction update.
 `hrns.server.capabilities.commands` and `hrns.server.capabilities.compaction` have no
 `acp` or `hrns.server.acp` imports: `CommandContext` exposes protocol-agnostic helpers
 (`emit(CapabilityEvent)`, `emit_text`, `replace_history`), and
-ACP formatting (`available_command`, `COMPACTION_META_KEY`, `compaction_meta`) lives in
+ACP formatting (`available_command`, `update_compaction`) lives in
 `hrns.server.acp.updates`. Capability slash commands skip mid-turn steering (queueing
 behind an active turn), skip skill/subagent resolution when handled directly, keep the
 raw `/<command>` `user_message_chunk` in the persisted transcript to match live ACP

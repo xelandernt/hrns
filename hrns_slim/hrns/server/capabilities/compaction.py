@@ -6,13 +6,17 @@ import asyncio
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Literal
 from uuid import uuid4
 
 import anyio
 from pydantic_ai import CapabilityEvent, RunContext
 from pydantic_ai.agent import Agent
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    Hooks,
+)
 from pydantic_ai.messages import (
     AgentStreamEvent,
     CompactionPart,
@@ -41,71 +45,57 @@ __all__ = [
     "CompactionCancelled",
     "CompactionCompleted",
     "CompactionFailed",
-    "CompactionMode",
+    "CompactionLifecycleEvent",
     "CompactionStarted",
     "CompactionSummaryChunkEvent",
 ]
 
-CompactionMode = Literal["auto", "manual"]
+
+@dataclass(kw_only=True)
+class CompactionLifecycleEvent(
+    CapabilityEvent, namespace="hrns.compaction", dispatch="immediate", abstract=True
+):
+    """Base of the compaction lifecycle events.
+
+    Pydantic AI holds events emitted during ``compact_history`` in the run's event stream
+    until the hook returns, which is after the summary is written. These events are
+    dispatched immediately instead, so an ``on_event`` listener sees each one as it happens.
+    """
+
+    compaction_id: str
 
 
 @dataclass(kw_only=True)
-class CompactionStarted(CapabilityEvent, namespace="hrns.compaction", name="started"):
+class CompactionStarted(CompactionLifecycleEvent, name="started"):
     """Emitted when automatic or manual compaction begins."""
 
-    compaction_id: str
-    mode: CompactionMode
-    tokens_before: int
-    messages_before: int
-    focus: str | None = None
-
 
 @dataclass(kw_only=True)
-class CompactionSummaryChunkEvent(
-    CapabilityEvent, namespace="hrns.compaction", name="summary_chunk"
-):
+class CompactionSummaryChunkEvent(CompactionLifecycleEvent, name="summary_chunk"):
     """Emitted as the summarization model streams chunks of a compaction summary."""
 
-    compaction_id: str
     delta: str
 
 
 @dataclass(kw_only=True)
-class CompactionCompleted(CapabilityEvent, namespace="hrns.compaction", name="completed"):
+class CompactionCompleted(CompactionLifecycleEvent, name="completed"):
     """Emitted when automatic or manual compaction finishes."""
 
-    compaction_id: str
-    mode: CompactionMode
-    tokens_before: int
     tokens_after: int
-    messages_before: int
-    messages_after: int
     summary: str | None = None
-    focus: str | None = None
     cost: Decimal | None = None
 
 
 @dataclass(kw_only=True)
-class CompactionFailed(CapabilityEvent, namespace="hrns.compaction", name="failed"):
+class CompactionFailed(CompactionLifecycleEvent, name="failed"):
     """Emitted when automatic or manual compaction fails."""
 
-    compaction_id: str
-    mode: CompactionMode
     error: str
-    tokens_before: int | None = None
-    messages_before: int | None = None
-    focus: str | None = None
 
 
 @dataclass(kw_only=True)
-class CompactionCancelled(CapabilityEvent, namespace="hrns.compaction", name="cancelled"):
+class CompactionCancelled(CompactionLifecycleEvent, name="cancelled"):
     """Emitted when compaction is cancelled before completing."""
-
-    compaction_id: str
-    mode: CompactionMode
-    tokens_before: int | None = None
-    messages_before: int | None = None
-    focus: str | None = None
 
 
 def _summary_text_delta(event: AgentStreamEvent) -> str | None:
@@ -189,40 +179,33 @@ class Compaction(AbstractCapability[AgentDepsT]):
         request: CompactionRequest,
     ) -> CompactionResult | None:
         messages = request.messages
-        mode: CompactionMode = "manual" if request.reason == "manual" else "auto"
+        manual = request.reason == "manual"
         # A compaction-only run can add an empty request after a finished turn.
         # Keep it for core to remove after the hook without using up the retained tail.
         pending = messages[-1] if messages else None
-        if mode == "manual" and isinstance(pending, ModelRequest) and not pending.parts:
+        if manual and isinstance(pending, ModelRequest) and not pending.parts:
             messages = messages[:-1]
         else:
             pending = None
         compaction_id = f"cmp_{uuid4().hex[:12]}"
-        tokens_before = estimate_context_tokens(
-            messages,
-            self.tokenizer,
-            model_request_parameters=request.conversation_request.parameters,
-        )
-        started = CompactionStarted(
-            compaction_id=compaction_id,
-            mode=mode,
-            tokens_before=tokens_before,
-            messages_before=len(messages),
-            focus=request.focus,
-        )
         announced = False
 
         async def announce() -> None:
             nonlocal announced
             if not announced:
-                await ctx.emit(started)
+                await ctx.emit(CompactionStarted(compaction_id=compaction_id))
                 announced = True
+
+        async def announce_summary_run(_summary_ctx: RunContext[object]) -> None:
+            # The summarizer only starts a run once it has found something to summarize,
+            # so a compaction that changes nothing is never announced. Announcing here,
+            # before the summary request is sent, covers the wait for its first output.
+            await announce()
 
         async def stream_summary(
             _summary_ctx: RunContext[object],
             stream: AsyncIterable[AgentStreamEvent],
         ) -> None:
-            await announce()
             async for event in stream:
                 delta = _summary_text_delta(event)
                 if delta:
@@ -244,6 +227,7 @@ class Compaction(AbstractCapability[AgentDepsT]):
             preserve_first_user_message=True,
             incremental=True,
             event_stream_handler=stream_summary,
+            summarization_capabilities=[Hooks[None](before_run=announce_summary_run)],
         )
         if request.focus:
             summarizer = summarizer.with_focus(request.focus)
@@ -258,27 +242,12 @@ class Compaction(AbstractCapability[AgentDepsT]):
         except asyncio.CancelledError:
             with anyio.CancelScope(shield=True):
                 await announce()
-                await ctx.emit(
-                    CompactionCancelled(
-                        compaction_id=compaction_id,
-                        mode=mode,
-                        tokens_before=tokens_before,
-                        messages_before=len(messages),
-                        focus=request.focus,
-                    )
-                )
+                await ctx.emit(CompactionCancelled(compaction_id=compaction_id))
             raise
         except Exception as exc:
             await announce()
             await ctx.emit(
-                CompactionFailed(
-                    compaction_id=compaction_id,
-                    mode=mode,
-                    error=str(exc) or type(exc).__name__,
-                    tokens_before=tokens_before,
-                    messages_before=len(messages),
-                    focus=request.focus,
-                )
+                CompactionFailed(compaction_id=compaction_id, error=str(exc) or type(exc).__name__)
             )
             raise
 
@@ -290,6 +259,11 @@ class Compaction(AbstractCapability[AgentDepsT]):
             for message in reversed(compacted)
             for part in reversed(message.parts)
             if isinstance(part, CompactionPart)
+        )
+        tokens_before = estimate_context_tokens(
+            messages,
+            self.tokenizer,
+            model_request_parameters=conversation.parameters,
         )
         heuristic_before = estimate_token_count(messages, self.tokenizer)
         heuristic_after = estimate_token_count(compacted, self.tokenizer)
@@ -305,20 +279,13 @@ class Compaction(AbstractCapability[AgentDepsT]):
             tokens_after = heuristic_after
         cost_after = ctx.usage.cost
         cost = (
-            cost_after - (cost_before or Decimal(0))
-            if mode == "manual" and cost_after is not None
-            else None
+            cost_after - (cost_before or Decimal(0)) if manual and cost_after is not None else None
         )
         await announce()
         await ctx.emit(
             CompactionCompleted(
                 compaction_id=compaction_id,
-                mode=mode,
-                tokens_before=tokens_before,
                 tokens_after=tokens_after,
-                messages_before=len(messages),
-                messages_after=len(compacted),
-                focus=request.focus,
                 summary=part.content,
                 cost=cost,
             )
@@ -348,20 +315,21 @@ class Compaction(AbstractCapability[AgentDepsT]):
             )
 
         reported_failure = False
+        forwarding = Hooks[AgentDepsT]()
 
-        async def forward_events(
-            _run_ctx: RunContext[AgentDepsT],
-            stream: AsyncIterable[AgentStreamEvent],
+        @forwarding.on.event(CompactionLifecycleEvent)
+        async def forward_event(
+            _run_ctx: RunContext[AgentDepsT], event: CompactionLifecycleEvent
         ) -> None:
             nonlocal reported_failure
-            async for event in stream:
-                if isinstance(event, CompactionFailed):
-                    reported_failure = True
-                if isinstance(event, CapabilityEvent):
-                    await ctx.emit(event)
+            if isinstance(event, CompactionFailed):
+                reported_failure = True
+            await ctx.emit(event)
 
         usage = RunUsage()
-        agent: Agent[AgentDepsT, str] = Agent(model, deps_type=type(ctx.deps), capabilities=[self])
+        agent: Agent[AgentDepsT, str] = Agent(
+            model, deps_type=type(ctx.deps), capabilities=[self, forwarding]
+        )
         try:
             result = await agent.compact_history(
                 ctx.history,
@@ -374,7 +342,6 @@ class Compaction(AbstractCapability[AgentDepsT]):
                     else ctx.model_settings
                 ),
                 usage=usage,
-                event_stream_handler=forward_events,
             )
         except Exception:
             if not reported_failure:

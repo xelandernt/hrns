@@ -127,29 +127,14 @@ class SessionDelivery(Generic[AgentDepsT, OutputDataT]):
                 return updates.update_agent_message_text(f"[Compaction failed: {error}]")
             if update.status != "completed":
                 return None
-            meta = (update.field_meta or {}).get(updates.COMPACTION_META_KEY)
-            meta_dict = meta if isinstance(meta, dict) else {}
-            mode = "auto" if meta_dict.get("mode") == "auto" else "manual"
-            tokens_before = meta_dict.get("tokens_before")
-            tokens_after = meta_dict.get("tokens_after")
             summary_parts = [
                 block.text
                 for block in (update.summary or ())
                 if isinstance(block, schema.TextContentBlock) and block.text
             ]
-            summary = "".join(summary_parts) or None
-            if isinstance(tokens_before, int) and isinstance(tokens_after, int):
-                text = updates.compaction_fallback_notice(
-                    mode=mode,
-                    tokens_before=tokens_before,
-                    tokens_after=tokens_after,
-                    summary=summary,
-                )
-            elif summary:
-                text = f"[Context compacted]\n\n{summary}"
-            else:
-                text = "[Context compacted]"
-            return updates.update_agent_message_text(text)
+            return updates.update_agent_message_text(
+                updates.compaction_fallback_notice("".join(summary_parts) or None)
+            )
         return update
 
     async def attach(

@@ -174,6 +174,10 @@ When a client advertises `clientCapabilities.session.compaction`, the ACP adapte
 [`CompactionCompleted`][hrns.server.capabilities.compaction.CompactionCompleted],
 [`CompactionFailed`][hrns.server.capabilities.compaction.CompactionFailed], and
 [`CompactionCancelled`][hrns.server.capabilities.compaction.CompactionCancelled].
+The updates carry only the standard ACP fields, and `in_progress` is sent when the summary
+run starts, so clients can show progress while the summary is written. A compaction that
+finds nothing to summarize sends no update. Other clients receive a `[Context compacted]`
+agent message with the summary instead.
 
 ## `SlashCommands`
 

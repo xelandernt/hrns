@@ -46,6 +46,7 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolse
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from hrns.server.capabilities import (
+    CompactionLifecycleEvent,
     PlanStore,
     SubAgentModelContext,
     SubAgents,
@@ -633,6 +634,15 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             return node
 
         steering = Hooks[AgentDepsT](before_node_run=inject_steering)
+
+        @steering.on.event(CompactionLifecycleEvent)
+        async def deliver_compaction(
+            _ctx: RunContext[AgentDepsT], event: CompactionLifecycleEvent
+        ) -> None:
+            # Dispatched immediately, so the client sees compaction while it runs; the same
+            # event is skipped when it later reaches its position in the run's stream.
+            await self.events.emit_event(turn, event)
+
         try:
             matched_command = self.commands.match_handled_command(prompt)
             if matched_command is not None:
@@ -757,6 +767,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     ) as stream:
 
                         async def emit(event: AgentStreamEvent) -> None:
+                            if isinstance(event, CompactionLifecycleEvent):
+                                return
                             if (
                                 isinstance(event, FunctionToolCallEvent)
                                 and event.part.tool_name == RUN_WORKFLOW_TOOL_NAME

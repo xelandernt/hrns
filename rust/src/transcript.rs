@@ -205,7 +205,9 @@ impl Transcript {
         self.entry_index(Role::Compaction, id)
     }
 
-    pub fn compaction(&mut self, event: CompactionEvent) {
+    /// Apply a compaction update. `context_tokens` is the context size last reported by a
+    /// `usage_update`; a compaction first seen live keeps it as its size before compacting.
+    pub fn compaction(&mut self, event: CompactionEvent, context_tokens: Option<u64>) {
         self.output_pending |= !self.following;
         self.finish_actions();
         let CompactionEvent {
@@ -214,44 +216,16 @@ impl Transcript {
             summary,
             clear_summary,
             error,
-            mode,
-            tokens_before,
-            tokens_after,
-            messages_before,
-            messages_after,
-            focus,
         } = event;
         if let Some(index) = self.compaction_index(&id) {
             let entry = &mut self.entries[index];
             let meta = entry.compaction.get_or_insert(CompactionMeta {
                 status,
-                mode: None,
                 tokens_before: None,
                 tokens_after: None,
-                messages_before: None,
-                messages_after: None,
-                focus: None,
                 error: None,
             });
             meta.status = status;
-            if mode.is_some() {
-                meta.mode = mode;
-            }
-            if tokens_before.is_some() {
-                meta.tokens_before = tokens_before;
-            }
-            if tokens_after.is_some() {
-                meta.tokens_after = tokens_after;
-            }
-            if messages_before.is_some() {
-                meta.messages_before = messages_before;
-            }
-            if messages_after.is_some() {
-                meta.messages_after = messages_after;
-            }
-            if focus.is_some() {
-                meta.focus = focus;
-            }
             if error.is_some() {
                 meta.error = error;
             } else if status != CompactionPhase::Failed {
@@ -268,12 +242,9 @@ impl Transcript {
         }
         let meta = CompactionMeta {
             status,
-            mode,
-            tokens_before,
-            tokens_after,
-            messages_before,
-            messages_after,
-            focus,
+            // A replayed transcript carries no usage history, so there is nothing to pair.
+            tokens_before: context_tokens.filter(|_| !self.replaying()),
+            tokens_after: None,
             error,
         };
         let text = meta.title();
@@ -307,6 +278,30 @@ impl Transcript {
             action_preview: false,
             end: 0,
         });
+    }
+
+    /// Record the context size reported directly after a compaction completed.
+    ///
+    /// The agent reports usage separately from compaction, so the two are paired by
+    /// position: the update only counts while the completed compaction is still the last
+    /// entry, before any later output could have changed the context again.
+    pub fn compaction_context_after(&mut self, context_tokens: u64) {
+        let Some(index) = self.entries.len().checked_sub(1) else {
+            return;
+        };
+        let entry = &mut self.entries[index];
+        let Some(meta) = entry.compaction.as_mut() else {
+            return;
+        };
+        if meta.status != CompactionPhase::Completed
+            || meta.tokens_before.is_none()
+            || meta.tokens_after.is_some()
+        {
+            return;
+        }
+        meta.tokens_after = Some(context_tokens);
+        entry.text = meta.title();
+        self.measured = self.measured.min(index);
     }
 
     pub fn compaction_summary_chunk(&mut self, id: &str, chunk: String) {

@@ -15,10 +15,6 @@ from pydantic_ai.tools import AgentDepsT
 from hrns.server.capabilities.commands import NoticeSeverity, SlashCommand
 
 CompactionStatus = Literal["in_progress", "completed", "failed", "cancelled"]
-CompactionMode = Literal["auto", "manual"]
-
-#: The ``_meta`` key on ACP ``compaction_update`` carrying structured hrns metrics.
-COMPACTION_META_KEY = "hrns/compaction"
 
 ToolCallContent = (
     schema.ContentToolCallContent
@@ -318,44 +314,18 @@ def update_available_commands(
     )
 
 
-def compaction_meta(
-    *,
-    mode: CompactionMode,
-    tokens_before: int | None = None,
-    tokens_after: int | None = None,
-    messages_before: int | None = None,
-    messages_after: int | None = None,
-    focus: str | None = None,
-) -> dict[str, object]:
-    """Build the ACP ``_meta`` dictionary carried on ``compaction_update`` notifications."""
-    payload: dict[str, object] = {"mode": mode}
-    if tokens_before is not None:
-        payload["tokens_before"] = tokens_before
-    if tokens_after is not None:
-        payload["tokens_after"] = tokens_after
-    if messages_before is not None:
-        payload["messages_before"] = messages_before
-    if messages_after is not None:
-        payload["messages_after"] = messages_after
-    if focus:
-        payload["focus"] = focus
-    return {COMPACTION_META_KEY: payload}
-
-
 def update_compaction(
     compaction_id: str,
     status: CompactionStatus,
     *,
     summary: str | None = None,
     error: str | None = None,
-    meta: dict[str, object] | None = None,
 ) -> schema.SessionUpdateCompactionUpdate:
     return schema.SessionUpdateCompactionUpdate(
         compaction_id=compaction_id,
         status=status,
         summary=[text_block(summary)] if summary else None,
         error=error,
-        field_meta=meta,
     )
 
 
@@ -368,13 +338,7 @@ def update_compaction_summary_chunk(
     )
 
 
-def compaction_fallback_notice(
-    *,
-    mode: CompactionMode,
-    tokens_before: int,
-    tokens_after: int,
-    summary: str | None,
-) -> str:
-    label = "Context compacted" if mode == "manual" else "Context automatically compacted"
-    header = f"[{label}: ~{tokens_before:,} -> ~{tokens_after:,} tokens]"
+def compaction_fallback_notice(summary: str | None) -> str:
+    """Describe a completed compaction as agent text for clients without ``session.compaction``."""
+    header = "[Context compacted]"
     return f"{header}\n\n{summary}" if summary else header

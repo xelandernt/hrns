@@ -298,19 +298,7 @@ class HeadlessRun:
                 if event.status == "in_progress":
                     self._status("compaction: compacting context…")
                 elif event.status == "completed":
-                    info = (
-                        event.meta.get("hrns/compaction") if isinstance(event.meta, dict) else None
-                    )
-                    if (
-                        isinstance(info, dict)
-                        and isinstance(info.get("tokens_before"), int)
-                        and isinstance(info.get("tokens_after"), int)
-                    ):
-                        self._status(
-                            f"compaction: completed (~{info['tokens_before']:,} -> ~{info['tokens_after']:,} tokens)"
-                        )
-                    else:
-                        self._status("compaction: completed")
+                    self._status("compaction: completed")
                 elif event.status == "failed":
                     self._status(f"compaction: failed ({event.error or 'unknown error'})")
                 elif event.status == "cancelled":

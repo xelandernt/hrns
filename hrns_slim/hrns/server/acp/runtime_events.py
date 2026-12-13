@@ -278,9 +278,9 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
         record: bool = False,
     ) -> None:
         """Close any ``in_progress`` compaction entities that lost their terminal event."""
-        for compaction_id, meta in list(turn.active_compactions.items()):
-            turn.active_compactions.pop(compaction_id, None)
-            update = updates.update_compaction(compaction_id, status, error=error, meta=meta)
+        while turn.active_compactions:
+            compaction_id = turn.active_compactions.pop()
+            update = updates.update_compaction(compaction_id, status, error=error)
             if record:
                 turn.updates.append(update)
             translated = self._runtime.delivery.replayable_update(update)
@@ -290,16 +290,9 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
 
     async def emit_event(self, turn: _TurnState, event: AgentStreamEvent) -> None:
         if isinstance(event, CompactionStarted):
-            meta = updates.compaction_meta(
-                mode=event.mode,
-                tokens_before=event.tokens_before,
-                messages_before=event.messages_before,
-                focus=event.focus,
-            )
-            turn.active_compactions[event.compaction_id] = meta
+            turn.active_compactions.add(event.compaction_id)
             await self._runtime.send_update(
-                turn,
-                updates.update_compaction(event.compaction_id, "in_progress", meta=meta),
+                turn, updates.update_compaction(event.compaction_id, "in_progress")
             )
         elif isinstance(event, CompactionSummaryChunkEvent):
             await self._runtime.send_update(
@@ -307,61 +300,29 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                 updates.update_compaction_summary_chunk(event.compaction_id, event.delta),
             )
         elif isinstance(event, CompactionCompleted):
-            turn.active_compactions.pop(event.compaction_id, None)
+            turn.active_compactions.discard(event.compaction_id)
             state = self._runtime.state
             spent = state.cost
             if event.cost is not None:
                 spent = (spent or Decimal(0)) + event.cost
             await self._runtime.send_update(
                 turn,
-                updates.update_compaction(
-                    event.compaction_id,
-                    "completed",
-                    summary=event.summary,
-                    meta=updates.compaction_meta(
-                        mode=event.mode,
-                        tokens_before=event.tokens_before,
-                        tokens_after=event.tokens_after,
-                        messages_before=event.messages_before,
-                        messages_after=event.messages_after,
-                        focus=event.focus,
-                    ),
-                ),
+                updates.update_compaction(event.compaction_id, "completed", summary=event.summary),
             )
             await self._runtime.invalidate_cursors(turn)
             await self.emit_context_usage_estimate(
                 state, used_tokens=event.tokens_after, spent=spent
             )
         elif isinstance(event, CompactionFailed):
-            turn.active_compactions.pop(event.compaction_id, None)
+            turn.active_compactions.discard(event.compaction_id)
             await self._runtime.send_update(
                 turn,
-                updates.update_compaction(
-                    event.compaction_id,
-                    "failed",
-                    error=event.error,
-                    meta=updates.compaction_meta(
-                        mode=event.mode,
-                        tokens_before=event.tokens_before,
-                        messages_before=event.messages_before,
-                        focus=event.focus,
-                    ),
-                ),
+                updates.update_compaction(event.compaction_id, "failed", error=event.error),
             )
         elif isinstance(event, CompactionCancelled):
-            turn.active_compactions.pop(event.compaction_id, None)
+            turn.active_compactions.discard(event.compaction_id)
             await self._runtime.send_update(
-                turn,
-                updates.update_compaction(
-                    event.compaction_id,
-                    "cancelled",
-                    meta=updates.compaction_meta(
-                        mode=event.mode,
-                        tokens_before=event.tokens_before,
-                        messages_before=event.messages_before,
-                        focus=event.focus,
-                    ),
-                ),
+                turn, updates.update_compaction(event.compaction_id, "cancelled")
             )
         elif isinstance(event, PlanUpdated):
             plan_update: SessionUpdate = (

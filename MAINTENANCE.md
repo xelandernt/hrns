@@ -128,6 +128,34 @@ ACP v1 and v2 still emit the object in the parent tool's `rawOutput` and readabl
 JSON in the child transcript. Preserve the structured result through HRNS's tool
 output limits when switching to the upstream API.
 
+## Compaction event delivery
+
+When upgrading Pydantic AI or `pydantic-ai-harness`, check that compaction is still
+reported while it runs. [`Compaction`](hrns_slim/hrns/server/capabilities/compaction.py)
+depends on three upstream behaviors:
+
+- Events emitted during the `compact_history` hook stay in the run's event stream until
+  the hook returns. The compaction events are declared with `dispatch="immediate"` and
+  delivered through `on_event` listeners to get around that. If upstream starts
+  delivering hook events live, the listeners and the stream skip in
+  [`SessionRuntime`](hrns_slim/hrns/server/acp/runtime.py) can be removed.
+- An immediately dispatched event still reaches its position in the run's event stream
+  afterwards. The runtime skips it there; if upstream stops yielding it, the skip is
+  dead code, and if the skip is removed while upstream still yields it, automatic
+  compaction reports every status twice.
+- `SummarizingCompaction` runs `summarization_capabilities` hooks on the summary agent,
+  and only starts that agent once it has found something to summarize. `CompactionStarted`
+  is emitted from its `before_run` hook, which is what keeps a `/compact` with nothing to
+  compact from showing a banner.
+
+`test_compaction_is_reported_before_its_summary_is_written` and
+`test_automatic_compaction_reports_each_status_once` in
+[`tests/acp/test_v1_updates.py`](tests/acp/test_v1_updates.py) fail when immediate
+dispatch or the summary agent's hook stops announcing compaction early, or when statuses
+are duplicated. They keep passing if upstream starts delivering hook events live, so
+check that case by hand. Run them after the upgrade, then confirm in the TUI that
+`/compact` shows its banner before the summary arrives.
+
 ## Upstream Windows bugs to track
 
 Check these upstream issues in [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai)

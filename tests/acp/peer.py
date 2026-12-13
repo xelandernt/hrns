@@ -8,6 +8,8 @@ from pathlib import Path
 
 Message = dict[str, object]
 TIMEOUT = 8
+#: While a file with this name exists in the workspace, the fixture model waits before replying.
+HOLD_MODEL_FILE = "hold-model"
 
 
 def as_object(value: object) -> Message:
