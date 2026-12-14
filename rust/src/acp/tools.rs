@@ -361,7 +361,7 @@ pub(super) fn subagent_stream_update(
             SubagentStreamEvent::SessionMessage { incoming, text }
         }
         SessionUpdate::SessionMessageChunk(chunk) => {
-            SubagentStreamEvent::Chunk(content_text(&chunk.content)?.into_owned())
+            SubagentStreamEvent::SessionMessageChunk(content_text(&chunk.content)?.into_owned())
         }
         SessionUpdate::ToolCall(call) => {
             let id = call.tool_call_id.to_string();

@@ -1734,7 +1734,10 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   (with live state, structured steps, latest diff, and click-to-drill-in when expanded),
   provides a dedicated full-screen child transcript view (`/subagent [name]` or
   `/subagents`, with `Esc` back to parent, `Tab` to cycle children, and `x` to cancel),
-  and labels child approval/question overlays with `[<child title>]`.
+  and labels child approval/question overlays with `[<child title>]`. The child transcript
+  hides the completion `session_message` when it repeats the answer the child just
+  streamed, since the server sends both; a reply that was never streamed, such as
+  structured output, is shown. The wire format is unchanged.
 - The Python client (`HrnsAcpClient` / `hrns run`) advertises
   `clientCapabilities.subagents`, buffers child replay alongside parent `session/load`,
   routes child updates/interactions cleanly, and reports subagent sessions in stderr

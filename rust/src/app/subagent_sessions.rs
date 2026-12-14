@@ -38,6 +38,10 @@ pub(super) struct ChildSession {
     pub(super) steps: Vec<SubagentStep>,
     pub(super) latest_text: String,
     pub(super) latest_diff: Option<DetailBlock>,
+    /// Agent text streamed since the last tool call or incoming message.
+    streamed: String,
+    /// A completion message that so far repeats `streamed`, kept out of the transcript.
+    held_reply: Option<String>,
 }
 
 impl ChildSession {
@@ -58,6 +62,21 @@ impl ChildSession {
             steps: Vec::new(),
             latest_text: String::new(),
             latest_diff: None,
+            streamed: String::new(),
+            held_reply: None,
+        }
+    }
+
+    /// Shows the child's completion message unless it repeats the answer it just streamed.
+    ///
+    /// The server sends a finished child's answer twice: as streamed agent text and as the
+    /// message delivered to the parent. A reply that was never streamed, such as structured
+    /// output, is the only copy and is shown.
+    fn show_reply(&mut self, reply: String) {
+        if self.streamed.trim_start().starts_with(reply.trim_start()) {
+            self.held_reply = Some(reply);
+        } else {
+            self.transcript.push(Role::Agent, reply);
         }
     }
 
@@ -298,22 +317,44 @@ impl SubagentSessions {
         child.transcript.show_thoughts(show_thoughts);
         let live = child.is_active();
         match event {
-            SubagentStreamEvent::UserChunk(text) => child.transcript.append(Role::User, text),
+            SubagentStreamEvent::UserChunk(text) => {
+                child.streamed.clear();
+                child.transcript.append(Role::User, text);
+            }
             SubagentStreamEvent::Chunk(text) => {
                 child.latest_text.push_str(&text);
+                child.streamed.push_str(&text);
                 child.transcript.append(Role::Agent, text);
             }
             SubagentStreamEvent::Thought(text) => {
                 child.transcript.append_thought(text, live);
             }
-            SubagentStreamEvent::SessionMessage { incoming, text } => {
-                let role = if incoming { Role::User } else { Role::Agent };
-                if !incoming {
-                    child.latest_text = text.clone();
+            SubagentStreamEvent::SessionMessage {
+                incoming: true,
+                text,
+            } => {
+                child.streamed.clear();
+                child.transcript.push(Role::User, text);
+            }
+            SubagentStreamEvent::SessionMessage {
+                incoming: false,
+                text,
+            } => {
+                child.latest_text.clone_from(&text);
+                child.show_reply(text);
+            }
+            SubagentStreamEvent::SessionMessageChunk(text) => {
+                child.latest_text.push_str(&text);
+                match child.held_reply.take() {
+                    Some(mut reply) => {
+                        reply.push_str(&text);
+                        child.show_reply(reply);
+                    }
+                    None => child.transcript.append(Role::Agent, text),
                 }
-                child.transcript.push(role, text);
             }
             SubagentStreamEvent::Tool { id, display } => {
+                child.streamed.clear();
                 let label = if display.subject.is_empty() {
                     display.title.clone()
                 } else {
