@@ -116,13 +116,13 @@ If you're building your own agent service, use these guides to compose Pydantic 
     === "uvx"
 
         ```sh
-        uvx --from 'hrns>0.0.28' hrns
+        uvx hrns
         ```
 
     === "pip"
 
         ```sh
-        pip install 'hrns>0.0.28'
+        pip install hrns
         hrns
         ```
 

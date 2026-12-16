@@ -61,7 +61,7 @@ def _require_headless_extra() -> None:
     ):
         return
     raise HrnsClientError(
-        "This command needs the headless extra. Install it with `pip install 'hrns-slim[headless]>0.0.28'`."
+        "This command needs the headless extra. Install it with `pip install 'hrns-slim[headless]'`."
     )
 
 

@@ -26,23 +26,23 @@ Full documentation: [xelandernt.github.io/hrns](https://xelandernt.github.io/hrn
 Run directly without installing:
 
 ```sh
-uvx --from 'hrns>0.0.28' hrns
+uvx hrns
 ```
 
 Or install into an environment:
 
 ```sh
-pip install 'hrns>0.0.28'
+pip install hrns
 ```
 
 Install only what you need with `hrns-slim` (Python imports and the `hrns` CLI remain identical):
 
 | Command | Includes |
 | --- | --- |
-| `pip install 'hrns>0.0.28'` | Native TUI, headless runner, and Python server |
-| `pip install 'hrns[ag-ui]>0.0.28'` | Full install plus read-only AG-UI observation |
-| `pip install 'hrns-slim[client]>0.0.28'` | Native TUI and shared CLI (`config`, `profiles`, `mcp`) |
-| `pip install 'hrns-slim[headless]>0.0.28'` | Scripted `hrns run` runner and Python ACP client |
+| `pip install hrns` | Native TUI, headless runner, and Python server |
+| `pip install 'hrns[ag-ui]'` | Full install plus read-only AG-UI observation |
+| `pip install 'hrns-slim[client]'` | Native TUI and shared CLI (`config`, `profiles`, `mcp`) |
+| `pip install 'hrns-slim[headless]'` | Scripted `hrns run` runner and Python ACP client |
 | `pip install 'hrns-slim[server]'` | Python agent runtime, `AcpServer`, and FastAPI/stdio hosting |
 | `pip install 'hrns-slim[server,ag-ui]'` | Python server plus `HrnsServer` AG-UI mounts |
 

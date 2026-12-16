@@ -334,7 +334,7 @@ def _command_connect(args: SimpleNamespace) -> int:
     if native_executable() is None:
         raise HrnsClientError(
             "The native client is not installed. Install it with "
-            "`pip install 'hrns-slim[client]>0.0.28'`, or run `just install` in a source "
+            "`pip install 'hrns-slim[client]'`, or run `just install` in a source "
             "checkout."
         )
     target, reason = _initial_connection(config, args)

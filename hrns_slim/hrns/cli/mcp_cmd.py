@@ -188,7 +188,7 @@ def _require_python_mcp() -> None:
     if importlib.util.find_spec("fastmcp") is None:
         raise HrnsClientError(
             "Python MCP OAuth needs the headless or server extra. Install "
-            "`hrns-slim[headless]>0.0.28`, or manage terminal sign-in in /mcp."
+            "`hrns-slim[headless]`, or manage terminal sign-in in /mcp."
         )
 
 

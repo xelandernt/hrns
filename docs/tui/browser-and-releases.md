@@ -19,14 +19,12 @@ browser bundle, and mountable npm package at matching versions.
 
 | Install command | What it installs |
 | --- | --- |
-| `pip install 'hrns>0.0.28'` | Native TUI, headless runner, and Python server |
-| `pip install 'hrns[ag-ui]>0.0.28'` | Full install plus AG-UI observation |
-| `pip install 'hrns-slim[client]>0.0.28'` | Native TUI and shared CLI |
-| `pip install 'hrns-slim[headless]>0.0.28'` | Python `hrns run` runner and `hrns.client` |
+| `pip install hrns` | Native TUI, headless runner, and Python server |
+| `pip install 'hrns[ag-ui]'` | Full install plus AG-UI observation |
+| `pip install 'hrns-slim[client]'` | Native TUI and shared CLI |
+| `pip install 'hrns-slim[headless]'` | Python `hrns run` runner and `hrns.client` |
 | `pip install 'hrns-slim[server]'` | Python server (`AcpServer`, `build_agent`, FastAPI/stdio) |
 | `pip install 'hrns-slim[server,ag-ui]'` | Python server plus `HrnsServer` AG-UI mounts |
-
-The version floor (`>0.0.28`) excludes historical releases that shipped the legacy Python terminal.
 
 ## Embed the browser terminal (`@xelandernt/hrns-tui`)
 
@@ -83,7 +81,7 @@ environment:
 uvx twine check dist/*
 python scripts/release_native_dependency.py --verify dist
 python -m venv /tmp/hrns-check
-/tmp/hrns-check/bin/pip install --find-links dist 'hrns>0.0.28'
+/tmp/hrns-check/bin/pip install --find-links dist hrns
 /tmp/hrns-check/bin/hrns-tui --version
 /tmp/hrns-check/bin/hrns --version
 ```

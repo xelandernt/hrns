@@ -19,7 +19,7 @@ programmatically from Python using [`HrnsAcpClient`][hrns.client.client.HrnsAcpC
 === "pip"
 
     ```sh
-    pip install 'hrns-slim[headless]>0.0.28'
+    pip install 'hrns-slim[headless]'
     ```
 
 `hrns.client` has no dependency on `hrns.server` or Pydantic AI and speaks standard ACP over WebSocket or stdio.

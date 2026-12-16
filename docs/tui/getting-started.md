@@ -17,25 +17,25 @@ The `hrns` terminal is a native [Ratatui](https://ratatui.rs/) ACP client that c
 === "uvx (no install)"
 
     ```sh
-    uvx --from 'hrns>0.0.28' hrns
+    uvx hrns
     ```
 
 === "pip (full)"
 
     ```sh
-    pip install 'hrns>0.0.28'
+    pip install hrns
     ```
 
 === "uv (full)"
 
     ```sh
-    uv tool install 'hrns>0.0.28'
+    uv tool install hrns
     ```
 
 === "TUI client only"
 
     ```sh
-    pip install 'hrns-slim[client]>0.0.28'
+    pip install 'hrns-slim[client]'
     ```
 
 Native wheels are published for Linux x64 (glibc), macOS arm64 / x64, and Windows x64.
