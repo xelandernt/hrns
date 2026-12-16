@@ -248,17 +248,8 @@ impl SessionRunner<'_> {
         {
             state.remove_code_excerpt();
         }
-        let mut display = state.display();
-        let operation = if display.shell {
-            "Run"
-        } else {
-            display.title.as_str()
-        };
-        let mut title = if display.subject.is_empty() {
-            operation.to_owned()
-        } else {
-            format!("{operation} {}", display.subject)
-        };
+        let view = state.display().into_view();
+        let mut title = view.header;
         if let Some(prefix) = request
             .tool_call
             .fields
@@ -269,16 +260,15 @@ impl SessionRunner<'_> {
         {
             title = format!("{prefix} {title}");
         }
-        title.retain(|ch| !ch.is_control());
-        display.prepare_detail();
+        title = title.replace('\t', "    ");
+        title.retain(|ch| ch == '\n' || !ch.is_control());
         self.send_event(Event::Permission(PermissionRequest {
             session_id,
             tool_call_id,
             title,
             kind: request.tool_call.fields.kind,
-            detail: display.detail,
-            detail_blocks: display.detail_blocks,
-            shell: display.shell,
+            detail_blocks: view.blocks,
+            shell: view.shell,
             script,
             options: request
                 .options

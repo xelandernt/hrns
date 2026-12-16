@@ -6,11 +6,21 @@ use serde_json::Value;
 
 use crate::highlight::diff::DetailBlock;
 
+/// How a built-in tool call is written as `Name(arguments)`.
 pub struct ToolInput {
-    pub title: &'static str,
-    pub summary: String,
-    pub detail: Vec<DetailBlock>,
+    pub name: Cow<'static, str>,
+    /// Everything inside the parentheses, in full.
+    pub arguments: String,
+    /// Argument content that is too large for the header, such as a script.
+    pub input: Vec<DetailBlock>,
+    /// File changes described by the arguments.
+    pub changes: Vec<DetailBlock>,
+    /// Result lines a collapsed row shows before its line counter.
+    pub preview_lines: usize,
 }
+
+/// Result lines shown under a collapsed tool call that is not a read or a search.
+pub const PREVIEW_LINES: usize = 2;
 
 pub fn decode(value: &Value) -> Cow<'_, Value> {
     if let Some(text) = value.as_str()
@@ -22,6 +32,8 @@ pub fn decode(value: &Value) -> Cow<'_, Value> {
     }
 }
 
+/// Lay out a built-in tool's call. `has_diff` says the agent sent the call's diffs itself,
+/// so they are not rebuilt from the arguments.
 pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
     let text_block = |text: String| -> Vec<DetailBlock> {
         if text.is_empty() {
@@ -30,220 +42,136 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             vec![DetailBlock::Text(text)]
         }
     };
-    let (title, summary, detail) = match name {
+    let mut changes = Vec::new();
+    let (name, arguments, input, preview_lines) = match name {
         "run_code" => {
             let code = text(input, "code")?;
             (
-                "Run Python",
+                "Python",
                 count_label(code.lines().count(), "line", "lines"),
                 vec![DetailBlock::FileContent {
                     path: "script.py".into(),
                     content: code.to_owned(),
                 }],
+                PREVIEW_LINES,
             )
         }
         "read_file" => {
-            let path = text(input, "path")?;
-            let summary = [
-                Some(path.to_owned()),
-                input
-                    .get("offset")
-                    .filter(|v| !v.is_null())
-                    .map(|v| format!("offset {v}")),
-                input
-                    .get("limit")
-                    .filter(|v| !v.is_null())
-                    .map(|v| format!("limit {v}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            (
-                "Read",
-                summary,
-                text_block(fields(
-                    input,
-                    &[("path", "Path"), ("offset", "Offset"), ("limit", "Limit")],
-                )),
-            )
+            let mut arguments = text(input, "path")?.to_owned();
+            for key in ["offset", "limit"] {
+                if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
+                    arguments.push_str(&format!(" · {key} {value}"));
+                }
+            }
+            ("Read", arguments, Vec::new(), 0)
         }
         "list_files" => {
             let path = text(input, "path").unwrap_or(".");
-            let glob = text(input, "glob");
-            let summary = glob.map_or_else(|| path.to_owned(), |glob| format!("{path} · {glob}"));
-            (
-                "List",
-                summary,
-                text_block(fields(input, &[("path", "Path"), ("glob", "Glob")])),
-            )
+            let arguments = text(input, "glob")
+                .map_or_else(|| path.to_owned(), |glob| format!("{path} · {glob}"));
+            ("List", arguments, Vec::new(), 0)
         }
         "grep" => {
             let path = text(input, "path").unwrap_or(".");
             let pattern = text(input, "pattern")?;
-            let filters = [
-                ("pattern", "Pattern"),
-                ("path", "Path"),
-                ("glob", "Glob"),
-                ("file_type", "File type"),
-                ("ignore_case", "Ignore case"),
-                ("literal", "Literal"),
-                ("context", "Context lines"),
-            ];
-            (
-                "Search",
-                format!("{pattern:?} in {path}"),
-                text_block(fields(input, &filters)),
-            )
+            let mut arguments = format!("{pattern:?} in {path}");
+            for (key, label) in [("glob", "glob"), ("file_type", "type")] {
+                if let Some(value) = text(input, key).filter(|value| !value.is_empty()) {
+                    arguments.push_str(&format!(" · {label} {value}"));
+                }
+            }
+            for (key, label) in [("ignore_case", "ignore case"), ("literal", "literal")] {
+                if input.get(key).and_then(Value::as_bool) == Some(true) {
+                    arguments.push_str(&format!(" · {label}"));
+                }
+            }
+            if let Some(context) = input.get("context").filter(|value| !value.is_null()) {
+                arguments.push_str(&format!(" · context {context}"));
+            }
+            ("Search", arguments, Vec::new(), 0)
         }
         "write_file" | "edit_file" => {
             let path = text(input, "path")?;
-            let (title, summary) = if name == "write_file" {
-                let count = text(input, "content")?.lines().count();
-                (
-                    "Write",
-                    format!("{path} · {}", count_label(count, "line", "lines")),
-                )
-            } else {
-                let count = input
-                    .get("replacements")
-                    .and_then(Value::as_array)
-                    .map_or(1, Vec::len);
-                (
-                    "Edit",
-                    format!(
-                        "{path} · {}",
-                        count_label(count, "replacement", "replacements")
-                    ),
-                )
-            };
-            let mut detail = Vec::new();
-            let meta = fields(
-                input,
-                &[("path", "Path"), ("expected_hash", "Expected hash")],
-            );
-            if !meta.is_empty() {
-                detail.push(DetailBlock::Text(meta));
+            let write = name == "write_file";
+            if write {
+                text(input, "content")?;
             }
             if !has_diff {
-                append_file_input(&mut detail, path, input, name == "write_file");
+                append_file_input(&mut changes, path, input, write);
             }
-            (title, summary, detail)
+            (
+                if write { "Write" } else { "Edit" },
+                path.to_owned(),
+                Vec::new(),
+                PREVIEW_LINES,
+            )
         }
         "apply_changes" => {
-            let changes = input.get("changes")?.as_array()?;
-            let mut detail = Vec::new();
-            for change in changes {
+            let entries = input.get("changes")?.as_array()?;
+            let mut paths: Vec<&str> = Vec::new();
+            for change in entries {
                 let write = text(change, "kind") == Some("write");
                 let path = text(change, "path").unwrap_or("Unknown path");
-                let meta = fields(change, &[("expected_hash", "Expected hash")]);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
                 if !has_diff {
-                    let title = if write { "Write" } else { "Edit" };
-                    detail.push(DetailBlock::Subheading(format!("{title} {path}")));
-                    if !meta.is_empty() {
-                        detail.push(DetailBlock::Text(meta));
-                    }
-                    append_file_input(&mut detail, path, change, write);
-                } else if !meta.is_empty() {
-                    detail.push(DetailBlock::Subheading(path.to_owned()));
-                    detail.push(DetailBlock::Text(meta));
+                    append_file_input(&mut changes, path, change, write);
                 }
             }
-            let first_path = changes.first().and_then(|change| text(change, "path"));
-            let count = count_label(changes.len(), "file change", "file changes");
-            let summary =
-                first_path.map_or_else(|| count.clone(), |path| format!("{count} · {path}"));
-            ("Apply", summary, detail)
+            ("Edit", paths.join(", "), Vec::new(), PREVIEW_LINES)
         }
         "delegate_task" => {
-            let agent = text(input, "agent_name")?;
+            let mut arguments = text(input, "agent_name")?.to_owned();
             let task = text(input, "task")?;
-            let task_preview = preview(task);
-            let mut summary = String::from(agent);
             match (
                 text(input, "model").filter(|value| !value.is_empty()),
                 text(input, "effort").filter(|value| !value.is_empty()),
             ) {
                 (Some(model), Some(effort)) => {
-                    summary.push_str(&format!(" ({model}, {effort})"));
+                    arguments.push_str(&format!(" ({model}, {effort})"));
                 }
-                (Some(model), None) => {
-                    summary.push_str(&format!(" ({model})"));
-                }
-                (None, Some(effort)) => {
-                    summary.push_str(&format!(" ({effort})"));
+                (Some(detail), None) | (None, Some(detail)) => {
+                    arguments.push_str(&format!(" ({detail})"));
                 }
                 (None, None) => {}
             }
-            summary.push_str(" · ");
-            summary.push_str(&task_preview);
-            (
-                "Delegate",
-                summary,
-                text_block(fields(
-                    input,
-                    &[
-                        ("agent_name", "Agent"),
-                        ("model", "Model"),
-                        ("effort", "Effort"),
-                        ("task", "Task"),
-                    ],
-                )),
-            )
+            arguments.push_str(" · ");
+            arguments.push_str(task);
+            ("Agent", arguments, Vec::new(), PREVIEW_LINES)
         }
         "list_models" => {
-            let summary = match (
-                text(input, "provider").filter(|value| !value.is_empty()),
-                text(input, "query").filter(|value| !value.is_empty()),
-            ) {
-                (Some(provider), Some(query)) => format!("models · {provider} · {query}"),
-                (Some(provider), None) => format!("models · {provider}"),
-                (None, Some(query)) => format!("models · {query}"),
-                (None, None) => "models".to_owned(),
-            };
-            (
-                "List",
-                summary,
-                text_block(fields(
-                    input,
-                    &[("provider", "Provider"), ("query", "Query")],
-                )),
-            )
+            let mut arguments = String::from("models");
+            for key in ["provider", "query"] {
+                if let Some(value) = text(input, key).filter(|value| !value.is_empty()) {
+                    arguments.push_str(&format!(" · {value}"));
+                }
+            }
+            ("List", arguments, Vec::new(), 0)
         }
         "Task" | "task" | "spawn_agent" => {
-            let agent = text(input, "subagent_type")
-                .or_else(|| text(input, "agent_type"))
-                .or_else(|| text(input, "agent_name"))
-                .or_else(|| text(input, "role"))
-                .or_else(|| text(input, "name"));
-            let task = text(input, "description")
-                .or_else(|| text(input, "prompt"))
-                .or_else(|| text(input, "task"))
-                .or_else(|| text(input, "message"))?;
-            let task_preview = preview(task);
-            let summary = match agent {
-                Some(agent) => format!("{agent} · {task_preview}"),
-                None => task_preview,
-            };
-            (
-                "Subagent",
-                summary,
-                text_block(fields(
-                    input,
-                    &[
-                        ("subagent_type", "Agent"),
-                        ("agent_type", "Agent"),
-                        ("agent_name", "Agent"),
-                        ("role", "Agent"),
-                        ("name", "Agent"),
-                        ("model", "Model"),
-                        ("description", "Description"),
-                        ("prompt", "Prompt"),
-                        ("task", "Task"),
-                        ("message", "Message"),
-                    ],
-                )),
-            )
+            let agent = ["subagent_type", "agent_type", "agent_name", "role", "name"]
+                .into_iter()
+                .find_map(|key| text(input, key));
+            let (task_key, task) = ["description", "prompt", "task", "message"]
+                .into_iter()
+                .find_map(|key| Some((key, text(input, key)?)))?;
+            let mut arguments = agent.map_or_else(String::new, str::to_owned);
+            if let Some(model) = text(input, "model").filter(|value| !value.is_empty()) {
+                if !arguments.is_empty() {
+                    arguments.push(' ');
+                }
+                arguments.push_str(&format!("({model})"));
+            }
+            if !arguments.is_empty() {
+                arguments.push_str(" · ");
+            }
+            arguments.push_str(task);
+            // A short description leads the header, so the full prompt goes below it.
+            let prompt = text(input, "prompt")
+                .filter(|_| task_key == "description")
+                .map_or_else(String::new, str::to_owned);
+            ("Agent", arguments, text_block(prompt), PREVIEW_LINES)
         }
         "ask_user_question" => {
             let questions = input.get("questions")?.as_array()?;
@@ -273,11 +201,11 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
             let first = questions
                 .first()
                 .and_then(|question| text(question, "header"));
-            let summary =
+            let arguments =
                 first.map_or_else(|| count.clone(), |header| format!("{count} · {header}"));
-            ("Ask", summary, text_block(detail))
+            ("Ask", arguments, text_block(detail), PREVIEW_LINES)
         }
-        "read_plan" => ("Read", "plan".into(), Vec::new()),
+        "read_plan" => ("Read", "plan".into(), Vec::new(), 0),
         "write_plan" => {
             let items = input.get("items")?.as_array()?;
             let mut detail = String::new();
@@ -294,77 +222,105 @@ pub fn present(name: &str, input: &Value, has_diff: bool) -> Option<ToolInput> {
                     &format!("{status} {content} · {priority} priority"),
                 );
             }
-            let summary = if items.is_empty() {
-                "plan · clear".into()
+            let arguments = if items.is_empty() {
+                "clear".into()
             } else {
-                format!("plan · {}", count_label(items.len(), "step", "steps"))
+                count_label(items.len(), "step", "steps")
             };
-            ("Update", summary, text_block(detail))
+            ("Plan", arguments, text_block(detail), PREVIEW_LINES)
         }
-        "load_capability" => {
-            let id = text(input, "id")?;
-            (
-                "Load",
-                format!("capability {id}"),
-                text_block(fields(input, &[("id", "Capability")])),
-            )
-        }
+        "load_capability" => (
+            "Load",
+            format!("capability {}", text(input, "id")?),
+            Vec::new(),
+            0,
+        ),
         "read_skill_resource" | "run_skill_script" => {
             let skill = text(input, "skill_name")?;
             let script = name == "run_skill_script";
-            let (title, field, label) = if script {
-                ("Run skill script", "script_name", "Script")
-            } else {
-                ("Read skill resource", "resource_name", "Resource")
-            };
-            let target = text(input, field)?;
+            let target = text(
+                input,
+                if script {
+                    "script_name"
+                } else {
+                    "resource_name"
+                },
+            )?;
+            let mut arguments = format!("{skill} / {target}");
+            if let Some(args) = input.get("args").filter(|value| !value.is_null()) {
+                arguments.push_str(&format!(" · {}", compact_value(args)));
+            }
             (
-                title,
-                format!("{skill} / {target}"),
-                text_block(fields(
-                    input,
-                    &[
-                        ("skill_name", "Skill"),
-                        (field, label),
-                        ("args", "Arguments"),
-                    ],
-                )),
+                "Skill",
+                arguments,
+                Vec::new(),
+                if script { PREVIEW_LINES } else { 0 },
             )
         }
         "search_tools" => {
             let queries = input.get("queries")?.as_array()?;
-            let detail = queries
+            let arguments = queries
                 .iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
-                .join("\n");
-            (
-                "Find",
-                format!("tools · {}", detail.lines().next().unwrap_or("")),
-                text_block(detail),
-            )
+                .join(", ");
+            ("ToolSearch", arguments, Vec::new(), 0)
         }
         _ => return None,
     };
     Some(ToolInput {
-        title,
-        summary: preview(&summary),
-        detail,
+        name: name.into(),
+        arguments,
+        input,
+        changes,
+        preview_lines,
     })
+}
+
+/// What a `run_code` script printed and returned, without the wrapper Code Mode puts
+/// around them: `{}` for nothing, `{"output": printed}`, or `{"output": printed,
+/// "result": value}`. Printed text comes first and the returned value follows it, as in
+/// a Python session. A value returned without printing arrives bare and is kept as it is.
+pub fn script_output(raw: &Value) -> String {
+    let wrapped = raw.as_object().filter(|fields| {
+        fields.keys().all(|key| key == "output" || key == "result")
+            && (fields.is_empty() || fields.get("output").is_some_and(Value::is_string))
+    });
+    let Some(fields) = wrapped else {
+        return pretty_value(raw);
+    };
+    let mut output = text(raw, "output")
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned();
+    if let Some(result) = fields.get("result") {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&pretty_value(result));
+    }
+    output
+}
+
+/// Write a tool's input as the inside of a call: `query: "flaky test", limit: 5`.
+pub fn signature(input: &Value) -> String {
+    match input {
+        Value::Null => String::new(),
+        Value::Object(values) => values
+            .iter()
+            .map(|(key, value)| format!("{key}: {}", compact_value(value)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => compact_value(other),
+    }
+}
+
+fn compact_value(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
 }
 
 pub fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key)?.as_str()
-}
-
-pub fn fields(input: &Value, keys: &[(&str, &str)]) -> String {
-    keys.iter()
-        .filter_map(|(key, label)| {
-            let field = input.get(key).filter(|field| !field.is_null())?;
-            Some(format!("{label}: {}", pretty_value(field)))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub fn pretty_value(value: &Value) -> String {
@@ -388,38 +344,35 @@ pub fn preview(text: &str) -> String {
     chars.into_iter().collect()
 }
 
-fn count_label(count: usize, singular: &str, plural: &str) -> String {
+pub fn count_label(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
-fn append_file_input(detail: &mut Vec<DetailBlock>, path: &str, input: &Value, write: bool) {
+fn append_file_input(changes: &mut Vec<DetailBlock>, path: &str, input: &Value, write: bool) {
     if write {
         if let Some(content) = text(input, "content") {
-            detail.push(DetailBlock::Heading("Contents".into()));
-            if !content.is_empty() {
-                detail.push(DetailBlock::FileContent {
-                    path: path.to_owned(),
-                    content: content.to_owned(),
-                });
-            }
+            changes.push(DetailBlock::FileDiff {
+                path: path.to_owned(),
+                old: None,
+                new: content.to_owned(),
+            });
         }
         return;
     }
     if let Some(replacements) = input.get("replacements").and_then(Value::as_array) {
-        for (index, replacement) in replacements.iter().enumerate() {
-            detail.push(DetailBlock::Text(format!("Replacement {}", index + 1)));
-            append_replacement(detail, path, replacement);
+        for replacement in replacements {
+            append_replacement(changes, path, replacement);
         }
     } else {
-        append_replacement(detail, path, input);
+        append_replacement(changes, path, input);
     }
 }
 
-fn append_replacement(detail: &mut Vec<DetailBlock>, path: &str, input: &Value) {
+fn append_replacement(changes: &mut Vec<DetailBlock>, path: &str, input: &Value) {
     let old = text(input, "old_text").map(str::to_owned);
     let new = text(input, "new_text").map(str::to_owned);
     if old.is_some() || new.is_some() {
-        detail.push(DetailBlock::FileDiff {
+        changes.push(DetailBlock::FileDiff {
             path: path.to_owned(),
             old,
             new: new.unwrap_or_default(),

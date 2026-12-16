@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use diffy::{DiffOptions, Line as DiffLine};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::{
@@ -21,13 +21,15 @@ const MAX_DIFF_LINES: usize = 4_000;
 /// guess file paths or diff boundaries from flattened plain text.
 #[derive(Clone, Debug)]
 pub(crate) enum DetailBlock {
-    /// Section heading such as `"Arguments"`, `"Changes"`, `"Contents"`, `"Output"`.
+    /// Section heading inside a subagent card, such as `"Steps"`.
     Heading(String),
-    /// Emphasized sub-header such as a file path (`"src/main.rs"` or `"Edit src/main.rs"`).
+    /// Emphasized sub-header such as a file path (`"src/main.rs"`).
     Subheading(String),
-    /// Plain muted text (arguments metadata, tool output, etc.).
+    /// Plain muted text (tool output, question lists, etc.).
     Text(String),
-    /// Syntax-highlighted file contents (e.g. `write_file`).
+    /// Syntax-highlighted JSON output.
+    Json(String),
+    /// Syntax-highlighted file contents (e.g. a `run_code` script).
     FileContent { path: String, content: String },
     /// Syntax-highlighted unified diff between `old` and `new`.
     FileDiff {
@@ -35,6 +37,10 @@ pub(crate) enum DetailBlock {
         old: Option<String>,
         new: String,
     },
+    /// Diff rows that were already computed, such as a collapsed preview.
+    DiffRows { path: String, rows: Vec<DiffEntry> },
+    /// Blank row separating a tool's input from its result.
+    Gap,
 }
 
 impl DetailBlock {
@@ -50,18 +56,21 @@ impl DetailBlock {
             out.push_str(text);
         };
         match self {
-            Self::Heading(text) | Self::Subheading(text) | Self::Text(text) => append(text),
+            Self::Heading(text) | Self::Subheading(text) | Self::Text(text) | Self::Json(text) => {
+                append(text);
+            }
             Self::FileContent { content, .. } => append(content),
             Self::FileDiff { old, new, .. } => {
-                for line in unified_diff_rows(old.as_deref(), new) {
-                    match line {
-                        DiffEntry::Context(text) => append(&format!("  {text}")),
-                        DiffEntry::Delete(text) => append(&format!("- {text}")),
-                        DiffEntry::Insert(text) => append(&format!("+ {text}")),
-                        DiffEntry::Separator => append("···"),
-                    }
+                for row in unified_diff_rows(old.as_deref(), new) {
+                    append(&row.plain_text());
                 }
             }
+            Self::DiffRows { rows, .. } => {
+                for row in rows {
+                    append(&row.plain_text());
+                }
+            }
+            Self::Gap => {}
         }
     }
 }
@@ -86,7 +95,8 @@ pub(crate) fn sanitize_blocks(blocks: &mut [DetailBlock]) {
         match block {
             DetailBlock::Heading(text)
             | DetailBlock::Subheading(text)
-            | DetailBlock::Text(text) => clean(text),
+            | DetailBlock::Text(text)
+            | DetailBlock::Json(text) => clean(text),
             DetailBlock::FileContent { path, content } => {
                 clean(path);
                 clean(content);
@@ -98,96 +108,91 @@ pub(crate) fn sanitize_blocks(blocks: &mut [DetailBlock]) {
                 }
                 clean(new);
             }
+            DetailBlock::DiffRows { path, rows } => {
+                clean(path);
+                for row in rows {
+                    match row {
+                        DiffEntry::Context(text)
+                        | DiffEntry::Delete(text)
+                        | DiffEntry::Insert(text) => clean(text),
+                        DiffEntry::Separator => {}
+                    }
+                }
+            }
+            DetailBlock::Gap => {}
         }
     }
 }
 
-/// Render a sequence of structured `DetailBlock`s into styled lines for either
-/// expanded transcript tool details (`gutter = Some("│ ")`) or the approval
-/// overlay (`gutter = None`).
+/// One rendered terminal row of a tool's detail blocks.
+pub(crate) struct DetailRow {
+    /// Byte range of this row in `plain_text_for_blocks`.
+    pub(crate) source: Range<usize>,
+    pub(crate) line: Line<'static>,
+    /// Whether this row continues a source line that was too wide for one row.
+    pub(crate) continuation: bool,
+}
+
+/// Render a sequence of structured `DetailBlock`s into styled rows for expanded
+/// transcript tool details, collapsed previews and the approval overlay.
 pub(crate) fn render_detail_blocks(
     blocks: &[DetailBlock],
     width: usize,
     palette: &Palette,
-    gutter: Option<&str>,
-) -> Vec<(Range<usize>, Line<'static>)> {
+) -> Vec<DetailRow> {
     let width = width.max(1);
     let mut out = Vec::new();
     let mut byte_cursor = 0usize;
+    let muted = Style::default().fg(palette.muted);
 
     for block in blocks {
-        let is_empty = match block {
-            DetailBlock::Heading(text)
-            | DetailBlock::Subheading(text)
-            | DetailBlock::Text(text) => text.is_empty(),
-            DetailBlock::FileContent { content, .. } => content.is_empty(),
-            DetailBlock::FileDiff { old, new, .. } => {
-                old.as_deref().unwrap_or("").is_empty() && new.is_empty()
-            }
-        };
-        if is_empty {
-            continue;
-        }
         match block {
             DetailBlock::Heading(text) => {
-                push_plain_wrapped(
-                    &mut out,
-                    text,
-                    &mut byte_cursor,
-                    width,
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                    palette,
-                    gutter,
-                );
+                let style = Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD);
+                push_plain_wrapped(&mut out, text, &mut byte_cursor, width, style);
             }
             DetailBlock::Subheading(text) => {
-                push_plain_wrapped(
-                    &mut out,
-                    text,
-                    &mut byte_cursor,
-                    width,
-                    Style::default()
-                        .fg(palette.foreground)
-                        .add_modifier(Modifier::BOLD),
-                    palette,
-                    gutter,
-                );
+                let style = Style::default()
+                    .fg(palette.foreground)
+                    .add_modifier(Modifier::BOLD);
+                push_plain_wrapped(&mut out, text, &mut byte_cursor, width, style);
             }
             DetailBlock::Text(text) => {
-                push_plain_wrapped(
-                    &mut out,
-                    text,
-                    &mut byte_cursor,
-                    width,
-                    Style::default().fg(palette.muted),
-                    palette,
-                    gutter,
-                );
+                push_plain_wrapped(&mut out, text, &mut byte_cursor, width, muted);
+            }
+            DetailBlock::Json(text) => {
+                let code = CodeStyle {
+                    path: "output.json",
+                    fallback: muted,
+                    background: None,
+                };
+                render_code(&mut out, text, &mut byte_cursor, width, &code, palette);
             }
             DetailBlock::FileContent { path, content } => {
-                render_file_content(
-                    &mut out,
+                let code = CodeStyle {
                     path,
-                    content,
-                    &mut byte_cursor,
-                    width,
-                    palette,
-                    gutter,
-                );
+                    fallback: Style::default().fg(palette.foreground),
+                    background: Some(palette.surface),
+                };
+                render_code(&mut out, content, &mut byte_cursor, width, &code, palette);
             }
             DetailBlock::FileDiff { path, old, new } => {
-                render_file_diff(
-                    &mut out,
-                    path,
-                    old.as_deref(),
-                    new,
-                    &mut byte_cursor,
-                    width,
-                    palette,
-                    gutter,
-                );
+                let rows = unified_diff_rows(old.as_deref(), new);
+                render_diff_rows(&mut out, path, &rows, &mut byte_cursor, width, palette);
+            }
+            DetailBlock::DiffRows { path, rows } => {
+                render_diff_rows(&mut out, path, rows, &mut byte_cursor, width, palette);
+            }
+            DetailBlock::Gap => {
+                if !out.is_empty() {
+                    out.push(DetailRow {
+                        source: byte_cursor..byte_cursor,
+                        line: Line::default(),
+                        continuation: false,
+                    });
+                }
             }
         }
     }
@@ -195,11 +200,23 @@ pub(crate) fn render_detail_blocks(
     out
 }
 
+#[derive(Clone, Debug)]
 pub(crate) enum DiffEntry {
     Context(String),
     Delete(String),
     Insert(String),
     Separator,
+}
+
+impl DiffEntry {
+    fn plain_text(&self) -> String {
+        match self {
+            Self::Context(text) => format!("  {text}"),
+            Self::Delete(text) => format!("- {text}"),
+            Self::Insert(text) => format!("+ {text}"),
+            Self::Separator => "···".to_owned(),
+        }
+    }
 }
 
 pub(crate) fn unified_diff_rows(old: Option<&str>, new: &str) -> Vec<DiffEntry> {
@@ -262,75 +279,72 @@ pub(crate) fn unified_diff_rows(old: Option<&str>, new: &str) -> Vec<DiffEntry> 
     rows
 }
 
-fn render_file_content(
-    out: &mut Vec<(Range<usize>, Line<'static>)>,
-    path: &str,
+/// How a block of code is highlighted and what it falls back to.
+struct CodeStyle<'a> {
+    /// Path whose extension selects the syntax.
+    path: &'a str,
+    /// Style for code that has no syntax or exceeds the highlighting limits.
+    fallback: Style,
+    background: Option<Color>,
+}
+
+fn render_code(
+    out: &mut Vec<DetailRow>,
     content: &str,
     byte_cursor: &mut usize,
     width: usize,
+    code: &CodeStyle<'_>,
     palette: &Palette,
-    gutter: Option<&str>,
 ) {
+    if content.is_empty() {
+        return;
+    }
     let raw_lines: Vec<&str> = content
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
-    if raw_lines.is_empty() {
-        return;
-    }
 
-    let highlighted = find_syntax_by_path(path)
+    let highlighted = find_syntax_by_path(code.path)
         .and_then(|syntax| highlight_lines(content, syntax, palette.is_light))
         .filter(|lines| lines.len() == raw_lines.len());
 
-    let bg = palette.surface;
     for (index, raw_line) in raw_lines.iter().enumerate() {
         let start = *byte_cursor;
         let end = start + raw_line.len();
         *byte_cursor = end + 1;
 
-        let base_spans = if let Some(lines) = highlighted.as_ref() {
-            let mut spans = lines[index].clone();
-            for span in &mut spans {
+        let mut base_spans = highlighted.as_ref().map_or_else(
+            || vec![Span::styled((*raw_line).to_owned(), code.fallback)],
+            |lines| lines[index].clone(),
+        );
+        if let Some(bg) = code.background {
+            for span in &mut base_spans {
                 span.style = span.style.bg(bg);
             }
-            spans
-        } else {
-            vec![Span::styled(
-                (*raw_line).to_owned(),
-                Style::default().fg(palette.foreground).bg(bg),
-            )]
-        };
+        }
 
-        for row_spans in wrap_spans(&base_spans, width) {
-            let mut line_spans = Vec::with_capacity(row_spans.len() + 1);
-            if let Some(gutter_str) = gutter {
-                line_spans.push(Span::styled(
-                    gutter_str.to_owned(),
-                    Style::default().fg(palette.border).bg(palette.background),
-                ));
+        for (wrap_idx, row_spans) in wrap_spans(&base_spans, width).into_iter().enumerate() {
+            let mut line = Line::from(row_spans);
+            if let Some(bg) = code.background {
+                line = line.style(Style::default().bg(bg));
             }
-            line_spans.extend(row_spans);
-            out.push((
-                start..end,
-                Line::from(line_spans).style(Style::default().bg(bg)),
-            ));
+            out.push(DetailRow {
+                source: start..end,
+                line,
+                continuation: wrap_idx > 0,
+            });
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_file_diff(
-    out: &mut Vec<(Range<usize>, Line<'static>)>,
+fn render_diff_rows(
+    out: &mut Vec<DetailRow>,
     path: &str,
-    old: Option<&str>,
-    new: &str,
+    entries: &[DiffEntry],
     byte_cursor: &mut usize,
     width: usize,
     palette: &Palette,
-    gutter: Option<&str>,
 ) {
-    let entries = unified_diff_rows(old, new);
     if entries.is_empty() {
         return;
     }
@@ -347,15 +361,11 @@ fn render_file_diff(
             let start = *byte_cursor;
             let sep = "···";
             *byte_cursor = start + sep.len() + 1;
-            let mut spans = Vec::with_capacity(2);
-            if let Some(gutter_str) = gutter {
-                spans.push(Span::styled(
-                    gutter_str.to_owned(),
-                    Style::default().fg(palette.border),
-                ));
-            }
-            spans.push(Span::styled(sep, Style::default().fg(palette.muted)));
-            out.push((start..start + sep.len(), Line::from(spans)));
+            out.push(DetailRow {
+                source: start..start + sep.len(),
+                line: Line::styled(sep, Style::default().fg(palette.muted)),
+                continuation: false,
+            });
             start_idx += 1;
             continue;
         }
@@ -445,13 +455,7 @@ fn render_file_diff(
 
             for (wrap_idx, row_spans) in wrap_spans(&base_spans, code_width).into_iter().enumerate()
             {
-                let mut line_spans = Vec::with_capacity(row_spans.len() + 2);
-                if let Some(gutter_str) = gutter {
-                    line_spans.push(Span::styled(
-                        gutter_str.to_owned(),
-                        Style::default().fg(palette.border).bg(palette.background),
-                    ));
-                }
+                let mut line_spans = Vec::with_capacity(row_spans.len() + 1);
                 let sign = if wrap_idx == 0 { kind_sign } else { "  " };
                 let mut sign_style = Style::default().fg(sign_fg);
                 if let Some(bg) = bg {
@@ -464,7 +468,11 @@ fn render_file_diff(
                 if let Some(bg) = bg {
                     line = line.style(Style::default().bg(bg));
                 }
-                out.push((range_start..range_end, line));
+                out.push(DetailRow {
+                    source: range_start..range_end,
+                    line,
+                    continuation: wrap_idx > 0,
+                });
             }
         }
 
@@ -526,14 +534,15 @@ fn highlight_hunk_sides(
 }
 
 fn push_plain_wrapped(
-    out: &mut Vec<(Range<usize>, Line<'static>)>,
+    out: &mut Vec<DetailRow>,
     text: &str,
     byte_cursor: &mut usize,
     width: usize,
     style: Style,
-    palette: &Palette,
-    gutter: Option<&str>,
 ) {
+    if text.is_empty() {
+        return;
+    }
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let line_start = *byte_cursor;
@@ -541,29 +550,19 @@ fn push_plain_wrapped(
 
         let wrapped = crate::transcript::wrap(line, width);
         if wrapped.is_empty() {
-            let mut spans = Vec::new();
-            if let Some(gutter_str) = gutter {
-                spans.push(Span::styled(
-                    gutter_str.to_owned(),
-                    Style::default().fg(palette.border),
-                ));
-            }
-            out.push((line_start..line_start, Line::from(spans)));
+            out.push(DetailRow {
+                source: line_start..line_start,
+                line: Line::default(),
+                continuation: false,
+            });
             continue;
         }
-        for range in wrapped {
-            let mut spans = Vec::with_capacity(2);
-            if let Some(gutter_str) = gutter {
-                spans.push(Span::styled(
-                    gutter_str.to_owned(),
-                    Style::default().fg(palette.border),
-                ));
-            }
-            spans.push(Span::styled(line[range.clone()].to_owned(), style));
-            out.push((
-                line_start + range.start..line_start + range.end,
-                Line::from(spans),
-            ));
+        for (index, range) in wrapped.into_iter().enumerate() {
+            out.push(DetailRow {
+                source: line_start + range.start..line_start + range.end,
+                line: Line::styled(line[range].to_owned(), style),
+                continuation: index > 0,
+            });
         }
     }
 }

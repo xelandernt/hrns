@@ -10,9 +10,10 @@ use agent_client_protocol::v1::schema::{
 };
 use percent_encoding::percent_decode_str;
 
-use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
-use crate::tool_input;
+use crate::highlight::diff::DetailBlock;
+use crate::tool_input::{self, ToolInput};
 
+use super::tool_view::ToolDisplay;
 use super::{
     AgentCommand, CompactionEvent, CompactionPhase, CursorAnchorKind, CursorEvent, Event,
     NoticeEvent, NoticeLevel, PlanContent, PlanUpdateEvent, SubagentEvent, SubagentPhase,
@@ -427,53 +428,6 @@ pub(super) fn content_text(block: &ContentBlock) -> Option<Cow<'_, str>> {
     }
 }
 
-pub struct ToolDisplay {
-    pub title: String,
-    pub subject: String,
-    pub status: ToolCallStatus,
-    pub detail: String,
-    pub detail_blocks: Vec<DetailBlock>,
-    pub output: String,
-    pub preview_output: bool,
-    pub shell: bool,
-    pub subagent_session_id: Option<String>,
-}
-
-impl ToolDisplay {
-    pub fn prepare_detail(&mut self) -> Option<usize> {
-        for text in [&mut self.detail, &mut self.output] {
-            text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
-            *text = text.trim_end().replace('\t', "    ");
-        }
-        if !self.shell {
-            sanitize_blocks(&mut self.detail_blocks);
-            if !self.output.is_empty() {
-                self.detail_blocks
-                    .push(DetailBlock::Heading("Output".into()));
-                self.detail_blocks
-                    .push(DetailBlock::Text(self.output.clone()));
-            }
-            self.detail = plain_text_for_blocks(&self.detail_blocks);
-            if self.output.is_empty() {
-                return None;
-            }
-            return Some(self.detail.len().saturating_sub(self.output.len()));
-        }
-        if self.output.is_empty() {
-            return None;
-        }
-        if self.detail.is_empty() {
-            self.detail = std::mem::take(&mut self.output);
-            return Some(0);
-        }
-        self.detail.push('\n');
-        self.detail.push_str("Output\n");
-        let start = self.detail.len();
-        self.detail.push_str(&self.output);
-        Some(start)
-    }
-}
-
 #[derive(Clone, Default)]
 pub(super) struct ToolState {
     title: String,
@@ -561,65 +515,92 @@ impl ToolState {
             .content
             .iter()
             .any(|part| matches!(part, ToolCallContent::Diff(_)));
-        let tool_name = self.tool_name();
-        let presentation = tool_input::present(tool_name, input, has_diff);
+        let presentation = tool_input::present(self.tool_name(), input, has_diff);
         if presentation.is_none() && self.is_shell(input) {
             return self.shell_display(input);
         }
-        let (title, subject, arguments) = if let Some(presentation) = presentation {
-            (
-                presentation.title.to_owned(),
-                presentation.summary,
-                presentation.detail,
-            )
-        } else {
-            let (title, subject) = self.summary(input);
-            let arguments = match input {
-                serde_json::Value::Null => Vec::new(),
-                serde_json::Value::Object(values) if values.is_empty() => Vec::new(),
-                _ if input.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) => {
-                    let text = tool_input::text(input, "preview").map_or_else(
-                        || tool_input::pretty_value(input),
-                        |preview| format!("… Input truncated\n{preview}"),
-                    );
-                    vec![DetailBlock::Text(text)]
-                }
-                _ => vec![DetailBlock::Text(tool_input::pretty_value(input))],
-            };
-            (title, subject, arguments)
-        };
+        let ToolInput {
+            name,
+            arguments,
+            input: input_blocks,
+            changes: input_changes,
+            preview_lines,
+        } = presentation.unwrap_or_else(|| self.generic_input(input));
         let subagent_session_id = self.content.iter().find_map(|part| match part {
             ToolCallContent::Session(session) => Some(session.session_id.to_string()),
             _ => None,
         });
-        let (detail_blocks, output) = self.detail(arguments);
+        let (diffs, output) = self.result(false);
         ToolDisplay {
-            title,
-            subject,
+            name: name.into_owned(),
+            arguments,
             status: self.status,
-            detail: String::new(),
-            detail_blocks,
-            output,
-            preview_output: self.status == ToolCallStatus::Failed
-                || matches!(self.kind, Some(ToolKind::Read | ToolKind::Search))
-                || matches!(
-                    tool_name,
-                    "read_file"
-                        | "read_text_file"
-                        | "list_files"
-                        | "list_directory"
-                        | "glob"
-                        | "grep"
-                        | "search_files"
-                        | "find_files"
-                        | "delegate_task"
-                        | "Task"
-                        | "task"
-                        | "spawn_agent"
-                ),
             shell: false,
+            edit: self.is_edit(),
+            input: input_blocks,
+            changes: if diffs.is_empty() {
+                input_changes
+            } else {
+                diffs
+            },
+            output,
+            summary: None,
+            preview_lines,
             subagent_session_id,
         }
+    }
+
+    /// How a call is written when its tool has no built-in layout.
+    fn generic_input(&self, input: &serde_json::Value) -> ToolInput {
+        let signature = if input.get("truncated").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            tool_input::text(input, "preview")
+                .map_or_else(|| tool_input::signature(input), |text| format!("{text}…"))
+        } else {
+            tool_input::signature(input)
+        };
+        let preview_lines = if matches!(self.kind, Some(ToolKind::Read | ToolKind::Search)) {
+            0
+        } else {
+            tool_input::PREVIEW_LINES
+        };
+        if let Some(name) = self.name.as_deref().filter(|name| !name.is_empty()) {
+            return ToolInput {
+                name: name.to_owned().into(),
+                arguments: signature,
+                input: Vec::new(),
+                changes: Vec::new(),
+                preview_lines,
+            };
+        }
+        // An agent that sends no tool name describes the call in its title, so the header
+        // follows the title and whatever input the title leaves out is listed below it.
+        let (name, subject) = self.summary(input);
+        let in_header = input.as_object().is_some_and(|fields| {
+            fields
+                .values()
+                .all(|value| value.as_str().is_some_and(|text| subject.contains(text)))
+        });
+        ToolInput {
+            name: name.into(),
+            arguments: subject,
+            input: if signature.is_empty() || in_header {
+                Vec::new()
+            } else {
+                vec![DetailBlock::Text(signature)]
+            },
+            changes: Vec::new(),
+            preview_lines,
+        }
+    }
+
+    /// Whether the call's result is the file changes it makes.
+    fn is_edit(&self) -> bool {
+        self.kind == Some(ToolKind::Edit)
+            || matches!(
+                self.tool_name(),
+                "write_file" | "write_text_file" | "edit_file" | "apply_patch" | "apply_changes"
+            )
     }
 
     fn is_shell(&self, input: &serde_json::Value) -> bool {
@@ -633,55 +614,30 @@ impl ToolState {
 
     fn shell_display(&self, input: &serde_json::Value) -> ToolDisplay {
         let (_, fallback) = self.summary(input);
-        let command = tool_input::text(input, "command").unwrap_or(&fallback);
-        let mut arguments =
-            tool_input::fields(input, &[("mode", "Mode"), ("timeout", "Timeout (seconds)")]);
-        let summary = tool_input::preview(command);
-        if summary != command {
-            arguments = if arguments.is_empty() {
-                format!("Command\n{command}")
-            } else {
-                format!("Command\n{command}\n{arguments}")
-            };
+        let mut arguments = tool_input::text(input, "command")
+            .unwrap_or(&fallback)
+            .to_owned();
+        if let Some(mode) = tool_input::text(input, "mode").filter(|mode| !mode.is_empty()) {
+            arguments.push_str(&format!(" · {mode}"));
         }
-        let content: Vec<_> = self
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                ToolCallContent::Content(content) => content_text(&content.content),
-                ToolCallContent::Terminal(terminal) => {
-                    Some(format!("Terminal {}", terminal.terminal_id).into())
-                }
-                _ => None,
-            })
-            .collect();
-        let output = if self.has_content {
-            content.join("\n")
-        } else {
-            self.raw_output
-                .as_ref()
-                .map_or_else(String::new, tool_input::pretty_value)
-        };
-        let status = self.status;
-        let title = match status {
-            ToolCallStatus::Pending => "Queued",
-            ToolCallStatus::InProgress => "Running",
-            ToolCallStatus::Failed if self.exit_code.is_none() => "Failed",
-            _ => "Ran",
-        };
-        let subject = match self.exit_code {
-            Some(code) if code != 0 => format!("{summary}  (exit {code})"),
-            _ => summary,
-        };
+        if let Some(timeout) = input.get("timeout").filter(|value| !value.is_null()) {
+            arguments.push_str(&format!(" · timeout {timeout}s"));
+        }
+        let (_, output) = self.result(true);
         ToolDisplay {
-            title: title.into(),
-            subject,
-            status,
-            detail: arguments,
-            detail_blocks: Vec::new(),
-            output,
-            preview_output: true,
+            name: "Bash".into(),
+            arguments,
+            status: self.status,
             shell: true,
+            edit: false,
+            input: Vec::new(),
+            changes: Vec::new(),
+            output,
+            summary: self
+                .exit_code
+                .filter(|code| *code != 0)
+                .map(|code| format!("exit {code}")),
+            preview_lines: tool_input::PREVIEW_LINES,
             subagent_session_id: None,
         }
     }
@@ -766,7 +722,11 @@ impl ToolState {
         }
     }
 
-    fn detail(&self, arguments: Vec<DetailBlock>) -> (Vec<DetailBlock>, String) {
+    /// The diffs and the output text the agent reported for this call.
+    ///
+    /// A shell call that sent content keeps to it, because its raw output still carries
+    /// the supervisor's trailer.
+    fn result(&self, shell: bool) -> (Vec<DetailBlock>, String) {
         let mut changes = Vec::new();
         let mut output = Vec::new();
         for content in &self.content {
@@ -777,10 +737,8 @@ impl ToolState {
                     }
                 }
                 ToolCallContent::Diff(diff) => {
-                    let path = diff.path.display().to_string();
-                    changes.push(DetailBlock::Subheading(path.clone()));
                     changes.push(DetailBlock::FileDiff {
-                        path,
+                        path: diff.path.display().to_string(),
                         old: diff.old_text.clone(),
                         new: diff.new_text.clone(),
                     });
@@ -792,20 +750,17 @@ impl ToolState {
             }
         }
         if output.is_empty()
+            && !(shell && self.has_content)
             && let Some(raw) = self.raw_output.as_ref().filter(|v| !v.is_null())
         {
-            output.push(tool_input::pretty_value(raw).into());
+            let text = if self.tool_name() == "run_code" {
+                tool_input::script_output(raw)
+            } else {
+                tool_input::pretty_value(raw)
+            };
+            output.push(text.into());
         }
-        let mut blocks = Vec::new();
-        if !arguments.is_empty() {
-            blocks.push(DetailBlock::Heading("Arguments".into()));
-            blocks.extend(arguments);
-        }
-        if !changes.is_empty() {
-            blocks.push(DetailBlock::Heading("Changes".into()));
-            blocks.extend(changes);
-        }
-        (blocks, output.join("\n"))
+        (changes, output.join("\n"))
     }
 }
 

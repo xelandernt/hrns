@@ -276,13 +276,15 @@ impl Transcript {
                     if entry.role == Role::Thought && entry.text.trim().is_empty() {
                         return None;
                     }
-                    if entry.text.to_lowercase().contains(&query) {
+                    if entry.header().to_lowercase().contains(&query) {
                         Some((index, true))
-                    } else if entry
-                        .detail
-                        .as_deref()
-                        .is_some_and(|detail| detail.to_lowercase().contains(&query))
+                    } else if entry.text.to_lowercase().contains(&query)
+                        || entry
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.to_lowercase().contains(&query))
                     {
+                        // Only the full header or the details hold the match.
                         Some((index, false))
                     } else {
                         None
@@ -309,25 +311,30 @@ impl Transcript {
         }
         let entry = &self.entries[index];
         let label = entry.heading_rows();
-        let row = if in_text {
-            entry
-                .rows
-                .iter()
-                .position(|range| entry.text[range.clone()].to_lowercase().contains(&query))
-                .map_or(0, |row| row + label)
-        } else {
-            entry
+        let matches =
+            |text: Option<&str>| text.is_some_and(|text| text.to_lowercase().contains(&query));
+        let header = entry.header();
+        let header_row = entry
+            .rows
+            .iter()
+            .position(|range| matches(header.get(range.clone())));
+        let row = match header_row {
+            Some(row) => row + label,
+            None if in_text => 0,
+            None => entry
                 .detail_rows
                 .iter()
                 .position(|range| {
-                    entry
-                        .detail
-                        .as_deref()
-                        .is_some_and(|detail| detail[range.clone()].to_lowercase().contains(&query))
+                    matches(
+                        entry
+                            .detail
+                            .as_deref()
+                            .and_then(|detail| detail.get(range.clone())),
+                    )
                 })
                 .map_or(0, |row| {
                     row + label + entry.rows.len() + entry.approval_rows()
-                })
+                }),
         };
         self.top = index
             .checked_sub(1)
@@ -508,53 +515,29 @@ impl Transcript {
                     Role::Command(_) => 2,
                     _ => 0,
                 };
-                entry.rows = wrap(&entry.text, width.saturating_sub(indent).max(1));
+                let width = width.saturating_sub(indent).max(1);
+                entry.rows = if entry.role == Role::Tool {
+                    wrap_words(entry.header(), width)
+                } else {
+                    wrap(entry.header(), width)
+                };
                 entry.code_rows.clear();
             }
-            entry.detail_lines.clear();
-            entry.detail_rows = if entry.expanded {
-                if entry.role == Role::Tool && !entry.shell && !entry.detail_blocks.is_empty() {
-                    let styled = highlight::diff::render_detail_blocks(
-                        &entry.detail_blocks,
-                        width.saturating_sub(2).max(1),
-                        &palette,
-                        Some("│ "),
-                    );
-                    let mut ranges = Vec::with_capacity(styled.len());
-                    entry.detail_lines.reserve(styled.len());
-                    for (source, line) in styled {
-                        ranges.push(source);
-                        entry.detail_lines.push(line);
-                    }
-                    ranges
-                } else {
-                    let indent = if entry.shell { 4 } else { 2 };
-                    entry.detail.as_deref().map_or_else(Vec::new, |detail| {
-                        wrap(detail, width.saturating_sub(indent).max(1))
-                    })
-                }
-            } else if let Some(start) = entry.preview_start
-                && let Some(detail) = entry.detail.as_deref()
-            {
-                let mut rows = wrap_up_to(&detail[start..], width.saturating_sub(4).max(1), 2);
-                for range in &mut rows {
-                    range.start += start;
-                    range.end += start;
-                }
-                rows
+            if entry.role == Role::Tool {
+                (entry.detail_rows, entry.detail_lines) = entry.tool_body(width, &palette);
             } else {
-                Vec::new()
-            };
+                entry.detail_lines.clear();
+                entry.detail_rows = match entry.detail.as_deref() {
+                    Some(detail) if entry.expanded => wrap(detail, width.saturating_sub(2).max(1)),
+                    _ => Vec::new(),
+                };
+            }
             let extra = if self.headless {
                 0
             } else {
                 1 + entry.heading_rows()
             };
-            end += entry.rows.len()
-                + entry.detail_rows.len()
-                + entry.approval_rows()
-                + usize::from(entry.has_more_output())
-                + extra;
+            end += entry.rows.len() + entry.detail_rows.len() + entry.approval_rows() + extra;
             entry.end = end;
         }
         self.measured = self.entries.len();
@@ -784,6 +767,47 @@ fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
 
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<Range<usize>> {
     wrap_up_to(text, width, usize::MAX)
+}
+
+/// Wrap like [`wrap`], but end a row after its last space when it has one, so a tool
+/// header breaks between arguments instead of inside one.
+pub(crate) fn wrap_words(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut line_start = 0;
+    let mut columns = 0;
+    // Byte offset just past the row's last space, and the columns up to there.
+    let mut last_space: Option<(usize, usize)> = None;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if grapheme == "\n" {
+            rows.push(line_start..index);
+            line_start = index + 1;
+            columns = 0;
+            last_space = None;
+            continue;
+        }
+        let next = grapheme.width();
+        if columns != 0 && columns + next > width {
+            if let Some((after, used)) = last_space.take() {
+                rows.push(line_start..after);
+                line_start = after;
+                columns -= used;
+            }
+            // The row has no space, or what follows its last space still does not fit.
+            if columns != 0 && columns + next > width {
+                rows.push(line_start..index);
+                line_start = index;
+                columns = 0;
+            }
+        }
+        columns += next;
+        if grapheme == " " {
+            last_space = Some((index + 1, columns));
+        }
+    }
+    if line_start < text.len() {
+        rows.push(line_start..text.len());
+    }
+    rows
 }
 
 pub(crate) fn wrap_up_to(text: &str, width: usize, limit: usize) -> Vec<Range<usize>> {

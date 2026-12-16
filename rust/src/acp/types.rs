@@ -19,7 +19,7 @@ use crate::mcp_types::{ConsentDecision, Health};
 use crate::skills::Skill;
 use crate::subagents::SubAgent;
 
-use super::tools::ToolDisplay;
+use super::tool_view::ToolDisplay;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonRpcNotification)]
 #[notification(method = "_hrns/session/state")]
@@ -199,7 +199,6 @@ pub struct PermissionRequest {
     pub tool_call_id: String,
     pub title: String,
     pub kind: Option<ToolKind>,
-    pub detail: String,
     pub detail_blocks: Vec<DetailBlock>,
     pub shell: bool,
     pub script: Option<ApprovalScript>,

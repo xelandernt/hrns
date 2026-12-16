@@ -438,7 +438,7 @@ impl App {
                 self.activity.push_back(format!(
                     "{} · {}",
                     crate::acp::status_label(display.status),
-                    display.title
+                    display.name
                 ));
                 self.trim_activity();
                 if let Some(child_id) = display.subagent_session_id.clone() {

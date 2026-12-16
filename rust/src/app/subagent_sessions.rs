@@ -355,13 +355,9 @@ impl SubagentSessions {
             }
             SubagentStreamEvent::Tool { id, display } => {
                 child.streamed.clear();
-                let label = if display.subject.is_empty() {
-                    display.title.clone()
-                } else {
-                    format!("{} {}", display.title, display.subject)
-                };
+                let label = display.label();
                 if let Some(diff) = display
-                    .detail_blocks
+                    .changes
                     .iter()
                     .rev()
                     .find(|block| matches!(block, DetailBlock::FileDiff { .. }))
@@ -421,25 +417,27 @@ impl App {
             SubagentPhase::Idle => ToolCallStatus::Completed,
             SubagentPhase::Cancelled | SubagentPhase::Failed(_) => ToolCallStatus::Failed,
         };
-        let (detail_blocks, output) = child.summary_detail();
-        let mut subject = child.title.clone();
+        let (input, output) = child.summary_detail();
+        let mut arguments = child.title.clone();
         if let Some(model) = child.model.as_deref().filter(|value| !value.is_empty()) {
-            subject.push_str(&format!(" · {model}"));
+            arguments.push_str(&format!(" · {model}"));
         }
         let step_count = child.steps.len();
         if step_count > 0 {
             let noun = if step_count == 1 { "step" } else { "steps" };
-            subject.push_str(&format!(" · {step_count} {noun}"));
+            arguments.push_str(&format!(" · {step_count} {noun}"));
         }
         let display = crate::acp::ToolDisplay {
-            title: "Subagent".into(),
-            subject,
+            name: "Agent".into(),
+            arguments,
             status,
-            detail: String::new(),
-            detail_blocks,
-            output,
-            preview_output: true,
             shell: false,
+            edit: false,
+            input,
+            changes: Vec::new(),
+            output,
+            summary: None,
+            preview_lines: crate::tool_input::PREVIEW_LINES,
             subagent_session_id: Some(child_id.to_owned()),
         };
         self.transcript

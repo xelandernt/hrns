@@ -168,7 +168,7 @@ The composer offers four live completion triggers:
 - `/copy` — copy the latest completed reply. In `/btw`, press `c` to copy the side answer. If hrns says “Sent to terminal”, try pasting to confirm the copy.
 - `/export [path]` — export the transcript as Markdown
 - `/permissions [ask|reads|all]` — change tool approval mode for this session
-- `/code-mode [on|off|always-on|always-off]` — open the Code Mode picker, change it for the current session (`on`/`off`), or also save the default in `config.toml` for future sessions (`always-on`/`always-off`). The status bar shows **Code Mode on** or **Code Mode off**. Expand **Run Python** to view the script.
+- `/code-mode [on|off|always-on|always-off]` — open the Code Mode picker, change it for the current session (`on`/`off`), or also save the default in `config.toml` for future sessions (`always-on`/`always-off`). The status bar shows **Code Mode on** or **Code Mode off**. Expand **Python** to view the script.
 - `/yolo` — shortcut for `/permissions all` plus `/details off` for the current session
 - `/theme` — switch between dark and light themes
 - `/sidebar` — toggle the status sidebar (++ctrl+b++)

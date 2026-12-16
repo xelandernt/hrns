@@ -7,8 +7,12 @@ use ratatui::text::{Line, Span};
 
 use crate::acp::CompactionPhase;
 use crate::highlight::IncrementalCodeHighlighter;
-use crate::highlight::diff::DetailBlock;
+use crate::highlight::diff::{DetailBlock, render_detail_blocks};
 use crate::theme::Palette;
+use crate::tool_input::count_label;
+
+/// Columns a tool's result is indented by, so it lines up under the `⎿` corner.
+const TOOL_BODY_INDENT: usize = 6;
 
 #[derive(PartialEq)]
 pub enum Role {
@@ -135,6 +139,19 @@ fn format_compact_count(value: u64) -> String {
     }
 }
 
+/// What a tool entry shows besides its full header and its expanded details.
+pub(super) struct ToolMeta {
+    /// One-line form of a header that is long or spans lines; shown while collapsed.
+    pub(super) short: Option<String>,
+    /// The few result lines a collapsed tool shows.
+    pub(super) preview: Vec<DetailBlock>,
+    /// Result line the output does not carry itself, such as an exit code.
+    pub(super) summary: Option<String>,
+    /// Lines the result holds, and how many of them `preview` shows.
+    pub(super) total_lines: usize,
+    pub(super) preview_lines: usize,
+}
+
 pub(super) struct Entry {
     pub(super) role: Role,
     pub(super) text: String,
@@ -147,7 +164,7 @@ pub(super) struct Entry {
     pub(super) detail_blocks: Vec<DetailBlock>,
     pub(super) detail_rows: Vec<Range<usize>>,
     pub(super) detail_lines: Vec<Line<'static>>,
-    pub(super) preview_start: Option<usize>,
+    pub(super) tool: Option<ToolMeta>,
     pub(super) shell: bool,
     pub(super) id: Option<String>,
     pub(super) expanded: bool,
@@ -170,21 +187,80 @@ impl Entry {
         }
     }
 
-    pub(super) fn has_more_output(&self) -> bool {
-        !self.expanded
-            && self.detail_rows.last().is_some_and(|row| {
-                self.detail
-                    .as_ref()
-                    .is_some_and(|detail| row.end < detail.len())
-            })
+    /// The header text as it is currently laid out.
+    pub(super) fn header(&self) -> &str {
+        match self.tool.as_ref().and_then(|tool| tool.short.as_deref()) {
+            Some(short) if !self.expanded => short,
+            _ => &self.text,
+        }
     }
 
     pub(super) fn has_detail(&self) -> bool {
         self.approval.is_some()
+            || self.tool.as_ref().is_some_and(|tool| tool.short.is_some())
             || self
                 .detail
                 .as_ref()
                 .is_some_and(|detail| !detail.is_empty())
+    }
+
+    /// Lay out the rows under a tool header: a few result lines and a counter while
+    /// collapsed, everything once expanded.
+    pub(super) fn tool_body(
+        &self,
+        width: usize,
+        palette: &Palette,
+    ) -> (Vec<Range<usize>>, Vec<Line<'static>>) {
+        let mut ranges = Vec::new();
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let Some(tool) = &self.tool else {
+            return (ranges, lines);
+        };
+        let width = width.saturating_sub(TOOL_BODY_INDENT).max(1);
+        let muted = Style::default().fg(palette.muted);
+        if let Some(summary) = tool.summary.as_deref() {
+            for range in super::wrap(summary, width) {
+                ranges.push(0..0);
+                lines.push(Line::styled(summary[range].to_owned(), muted));
+            }
+        }
+        if self.expanded {
+            for row in render_detail_blocks(&self.detail_blocks, width, palette) {
+                ranges.push(row.source);
+                lines.push(row.line);
+            }
+        } else {
+            // Each previewed line keeps to one row; a cut line ends in an ellipsis.
+            let preview_width = width.saturating_sub(1).max(1);
+            for row in render_detail_blocks(&tool.preview, preview_width, palette) {
+                if row.continuation {
+                    if let Some(last) = lines.last_mut()
+                        && last.spans.last().is_none_or(|span| span.content != "…")
+                    {
+                        last.push_span(Span::styled("…", muted));
+                    }
+                    continue;
+                }
+                ranges.push(0..0);
+                lines.push(row.line);
+            }
+            let hidden = tool.total_lines.saturating_sub(tool.preview_lines);
+            if hidden > 0 {
+                let counter = if lines.is_empty() {
+                    count_label(tool.total_lines, "line", "lines")
+                } else {
+                    format!("… +{}", count_label(hidden, "line", "lines"))
+                };
+                ranges.push(0..0);
+                lines.push(Line::styled(counter, muted));
+            }
+        }
+        for (index, line) in lines.iter_mut().enumerate() {
+            let prefix = if index == 0 { "    ⎿ " } else { "      " };
+            let style = Style::default().fg(palette.border).bg(palette.background);
+            line.spans.insert(0, Span::styled(prefix, style));
+        }
+        (ranges, lines)
     }
 
     pub(super) fn heading_rows(&self) -> usize {
@@ -230,7 +306,7 @@ impl Entry {
             );
         }
         if let Some(range) = self.rows.get(row) {
-            let text = &self.text[range.clone()];
+            let text = &self.header()[range.clone()];
             if let Some(color) = self.role.notice_color(palette) {
                 let title_end = self
                     .notice_title
@@ -305,30 +381,23 @@ impl Entry {
                     spans.extend([diamond, " ".into()]);
                 }
                 spans.extend([disclosure.fg(palette.muted), " ".into()]);
-                if row == 0 {
-                    let (verb, subject) = text.split_once(' ').unwrap_or((text, ""));
-                    let verb = if self.shell && self.approval == Some(ManualApproval::Pending) {
-                        "Run"
-                    } else {
-                        verb
-                    };
-                    spans.push(verb.fg(palette.foreground).bold());
-                    if !subject.is_empty() {
-                        spans.push(" ".into());
-                        let color = if self.shell {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        };
-                        spans.push(subject.fg(color));
-                    }
+                let arguments = if self.shell {
+                    palette.accent
                 } else {
-                    let color = if self.shell {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    };
-                    spans.push(text.fg(color));
+                    palette.muted
+                };
+                // The first row opens with the tool name; the rest is its arguments.
+                let name_end = if row == 0 {
+                    text.find('(').unwrap_or(text.len())
+                } else {
+                    0
+                };
+                let (name, rest) = text.split_at(name_end);
+                if !name.is_empty() {
+                    spans.push(name.fg(palette.foreground).bold());
+                }
+                if !rest.is_empty() {
+                    spans.push(rest.fg(arguments));
                 }
                 return Line::from(spans);
             }
@@ -398,9 +467,6 @@ impl Entry {
             return Line::from(vec!["    ".into(), label.fg(color)]);
         }
         let detail_row = body_row - self.approval_rows();
-        if detail_row == self.detail_rows.len() && self.has_more_output() {
-            return Line::from("    … more output").fg(palette.muted);
-        }
         if let Some(line) = self.detail_lines.get(detail_row) {
             return Line::from(
                 line.spans
@@ -444,11 +510,6 @@ impl Entry {
                 spans.extend(styled);
                 return Line::from(spans).bg(palette.surface);
             }
-            if self.shell || !self.expanded {
-                let prefix = if detail_row == 0 { "  ↳ " } else { "    " };
-                return Line::from(vec![prefix.fg(palette.border), text.fg(palette.muted)]);
-            }
-            return Line::from(vec!["│ ".fg(palette.border), text.fg(palette.muted)]);
         }
         Line::default()
     }

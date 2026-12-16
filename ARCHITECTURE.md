@@ -346,9 +346,15 @@ attach `_meta["hrns/shell/exit_code"]`; the Rust TUI matches built-in renderers 
 `name` (falling back to `title` for third-party ACP agents) and relies on the server's
 status and metadata rather than parsing raw output text. Click a tool
 header to expand or collapse its output. `Ctrl-O` toggles details in bulk for
-the current transcript. New tool calls start collapsed. Shell, read, list,
-search, and failed calls show up to two output rows and an indicator when
-more is available. Expanding shows all details received from the agent.
+the current transcript. New tool calls start collapsed. A collapsed call shows
+a short result under its header and an exact `… +N lines` counter for the rest.
+Read, list and search calls show only the line count, shell and other calls
+show up to two output lines, and edits show their addition and removal counts
+with up to four changed lines. A failed call shows the first two lines of its
+error. A one-line result is shown in place of a count. Expanding shows the
+whole result. A finished edit shows its diff and leaves out the text the tool
+printed, which stays visible when the edit fails. Any other tool that reports a
+diff keeps its text.
 The transcript tracks
 the visible entry and byte offset through streaming, resize and expansion.
 The wheel scrolls by rows, Page Up and Page Down move by the viewport height,
@@ -721,13 +727,27 @@ model or the selected provider ID while its model is unavailable or switching.
 The status bar also shows the session's reasoning effort and the client's
 current approval mode.
 
-Tool entries use ACP kind, location and arguments to summarize each operation.
-The built-in tools show the primary input in their collapsed headers and
-render arguments as labeled fields, file previews, or lists on expansion.
-Approval prompts use the same input formatting. Ctrl+O reveals formatted
-arguments, results, diffs, and terminal references. Shell entries show the command and expose
-multiline output on expansion. The shell's exit record supplies the failure
-status when available. Reasoning headers are always visible. Click a header to
+Tool entries follow Claude Code's layout. The header writes the whole call as
+`Name(arguments)`, and the result hangs under a `⎿` corner, without section
+headings or a gutter. Built-in tools have short names (`Read`, `Search`,
+`Bash`, `Edit`, `Write`, `Python`, `Agent`, `Plan`) and write their arguments
+compactly, such as `Search("ToolState" in rust/src · glob *.rs)`. Any other
+tool keeps its own name and lists its input as `key: value` pairs. An agent
+that sends no tool name is shown by its title, with its input listed on
+expansion. Arguments are never repeated below the header. A header that is
+long or spans lines is cut to one line while collapsed and shown in full,
+wrapped between arguments, on expansion. Argument content that does not fit a
+header, such as a `run_code` script, a plan's steps or a question list, appears
+above the result on expansion. JSON output is syntax-highlighted. It is put on
+one line when short and pretty-printed when long, where a long value previews
+as the start of its one-line form. Output that reformatting would alter beyond
+whitespace, such as an integer too large to keep exactly, is shown as the tool
+wrote it. A `run_code` result shows what the script printed, followed by the
+value it returned, without Code Mode's `output` and `result` wrapper. The
+approval prompt uses the same layout and always shows the full call with its
+complete diff or script. The shell's exit record supplies the failure status
+when available, and a non-zero exit code leads the result.
+Reasoning headers are always visible. Click a header to
 expand or collapse its text. `/thoughts` controls whether new reasoning streams
 expanded; switching it off collapses existing reasoning blocks. The transcript
 uses titled panels for command output such as `/help` and `/settings`.

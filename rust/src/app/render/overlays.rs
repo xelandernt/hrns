@@ -14,7 +14,7 @@ use super::super::{
 use crate::elicitation::{ElicitationState, FieldKind, FormState, UrlState};
 use crate::highlight;
 use crate::theme::Palette;
-use crate::transcript::wrap;
+use crate::transcript::{wrap, wrap_words};
 
 pub(crate) fn draw_modal_frame(
     frame: &mut Frame,
@@ -98,7 +98,7 @@ pub(in crate::app) fn approval_preview_lines(
     palette: &Palette,
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
-    let mut details: Vec<Line<'static>> = wrap(&request.title, width)
+    let mut details: Vec<Line<'static>> = wrap_words(&request.title, width)
         .into_iter()
         .map(|range| {
             Line::from(request.title[range].to_owned())
@@ -106,25 +106,11 @@ pub(in crate::app) fn approval_preview_lines(
                 .bold()
         })
         .collect();
-    if request.shell {
-        details.extend(
-            wrap(&request.detail, width)
-                .into_iter()
-                .map(|range| Line::from(request.detail[range].to_owned()).fg(palette.muted)),
-        );
-    } else if !request.detail_blocks.is_empty() {
-        details.extend(
-            highlight::diff::render_detail_blocks(&request.detail_blocks, width, palette, None)
-                .into_iter()
-                .map(|(_, line)| line),
-        );
-    } else if !request.detail.is_empty() {
-        details.extend(
-            wrap(&request.detail, width)
-                .into_iter()
-                .map(|range| Line::from(request.detail[range].to_owned()).fg(palette.muted)),
-        );
-    }
+    details.extend(
+        highlight::diff::render_detail_blocks(&request.detail_blocks, width, palette)
+            .into_iter()
+            .map(|row| row.line),
+    );
     details
 }
 

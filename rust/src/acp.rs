@@ -4,6 +4,7 @@ mod btw;
 pub(crate) mod key_login;
 mod messages;
 mod rpc;
+mod tool_view;
 mod tools;
 mod types;
 
@@ -46,7 +47,8 @@ use crate::elicitation::{self, ElicitationReply};
 use crate::mcp_types::{AcpMcpRequest, AcpMcpResponse};
 
 pub use rpc::request_error;
-pub use tools::{ToolDisplay, status_label};
+pub use tool_view::{ToolDisplay, ToolView, short_header};
+pub use tools::status_label;
 pub use types::{
     Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, ApprovalScript,
     AuthChoice, Browse, BrowseInfo, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget,

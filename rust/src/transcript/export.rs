@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use agent_client_protocol::v1::schema::ToolCallStatus;
+
 use crate::highlight::diff::{DetailBlock, DiffEntry, unified_diff_rows};
 
 use super::Transcript;
@@ -73,11 +75,24 @@ fn push_section(out: &mut String, heading: &str, body: &str) {
 
 fn push_tool_section(out: &mut String, entry: &Entry) {
     push_blank_line(out);
-    let heading = single_line(&entry.text);
+    let mut heading = single_line(&entry.text);
+    // The transcript shows an unfinished or failed call by its marker; the export says so.
+    if let Some(status) = entry
+        .tool_status
+        .filter(|status| *status != ToolCallStatus::Completed)
+    {
+        if !heading.is_empty() {
+            heading.push_str(" · ");
+        }
+        heading.push_str(crate::acp::status_label(status));
+    }
     if heading.is_empty() {
         out.push_str("### Tool\n");
     } else {
         let _ = writeln!(out, "### Tool: {heading}");
+    }
+    if let Some(summary) = entry.tool.as_ref().and_then(|tool| tool.summary.as_deref()) {
+        let _ = write!(out, "\n{summary}\n");
     }
 
     if !entry.detail_blocks.is_empty() {
@@ -120,6 +135,13 @@ fn push_detail_block(out: &mut String, block: &DetailBlock) {
                 push_fenced(out, "", text);
             }
         }
+        DetailBlock::Json(text) => {
+            let text = text.trim_end();
+            if !text.is_empty() {
+                out.push('\n');
+                push_fenced(out, "json", text);
+            }
+        }
         DetailBlock::FileContent { path, content } => {
             let content = content.trim_end();
             if !content.is_empty() {
@@ -127,8 +149,17 @@ fn push_detail_block(out: &mut String, block: &DetailBlock) {
                 push_fenced(out, fence_lang(path), content);
             }
         }
-        DetailBlock::FileDiff { path: _, old, new } => {
-            let rows = unified_diff_rows(old.as_deref(), new);
+        DetailBlock::Gap => {}
+        DetailBlock::FileDiff { .. } | DetailBlock::DiffRows { .. } => {
+            let computed;
+            let rows = match block {
+                DetailBlock::FileDiff { old, new, .. } => {
+                    computed = unified_diff_rows(old.as_deref(), new);
+                    computed.as_slice()
+                }
+                DetailBlock::DiffRows { rows, .. } => rows.as_slice(),
+                _ => return,
+            };
             if rows.is_empty() {
                 return;
             }

@@ -12,11 +12,13 @@ pub(crate) use self::actions::ACTION_FRAME_MILLIS;
 use self::actions::ActionBlocks;
 use crate::acp::{
     CompactionEvent, CompactionPhase, NoticeEvent, NoticeLevel, PermissionRequest, ToolDisplay,
+    ToolView,
 };
-use entry::{CompactionMeta, Entry};
+use crate::highlight::diff::plain_text_for_blocks;
+use entry::{CompactionMeta, Entry, ToolMeta};
 pub use entry::{ManualApproval, Role};
 pub(crate) use entry::{inline as inline_markdown, markdown_heading};
-pub(crate) use layout::{wrap, wrap_up_to};
+pub(crate) use layout::{wrap, wrap_up_to, wrap_words};
 
 #[derive(Default)]
 pub struct Transcript {
@@ -99,7 +101,7 @@ impl Transcript {
             detail_blocks: Vec::new(),
             detail_rows: Vec::new(),
             detail_lines: Vec::new(),
-            preview_start: None,
+            tool: None,
             shell: false,
             id,
             expanded,
@@ -114,50 +116,44 @@ impl Transcript {
         });
     }
 
-    pub fn tool(&mut self, id: String, mut display: ToolDisplay, live: bool) {
-        let preview_start = display.prepare_detail().filter(|_| {
-            display.preview_output
-                && matches!(
-                    display.status,
-                    ToolCallStatus::InProgress | ToolCallStatus::Completed | ToolCallStatus::Failed
-                )
-        });
-        let ToolDisplay {
-            title,
-            subject,
+    pub fn tool(&mut self, id: String, display: ToolDisplay, live: bool) {
+        self.tool_view(id, display.into_view(), live);
+    }
+
+    fn tool_view(&mut self, id: String, view: ToolView, live: bool) {
+        let ToolView {
+            header,
             status,
-            detail,
-            detail_blocks,
             shell,
-            ..
-        } = display;
+            blocks,
+            preview,
+            summary,
+            total_lines,
+            preview_lines,
+        } = view;
         self.output_pending |= !self.following;
-        let mut text = if subject.is_empty() {
-            title
-        } else {
-            format!("{title} {subject}")
+        let text = sanitize_summary(header);
+        let detail = plain_text_for_blocks(&blocks);
+        let mut tool = ToolMeta {
+            short: crate::acp::short_header(&text),
+            preview,
+            summary,
+            total_lines,
+            preview_lines,
         };
-        if shell {
-            text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
-            text = text.replace('\t', "    ");
-        } else {
-            text.retain(|ch| !ch.is_control() || ch.is_whitespace());
-            text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        }
-        if !shell && status != ToolCallStatus::Completed {
-            text.push_str("  ·  ");
-            text.push_str(crate::acp::status_label(status));
-        }
         if let Some(index) = self.tool_index(&id) {
             let entry = &mut self.entries[index];
-            if entry.approval != Some(ManualApproval::Rejected) {
+            if entry.approval == Some(ManualApproval::Rejected) {
+                // A rejected call keeps the header it was rejected under.
+                tool.short = entry.tool.take().and_then(|tool| tool.short);
+            } else {
                 entry.text = text;
             }
+            entry.tool = Some(tool);
             entry.tool_status = Some(status);
             entry.shell = shell;
             entry.detail = Some(detail);
-            entry.detail_blocks = detail_blocks;
-            entry.preview_start = preview_start;
+            entry.detail_blocks = blocks;
             self.measured = self.measured.min(index);
             return;
         }
@@ -171,10 +167,10 @@ impl Transcript {
             code_cache: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail: Some(detail),
-            detail_blocks,
+            detail_blocks: blocks,
             detail_rows: Vec::new(),
             detail_lines: Vec::new(),
-            preview_start,
+            tool: Some(tool),
             shell,
             id: Some(id),
             expanded: false,
@@ -265,7 +261,7 @@ impl Transcript {
             detail_blocks: Vec::new(),
             detail_rows: Vec::new(),
             detail_lines: Vec::new(),
-            preview_start: None,
+            tool: None,
             shell: false,
             id: Some(id),
             expanded: false,
@@ -322,18 +318,17 @@ impl Transcript {
 
     pub fn show_pending_approval(&mut self, request: &PermissionRequest) {
         let index = self.tool_index(&request.tool_call_id).unwrap_or_else(|| {
-            self.tool(
+            self.tool_view(
                 request.tool_call_id.clone(),
-                ToolDisplay {
-                    title: request.title.clone(),
-                    subject: String::new(),
+                ToolView {
+                    header: request.title.clone(),
                     status: ToolCallStatus::Pending,
-                    detail: request.detail.clone(),
-                    detail_blocks: request.detail_blocks.clone(),
-                    output: String::new(),
-                    preview_output: false,
                     shell: request.shell,
-                    subagent_session_id: None,
+                    blocks: request.detail_blocks.clone(),
+                    preview: Vec::new(),
+                    summary: None,
+                    total_lines: 0,
+                    preview_lines: 0,
                 },
                 true,
             );
@@ -354,7 +349,11 @@ impl Transcript {
         }
         entry.approval = decision;
         if decision == Some(ManualApproval::Rejected) {
-            entry.text = title.to_owned();
+            entry.text = sanitize_summary(title.to_owned());
+            let short = crate::acp::short_header(&entry.text);
+            if let Some(tool) = &mut entry.tool {
+                tool.short = short;
+            }
         }
         self.output_pending |= !self.following;
         self.measured = self.measured.min(index);
@@ -427,7 +426,7 @@ impl Transcript {
                             + if entry.expanded {
                                 0
                             } else {
-                                entry.detail_rows.len() + usize::from(entry.has_more_output())
+                                entry.detail_rows.len()
                             }
             }
             Role::Thought => row == start,
