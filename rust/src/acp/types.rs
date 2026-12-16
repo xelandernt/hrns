@@ -248,6 +248,7 @@ pub enum SubagentStreamEvent {
     Chunk(String),
     Thought(String),
     SessionMessage { incoming: bool, text: String },
+    SessionMessageChunk(String),
     Notice(NoticeEvent),
 }
 
