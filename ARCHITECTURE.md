@@ -358,7 +358,9 @@ diff keeps its text.
 The transcript tracks
 the visible entry and byte offset through streaming, resize and expansion.
 The wheel scrolls by rows, Page Up and Page Down move by the viewport height,
-and scrolling down to the latest output resumes follow mode. A one-column
+and follow mode is derived from position: any move that leaves the viewport at
+the latest output resumes it, and a scroll, expansion or search that does not
+move the viewport away from the tail never leaves it. A one-column
 scrollbar sits in the composer's right-border column when rows overflow; its
 thumb shows the visible share, lights up under the pointer, and a press or drag
 on it moves the viewport, as OpenCode's scrollbar does. While the reader is
@@ -372,10 +374,12 @@ and a single-row status bar. Prompt and reply text share the composer's typing
 column, including wrapped lines. The `User` and `Agent` labels share that
 column. User prompts use the theme's surface background, and tool calls and
 reasoning are indented within the transcript.
-`Alt+Up` and `Alt+Down` select earlier and later user prompts without
-moving the composer cursor. Incoming output stays below the selected prompt
-or scrolled viewport and shows a footer notice until the reader returns to the
-bottom or presses `Ctrl+End`.
+`/previous` and `/next` select earlier and later user prompts; no key chord is
+bound to them, because terminals such as PyCharm's do not deliver `Alt`+arrow.
+A selected prompt keeps the `↓ Back to bottom` label up even when the transcript
+fits, as the way out of the selection. Incoming output stays below the selected
+prompt or scrolled viewport and shows a footer notice until the reader returns
+to the bottom or presses `Ctrl+End`.
 
 Composer completion reads the draft. A slash in the first character starts a
 command. Recognized names use the theme accent (or the agent-command color).
@@ -1036,8 +1040,11 @@ for every principal; ownership, roles, and database queries belong to the applic
 
 A store `PermissionError` returns Harness ACP error -32003 or HTTP 403. Returning
 `None` from `load` hides a session as unavailable (ACP invalid parameters / HTTP 404).
-Failed HTTP authentication returns 401; failed WebSocket authentication closes with
-1008 before ACP starts. Denial responses omit exception details. Permissions are checked
+Failed HTTP authentication returns 401. The ACP WebSocket refuses an upgrade with an
+HTTP status rather than a pre-accept close, because ASGI servers report every such close
+as 403 and clients could not tell the causes apart: 401 for failed authentication, 404
+for an unknown agent id, and 503 when the server is not running or the local daemon is
+shutting down. Denial responses omit exception details. Permissions are checked
 when each operation is accepted; accepted prompts and open observation streams continue
 if permissions later change. Unsupported operations stay unsupported, and provider
 routing retains registration scope. See `docs/runtime/auth-and-stores.md` for the public contract.

@@ -713,11 +713,7 @@ fn translate(event: &KeyboardEvent) -> Option<Key> {
         return None;
     }
     if event.alt_key() {
-        return match key.as_str() {
-            "ArrowUp" => Some(Key::PreviousPrompt),
-            "ArrowDown" => Some(Key::NextPrompt),
-            _ => None,
-        };
+        return None;
     }
     if event.ctrl_key() {
         return match key.as_str() {

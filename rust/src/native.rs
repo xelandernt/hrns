@@ -1163,8 +1163,6 @@ fn translate(key: KeyEvent) -> Option<Key> {
         KeyCode::Home => Some(Key::Home),
         KeyCode::End if key.modifiers == KeyModifiers::CONTROL => Some(Key::LatestOutput),
         KeyCode::End => Some(Key::End),
-        KeyCode::Up if key.modifiers == KeyModifiers::ALT => Some(Key::PreviousPrompt),
-        KeyCode::Down if key.modifiers == KeyModifiers::ALT => Some(Key::NextPrompt),
         KeyCode::Up if key.modifiers == KeyModifiers::SHIFT => Some(Key::TranscriptScrollUp),
         KeyCode::Down if key.modifiers == KeyModifiers::SHIFT => Some(Key::TranscriptScrollDown),
         KeyCode::Up => Some(Key::HistoryUp),

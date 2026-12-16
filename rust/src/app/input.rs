@@ -424,8 +424,6 @@ impl App {
             {
                 self.transcript.follow()
             }
-            Key::PreviousPrompt => self.transcript.jump_prompt(false),
-            Key::NextPrompt => self.transcript.jump_prompt(true),
             Key::LatestOutput => self.transcript.follow(),
             Key::ToggleTools => self.transcript.toggle_tools(),
             Key::ToggleSidebar => self.toggle_sidebar(),

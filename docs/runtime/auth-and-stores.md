@@ -12,7 +12,7 @@ memory.
 ```mermaid
 flowchart LR
     req["HTTP / WebSocket Request"] --> auth["authenticate(HTTPConnection)"]
-    auth -->|"None"| reject["WS 1008 / HTTP 401"]
+    auth -->|"None"| reject["HTTP 401"]
     auth -->|"Principal"| store["SessionStore.load(id, principal, operation)"]
     store -->|"PermissionError"| forbid["ACP -32003 / HTTP 403"]
     store -->|"None"| missing["ACP invalid_params / HTTP 404"]
@@ -52,7 +52,7 @@ async def authenticate(connection: HTTPConnection) -> Principal | None:
 auth_cb: Authenticator[Principal] = authenticate
 ```
 
-- **ACP WebSocket:** runs once on upgrade; returning `None` closes the socket with code `1008`.
+- **ACP WebSocket:** runs once on upgrade; returning `None` refuses the upgrade with HTTP `401`. An unknown agent id is refused with `404`, and a server that is not running with `503`.
 - **AG-UI HTTP / SSE:** runs on every HTTP request; returning `None` returns HTTP `401`.
 - **Omitting `authenticate`:** admits callers with `principal=None`; your store still receives
   `None` and decides whether anonymous access is allowed.
@@ -207,7 +207,7 @@ even when the session is already resident in memory:
 
 | Outcome | ACP WebSocket | AG-UI HTTP / SSE |
 | --- | --- | --- |
-| `authenticate` returns `None` | Close code `1008` | HTTP `401` |
+| `authenticate` returns `None` | Upgrade refused with HTTP `401` | HTTP `401` |
 | Store raises `PermissionError` | JSON-RPC `-32003` (`Not authorized`) | HTTP `403` |
 | Store `load` returns `None` | JSON-RPC `invalid_params` | HTTP `404` |
 | Authorized session is not resident | `session/load` restores from `StoredSession` | HTTP `404` |

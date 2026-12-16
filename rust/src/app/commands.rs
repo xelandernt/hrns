@@ -68,7 +68,7 @@ impl App {
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
-                    "Transcript  /details · /thoughts · /find <text> · /copy · /export [path] · /plan"
+                    "Transcript  /details · /thoughts · /find <text> · /previous · /next · /copy · /export [path] · /plan"
                         .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /code-mode · /yolo · /theme · /sidebar"
@@ -439,6 +439,14 @@ impl App {
                 } else {
                     self.command_status = Some("No conversation to export".into());
                 }
+            }
+            "/previous" => {
+                finish_draft(self);
+                self.transcript.jump_prompt(false);
+            }
+            "/next" => {
+                finish_draft(self);
+                self.transcript.jump_prompt(true);
             }
             text if text.starts_with("/find ") => {
                 finish_draft(self);

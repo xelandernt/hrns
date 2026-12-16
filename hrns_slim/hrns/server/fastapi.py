@@ -113,6 +113,15 @@ async def _pump_acp(
             task.result()
 
 
+async def _deny(websocket: WebSocket, status_code: int) -> None:
+    """Refuse the upgrade with an HTTP status, so clients can tell the causes apart."""
+    if "websocket.http.response" in websocket.scope.get("extensions", {}):
+        await websocket.send_denial_response(Response(status_code=status_code))
+    else:
+        # Without the denial extension the ASGI server can only answer 403.
+        await websocket.close(code=1008)
+
+
 async def _serve_acp(
     websocket: WebSocket,
     adapter: acp.Agent,
@@ -151,11 +160,14 @@ def mount_acp_routes(
     async def acp_endpoint(websocket: WebSocket, agent_id: str) -> None:
         principal = await authenticate(websocket) if authenticate is not None else None
         if authenticate is not None and principal is None:
-            await websocket.close(code=1008)
+            await _deny(websocket, 401)
+            return
+        if not server._running:
+            await _deny(websocket, 503)
             return
         entry = server._registrations.get(agent_id)
-        if entry is None or not server._running:
-            await websocket.close(code=1008)
+        if entry is None:
+            await _deny(websocket, 404)
             return
         adapter = entry.adapter(principal)
         login = api_key_login

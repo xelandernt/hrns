@@ -21,7 +21,7 @@ from ..local_server import (
     try_store_lock,
 )
 from .acp import AcpServer
-from .fastapi import _ACP_MESSAGE_LIMIT, _serve_acp
+from .fastapi import _ACP_MESSAGE_LIMIT, _deny, _serve_acp
 
 _IDLE_GRACE = 5.0
 
@@ -125,10 +125,10 @@ def _serve(
     async def connect(websocket: WebSocket) -> None:
         nonlocal clients, idle_since
         if not authorized(websocket.headers.get("authorization", "")):
-            await websocket.close(code=1008)
+            await _deny(websocket, 401)
             return
         if runner.should_exit:
-            await websocket.close(code=1012)
+            await _deny(websocket, 503)
             return
         clients += 1
         idle_since = None

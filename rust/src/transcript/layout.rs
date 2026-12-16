@@ -32,7 +32,7 @@ impl Transcript {
         self.selected_prompt = None;
         let end = self.total.saturating_sub(self.viewport_height);
         self.top = self.top.saturating_add_signed(rows as isize).min(end);
-        if rows > 0 && self.top == end {
+        if self.top == end {
             self.follow();
         } else {
             self.following = false;
@@ -382,6 +382,10 @@ impl Transcript {
             self.top = end;
         } else {
             self.top = self.top.min(end);
+            if self.top == end {
+                // Nothing holds the viewport away from the tail, so it follows again.
+                self.follow();
+            }
         }
 
         let mut row = self.top;

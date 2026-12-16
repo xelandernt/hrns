@@ -539,10 +539,10 @@ impl App {
             Key::Escape => {
                 self.child_sessions.close_view();
             }
-            Key::Tab | Key::NextPrompt => {
+            Key::Tab => {
                 self.child_sessions.cycle_view(true);
             }
-            Key::BackTab | Key::PreviousPrompt => {
+            Key::BackTab => {
                 self.child_sessions.cycle_view(false);
             }
             Key::ScrollUp => {
