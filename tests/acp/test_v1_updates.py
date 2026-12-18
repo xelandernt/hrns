@@ -2,7 +2,7 @@
 
 import asyncio
 
-from .peer import HOLD_MODEL_FILE, TIMEOUT, as_object
+from .peer import FAIL_SUMMARY_FILE, HOLD_MODEL_FILE, TIMEOUT, as_object
 from .v1 import V1Client, json_array, message_text
 
 
@@ -133,6 +133,59 @@ async def test_automatic_compaction_reports_each_status_once(acp: V1Client) -> N
     assert compactions[0]["compactionId"] == compactions[-1]["compactionId"]
     kinds = [row["sessionUpdate"] for row in updates]
     assert kinds.index("agent_message_chunk") > kinds.index("compaction_update")
+
+
+async def test_compaction_applies_summary_to_history(acp: V1Client) -> None:
+    await acp.initialize(session={"compaction": {}})
+    session_id = await acp.new_session()
+    for index in range(3):
+        await acp.prompt(session_id, f"Turn {index}")
+    await acp.prompt(session_id, "/compact")
+    start = len(acp.peer.messages)
+    await acp.prompt(session_id, "Report history")
+    report = message_text(acp.peer.updates(session_id, since=start), "agent_message_chunk")
+    parts = report.split()
+    assert parts[0] == "History:"
+    assert int(parts[1]) < 7
+    assert int(parts[3]) == 1
+
+
+async def test_compaction_passes_focus_to_summary(acp: V1Client) -> None:
+    await acp.initialize(session={"compaction": {}})
+    session_id = await acp.new_session()
+    for index in range(3):
+        await acp.prompt(session_id, f"Turn {index}")
+    start = len(acp.peer.messages)
+    await acp.prompt(session_id, "/compact focus-marker")
+    compactions = [
+        row
+        for row in acp.peer.updates(session_id, since=start)
+        if row["sessionUpdate"] == "compaction_update"
+    ]
+    assert [row["status"] for row in compactions] == ["in_progress", "completed"]
+    summary = json_array(compactions[-1]["summary"])
+    assert "".join(str(as_object(block)["text"]) for block in summary) == "Focused summary"
+
+
+async def test_failed_automatic_compaction_reports_a_single_terminal_status(acp: V1Client) -> None:
+    await acp.initialize(session={"compaction": {}})
+    session_id = await acp.new_session()
+    for index in range(3):
+        await acp.prompt(session_id, f"Turn {index}")
+    fail = acp.workspace / FAIL_SUMMARY_FILE
+    fail.touch()
+    try:
+        start = len(acp.peer.messages)
+        result = await acp.prompt(session_id, "Compact automatically")
+    finally:
+        fail.unlink(missing_ok=True)
+    updates = acp.peer.updates(session_id, since=start)
+    compactions = [row for row in updates if row["sessionUpdate"] == "compaction_update"]
+    assert [row["status"] for row in compactions] == ["in_progress", "failed"]
+    assert compactions[0]["compactionId"] == compactions[-1]["compactionId"]
+    assert compactions[-1]["error"] == "Compaction did not produce a summary"
+    assert result["stopReason"] == "end_turn"
+    assert message_text(updates, "agent_message_chunk") == "Fixture reply"
 
 
 async def test_announced_child_precedes_its_updates_live_and_in_replay(acp: V1Client) -> None:

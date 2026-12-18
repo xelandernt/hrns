@@ -36,6 +36,7 @@ _BASE_URL_ENV = {
 }
 _OPENAI_MODELS = {
     # https://developers.openai.com/api/docs/models
+    "gpt-6.3-astra": _MAX,
     "gpt-6.2-astra": _MAX,
     "gpt-6.2-sol": _MAX,
     "gpt-6.1-sol": _MAX,
@@ -128,7 +129,7 @@ def _claude_efforts(
     levels: tuple[AnthropicEffort, ...] = ("low", "medium", "high")
     if profile.get("anthropic_supports_xhigh_effort"):
         levels += ("xhigh",)
-    if model != "claude-opus-4-5":
+    if profile.get("anthropic_supports_max_effort"):
         levels += ("max",)
 
     settings: dict[str, ModelSettings] = {}

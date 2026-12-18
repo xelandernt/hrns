@@ -19,8 +19,6 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
-    CompactionPart,
-    ModelRequest,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -180,13 +178,6 @@ class Compaction(AbstractCapability[AgentDepsT]):
     ) -> CompactionResult | None:
         messages = request.messages
         manual = request.reason == "manual"
-        # A compaction-only run can add an empty request after a finished turn.
-        # Keep it for core to remove after the hook without using up the retained tail.
-        pending = messages[-1] if messages else None
-        if manual and isinstance(pending, ModelRequest) and not pending.parts:
-            messages = messages[:-1]
-        else:
-            pending = None
         compaction_id = f"cmp_{uuid4().hex[:12]}"
         announced = False
 
@@ -224,21 +215,12 @@ class Compaction(AbstractCapability[AgentDepsT]):
             keep_messages=self.keep_messages,
             keep_tokens=self.keep_tokens,
             tokenizer=self.tokenizer,
-            preserve_first_user_message=True,
             incremental=True,
             event_stream_handler=stream_summary,
             summarization_capabilities=[Hooks[None](before_run=announce_summary_run)],
         )
-        if request.focus:
-            summarizer = summarizer.with_focus(request.focus)
-
-        # The summarizer charges its requests to the shared run usage directly.
-        cost_before = ctx.usage.cost
         try:
-            compacted = await summarizer.compact(
-                messages,
-                replace(ctx, model=conversation.model, model_settings=conversation.settings),
-            )
+            result = await summarizer.compact_history(ctx, request)
         except asyncio.CancelledError:
             with anyio.CancelScope(shield=True):
                 await announce()
@@ -251,15 +233,21 @@ class Compaction(AbstractCapability[AgentDepsT]):
             )
             raise
 
+        if result is None:
+            if announced:
+                await ctx.emit(
+                    CompactionFailed(
+                        compaction_id=compaction_id,
+                        error="Compaction did not produce a summary",
+                    )
+                )
+            return None
+
+        compacted = result.messages
         if compacted == messages:
             return None
 
-        part = next(
-            part
-            for message in reversed(compacted)
-            for part in reversed(message.parts)
-            if isinstance(part, CompactionPart)
-        )
+        part = result.part
         tokens_before = estimate_context_tokens(
             messages,
             self.tokenizer,
@@ -277,10 +265,7 @@ class Compaction(AbstractCapability[AgentDepsT]):
             tokens_after = min(tokens_after, tokens_before)
         else:
             tokens_after = heuristic_after
-        cost_after = ctx.usage.cost
-        cost = (
-            cost_after - (cost_before or Decimal(0)) if manual and cost_after is not None else None
-        )
+        cost = result.usage.cost if manual else None
         await announce()
         await ctx.emit(
             CompactionCompleted(
@@ -290,9 +275,7 @@ class Compaction(AbstractCapability[AgentDepsT]):
                 cost=cost,
             )
         )
-        if pending is not None:
-            compacted = [*compacted, pending]
-        return CompactionResult(messages=compacted, part=part, handler="hrns.summarizing")
+        return replace(result, handler="hrns.summarizing")
 
     async def _handle_compact_command(self, ctx: CommandContext[AgentDepsT]) -> CommandHandled:
         if not ctx.history:

@@ -10,7 +10,15 @@ from acp import schema
 from acp.interfaces import Client
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelMessage,
+    ModelRequest,
+    TextContent,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
@@ -30,7 +38,7 @@ from hrns.server.models import ResolvedModel
 from hrns.server.providers import ProviderConfig
 from hrns.shared.config.settings import HrnsConfig, ProviderEntry
 
-from .peer import HOLD_MODEL_FILE
+from .peer import FAIL_SUMMARY_FILE, HOLD_MODEL_FILE
 
 #: A prompt that makes the agent compact its context before answering, as a threshold would.
 AUTO_COMPACT_PROMPT = "Compact automatically"
@@ -69,7 +77,11 @@ TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
 def prompt_text(part: UserPromptPart) -> str:
     if isinstance(part.content, str):
         return part.content
-    return next((item for item in part.content if isinstance(item, str)), "")
+    return "".join(
+        item if isinstance(item, str) else item.content
+        for item in part.content
+        if isinstance(item, (str, TextContent))
+    )
 
 
 async def compact_on_request(
@@ -103,6 +115,21 @@ async def stream(
         for part in last.parts:
             if isinstance(part, UserPromptPart):
                 text = prompt_text(part)
+                if (Path(sys.argv[1]) / FAIL_SUMMARY_FILE).exists() and text.startswith(
+                    "You are a context summarization assistant"
+                ):
+                    raise ModelAPIError("fixture", "Summary fixture failure")
+                if text == "Report history":
+                    summaries = sum(
+                        isinstance(inner, CompactionPart)
+                        for message in messages
+                        for inner in message.parts
+                    )
+                    yield f"History: {len(messages)} messages, {summaries} summaries"
+                    return
+                if "Give particular weight to: focus-marker" in text:
+                    yield "Focused summary"
+                    return
                 if text in TOOL_CALLS:
                     name, args = TOOL_CALLS[text]
                     if name == "echo":
@@ -110,7 +137,8 @@ async def stream(
                     if any(tool.name == name for tool in info.function_tools):
                         yield {0: DeltaToolCall(name=name, json_args=json.dumps(args))}
                         return
-                if text == "Do fixture work":
+                plain = text.removeprefix("<agent_message>").removesuffix("</agent_message>")
+                if plain == "Do fixture work":
                     yield "Child fixture reply"
                     return
             if isinstance(part, ToolReturnPart) and part.tool_name in {

@@ -161,7 +161,7 @@ class StructuredSubAgents(SubAgents[AgentDepsT]):
             shared_capabilities=self.shared_capabilities,
             event_stream_handler=self.event_stream_handler,
             tool_name=self.tool_name,
-            tool_retries=self.tool_retries,
+            tool_retries=self.max_retries,
             contain_errors=self.contain_errors,
             call_counts=self._call_counts,
             models=self._menu,

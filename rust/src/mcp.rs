@@ -9,15 +9,12 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol::mcp_server::{
-    MCP_BACKEND_FAILURE, MCP_RESOURCE_LIMIT_EXCEEDED, MCP_SERVER_UNAVAILABLE,
-};
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     McpError, McpRequestId, McpServer, McpServerAcp, McpServerAcpId, MessageMcpNotification,
     MessageMcpRequest, MessageMcpResponse,
 };
-use agent_client_protocol::{Agent, Error, RequestCancellation};
+use agent_client_protocol::{Agent, Error, ErrorCode, RequestCancellation};
 use futures::channel::oneshot;
 use rmcp::model::{
     ClientRequest, CustomRequest, DiscoverResult, ProgressNotificationParam, ProtocolVersion,
@@ -59,6 +56,22 @@ struct Registry {
     active: HashSet<(McpServerAcpId, McpRequestId)>,
     logins: HashMap<String, auth::Login>,
     credential_stores: HashMap<String, auth::Store>,
+}
+
+impl Registry {
+    fn begin_operation(&mut self, key: (McpServerAcpId, McpRequestId)) -> Result<(), Error> {
+        if self.active.contains(&key) {
+            return Err(Error::invalid_params().data("Duplicate active MCP requestId"));
+        }
+        if self.active.len() >= MAX_ACTIVE_REQUESTS {
+            return Err(Error::new(
+                ErrorCode::OVERLOADED,
+                "Too many active MCP operations",
+            ));
+        }
+        self.active.insert(key);
+        Ok(())
+    }
 }
 
 struct Operation {
@@ -260,21 +273,12 @@ impl Provider {
             .cloned()
             .ok_or_else(|| {
                 Error::new(
-                    MCP_SERVER_UNAVAILABLE,
+                    ErrorCode::RESOURCE_NOT_FOUND,
                     "MCP server registration is unavailable",
                 )
             })?;
         let key = (request.server_id.clone(), request.request_id.clone());
-        if registry.active.contains(&key) {
-            return Err(Error::invalid_params().data("Duplicate active MCP requestId"));
-        }
-        if registry.active.len() >= MAX_ACTIVE_REQUESTS {
-            return Err(Error::new(
-                MCP_RESOURCE_LIMIT_EXCEEDED,
-                "Too many active MCP operations",
-            ));
-        }
-        registry.active.insert(key.clone());
+        registry.begin_operation(key.clone())?;
         Ok((
             server,
             Operation {
@@ -681,14 +685,14 @@ impl Upstream {
                         Ok(_) => {}
                         Err(_) => {
                             cancel(handle).await;
-                            return Err(Error::new(MCP_RESOURCE_LIMIT_EXCEEDED, "MCP progress buffer exceeded"));
+                            return Err(Error::new(ErrorCode::OVERLOADED, "MCP progress buffer exceeded"));
                         }
                     }
                 }
                 response = &mut handle.rx => break response.map_err(backend_error)?,
                 _ = &mut deadline => {
                     cancel(handle).await;
-                    return Err(Error::new(MCP_BACKEND_FAILURE, "MCP operation timed out"));
+                    return Err(Error::new(ErrorCode::INTERNAL_ERROR, "MCP operation timed out"));
                 }
             }
         };
@@ -823,7 +827,47 @@ async fn cancel(handle: rmcp::service::RequestHandle<RoleClient>) {
 
 fn backend_error(_: impl std::fmt::Display) -> Error {
     Error::new(
-        MCP_BACKEND_FAILURE,
+        ErrorCode::INTERNAL_ERROR,
         "MCP upstream did not return a valid result",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_server_returns_resource_not_found() {
+        let provider = Provider::default();
+        let request = MessageMcpRequest::new("missing", "req-1", "tools/list");
+        let error = provider
+            .admit(&request)
+            .err()
+            .expect("unknown server should fail");
+        assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert_eq!(error.code.value(), -32002);
+    }
+
+    #[test]
+    fn active_request_limit_returns_overloaded() {
+        let mut registry = Registry::default();
+        for index in 0..MAX_ACTIVE_REQUESTS {
+            registry.active.insert((
+                McpServerAcpId::new("server"),
+                McpRequestId::new(format!("req-{index}")),
+            ));
+        }
+        let error = registry
+            .begin_operation((McpServerAcpId::new("server"), McpRequestId::new("overflow")))
+            .expect_err("over capacity should fail");
+        assert_eq!(error.code, ErrorCode::OVERLOADED);
+        assert_eq!(error.code.value(), -32004);
+    }
+
+    #[test]
+    fn backend_failure_returns_internal_error() {
+        let error = backend_error("boom");
+        assert_eq!(error.code, ErrorCode::INTERNAL_ERROR);
+        assert_eq!(error.code.value(), -32603);
+    }
 }

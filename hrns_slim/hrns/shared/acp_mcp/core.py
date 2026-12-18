@@ -45,17 +45,17 @@ _JSON_OBJECT = TypeAdapter(JsonObject)
 
 
 class McpBindingErrorCode(IntEnum):
-    """Outer ACP error codes reserved for failures of this binding.
+    """Outer ACP error codes used for failures of this binding.
 
     These are never inner MCP error codes. An inner MCP error travels inside
     a successful ACP response's ``error`` carrier instead.
     """
 
+    RESOURCE_NOT_FOUND = -32002
+    OVERLOADED = -32004
     INVALID_PARAMS = -32602
+    INTERNAL_ERROR = -32603
     REQUEST_CANCELLED = -32800
-    RESOURCE_LIMIT_EXCEEDED = -33000
-    SERVER_UNAVAILABLE = -33001
-    BACKEND_FAILED = -33002
 
 
 class McpError(BaseModel):
@@ -209,7 +209,7 @@ McpRequestHandler = Callable[[McpOperationContext], Awaitable[McpOutcome | JsonO
 
 Return an outcome, or raise :class:`McpProtocolError` to answer with an inner
 MCP error. Any other raised error is reported as an outer binding failure
-(``-33002``), or as ``-32800`` when the request was cancelled.
+(``-32603``), or as ``-32800`` when the request was cancelled.
 """
 
 
@@ -351,7 +351,7 @@ class McpOverAcpProvider:
         server = state.servers.get(envelope.server_id)
         if server is None:
             raise RequestError(
-                int(McpBindingErrorCode.SERVER_UNAVAILABLE),
+                int(McpBindingErrorCode.RESOURCE_NOT_FOUND),
                 "MCP server registration unavailable",
                 {"serverId": envelope.server_id},
             )
@@ -361,7 +361,7 @@ class McpOverAcpProvider:
             )
         if len(server.active) >= server.max_active_requests:
             raise RequestError(
-                int(McpBindingErrorCode.RESOURCE_LIMIT_EXCEEDED),
+                int(McpBindingErrorCode.OVERLOADED),
                 "MCP-over-ACP active request limit exceeded",
                 {"serverId": envelope.server_id},
             )
@@ -483,7 +483,7 @@ def _invalid_mcp_params(message: str) -> McpErrorOutcome:
 
 
 class _BindingFailure(Exception):
-    """A failure detected by the binding itself, reported as ``-33002``."""
+    """A failure detected by the binding itself, reported as ``-32603``."""
 
 
 def _coerce_outcome(value: object) -> McpOutcome | None:
@@ -500,9 +500,9 @@ def _to_outer_error(error: Exception, signal: asyncio.Event) -> RequestError:
     ):
         return RequestError.request_cancelled()
     if isinstance(error, _BindingFailure):
-        return RequestError(int(McpBindingErrorCode.BACKEND_FAILED), str(error))
+        return RequestError(int(McpBindingErrorCode.INTERNAL_ERROR), str(error))
     return RequestError(
-        int(McpBindingErrorCode.BACKEND_FAILED),
+        int(McpBindingErrorCode.INTERNAL_ERROR),
         "MCP server handler failed",
         {"details": str(error)},
     )
@@ -581,7 +581,7 @@ class McpOverAcpCaller:
         outcome = parse_mcp_outcome(response)
         if outcome is None:
             raise RequestError(
-                int(McpBindingErrorCode.BACKEND_FAILED),
+                int(McpBindingErrorCode.INTERNAL_ERROR),
                 "Invalid MCP-over-ACP response carrier",
                 {"response": response},
             )

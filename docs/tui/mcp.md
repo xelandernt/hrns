@@ -97,11 +97,11 @@ and the [MCP-over-ACP RFD](https://agentclientprotocol.com/rfds/mcp-over-acp).
 
 | Outer ACP code | Meaning |
 | --- | --- |
+| `-32002` | Unknown or disposed `serverId` |
+| `-32004` | Active-request limit reached |
 | `-32602` | Malformed `mcp/message` envelope |
+| `-32603` | Provider handler or transport failed |
 | `-32800` | Outer request cancelled via `$/cancel_request` |
-| `-33000` | Active-request limit reached |
-| `-33001` | Unknown or disposed `serverId` |
-| `-33002` | Provider handler or transport failed |
 
 Supported proxied methods: `server/discover`, `ping`, `tools/list`, `tools/call`,
 `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list`, `prompts/get`,

@@ -45,6 +45,10 @@ release and when upgrading the Rust or Python MCP, FastMCP, or ACP SDKs.
   serves. Verify that translated results satisfy the current MCP schema and
   preserve pagination, tool errors, and structured content. Review the
   startup timeout and OAuth challenge handling when SDK negotiation changes.
+- Keep outer binding errors on the shared ACP codes (`-32002` unknown/disposed
+  `serverId`, `-32004` active-request capacity, `-32603` backend failure) in
+  both the Rust provider and the Python provider/caller, rather than the removed
+  SDK-local `-3300x` constants.
 
 See [MCP protocol versions](https://ts.sdk.modelcontextprotocol.io/v2/protocol-versions)
 and the [MCP-over-ACP draft](https://agentclientprotocol.com/rfds/mcp-over-acp).
@@ -114,7 +118,7 @@ its `local` or `windows` provider IDs, update
 
 When upgrading `pydantic-ai-harness`, check whether `SubAgents` can accept a per-call
 child output type or schema through a public API and return the validated object to
-the caller. Harness `0.80.0` uses the child agent's configured output type and
+the caller. Harness `0.82.0` still uses the child agent's configured output type and
 converts successful results to strings. HRNS bridges both behaviors in the
 [structured subagent output adapter](hrns_slim/hrns/server/capabilities/subagent_output.py),
 which overrides private Harness toolset hooks.
@@ -160,7 +164,7 @@ check that case by hand. Run them after the upgrade, then confirm in the TUI tha
 
 Check these upstream issues in [`pydantic/pydantic-ai`](https://github.com/pydantic/pydantic-ai)
 when upgrading `pydantic-ai-slim` and `pydantic-ai-harness` (still unfixed on `main` /
-`2.77.0` / `0.77.0`). Once fixed upstream, remove the temporary workarounds in
+`2.82.0` / `0.82.0`). Once fixed upstream, remove the temporary workarounds in
 [host workspace helpers](hrns_slim/hrns/server/_workspace.py):
 
 - **`WindowsWorkspaceBackend` EDR throttling & `_SPAWN_GRACE` timeout leak**:
