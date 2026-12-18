@@ -117,7 +117,7 @@ class Profile(BaseModel):
     profile between the two keeps its text intact.
     """
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
 
     #: The ``[profile.<name>]`` key; TOML owns it, so it is never written as a field.
     name: str = Field(default="", exclude=True)
@@ -155,7 +155,7 @@ ThemeName = Literal["dark", "light"]
 class LastSession(BaseModel):
     """The session a remote connection had open last, and the workspace it lives in."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     session: str
     cwd: str
@@ -164,7 +164,7 @@ class LastSession(BaseModel):
 class TuiSettings(BaseModel):
     """Terminal preferences; the client owns this section and saves it as it changes."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     theme: ThemeName = "dark"
     client_io: ClientIoMode = "all"
@@ -186,7 +186,7 @@ class ThinkingSettings(BaseModel):
     here. An empty ``levels`` removes the reasoning-effort option entirely.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     levels: tuple[EffortLevel, ...] = THINKING_LEVELS
     allow_off: bool = Field(
@@ -204,7 +204,7 @@ class ThinkingSettings(BaseModel):
 class WorkspaceSettings(BaseModel):
     """Environment inheritance for commands on the hrns host."""
 
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
     inherit_env: tuple[str, ...] | None = Field(
         default=None,
@@ -236,7 +236,7 @@ class SkillsSettings(BaseModel):
     exist is a configuration error rather than a silent omission.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     enabled: bool = Field(
         default=True,
@@ -287,7 +287,7 @@ class SubAgentsSettings(BaseModel):
     not exist is an error rather than a silent omission.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     enabled: bool = Field(
         default=True,
@@ -316,7 +316,7 @@ class SubAgentsSettings(BaseModel):
 class ProviderEntry(BaseModel):
     """One configured provider: how to reach it and which models it offers."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     type: str = Field(
         default="",
@@ -392,7 +392,7 @@ class HrnsConfig(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="HRNS_",
         env_nested_delimiter="__",
-        extra="forbid",
+        extra="allow",
         hide_input_in_errors=True,
         str_strip_whitespace=True,
     )

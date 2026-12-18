@@ -48,7 +48,7 @@ _ENV_REFERENCE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 class McpOAuthConfig(BaseModel):
     """Pre-registered OAuth client details; DCR is used when these are absent."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
 
     client_id: str = ""
     client_secret: str = ""
@@ -62,7 +62,7 @@ class McpServerSettings(BaseModel):
     Exactly one of ``command`` (stdio) or ``url`` (streamable HTTP or SSE) is set.
     """
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
 
     command: str = ""
     args: list[str] = Field(default_factory=list)
@@ -123,7 +123,7 @@ class McpServerSettings(BaseModel):
 class McpSettings(BaseModel):
     """The ``[mcp]`` table: global token storage plus named servers."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
 
     token_store: Literal["file", "keyring"] = "file"
     token_store_path: str = ""
