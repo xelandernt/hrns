@@ -1,5 +1,6 @@
 mod browse;
 mod connect;
+mod diff;
 mod profiles;
 mod quit;
 mod resume;
@@ -835,6 +836,21 @@ fn local_effect(
                     }
                 };
                 let _ = events.unbounded_send(event);
+            });
+        }
+        LocalEffect::Diff {
+            request,
+            session,
+            workspace,
+        } => {
+            let events = ctx.events.clone();
+            std::thread::spawn(move || {
+                let result = diff::collect(&workspace);
+                let _ = events.unbounded_send(Event::Diff {
+                    request,
+                    session,
+                    result,
+                });
             });
         }
         LocalEffect::Attach(path) if path.is_empty() => {

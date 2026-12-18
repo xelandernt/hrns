@@ -404,18 +404,23 @@ impl Transcript {
             while row < entry.end {
                 let entry_row = row - start;
                 let is_action_heading = !self.headless && entry_row == 0 && entry.action_heading;
-                let mut line = if is_action_heading
-                    && let Some(heading) = self.actions.layout(index).0
-                {
-                    heading.line(palette, animation_tick)
-                } else {
-                    let line_row = if self.headless {
-                        entry_row + usize::from(entry.role.label(palette, entry.expanded).is_some())
+                let mut line =
+                    if is_action_heading && let Some(heading) = self.actions.layout(index).0 {
+                        heading.line(palette, animation_tick)
                     } else {
-                        entry_row.saturating_sub(usize::from(entry.action_heading))
+                        let line_row = if self.headless {
+                            entry_row
+                                + usize::from(
+                                    entry
+                                        .role
+                                        .label(palette, entry.expanded, entry.has_detail())
+                                        .is_some(),
+                                )
+                        } else {
+                            entry_row.saturating_sub(usize::from(entry.action_heading))
+                        };
+                        entry.line(line_row, palette, animation_tick, is_command)
                     };
-                    entry.line(line_row, palette, animation_tick, is_command)
-                };
                 let indent = entry
                     .role
                     .indent(usize::from(width), compact && !is_action_heading);
@@ -529,6 +534,17 @@ impl Transcript {
             }
             if entry.role == Role::Tool {
                 (entry.detail_rows, entry.detail_lines) = entry.tool_body(width, &palette);
+            } else if entry.role == Role::Diff {
+                entry.detail_lines.clear();
+                entry.detail_rows.clear();
+                if entry.expanded {
+                    for row in
+                        highlight::diff::render_detail_blocks(&entry.detail_blocks, width, &palette)
+                    {
+                        entry.detail_rows.push(row.source);
+                        entry.detail_lines.push(row.line);
+                    }
+                }
             } else {
                 entry.detail_lines.clear();
                 entry.detail_rows = match entry.detail.as_deref() {

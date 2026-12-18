@@ -112,6 +112,24 @@ the event loop (auto-naming a non-colliding `.md` file when no path is given)
 and reports the written path in the command status bar. The browser triggers a
 `.md` Blob download with the chosen or auto-generated filename.
 
+The native TUI's `/diff` command (no arguments) collects the local session
+workspace's git worktree on a worker thread and appends a dedicated `Diff`
+transcript entry. Clicking the diff label or its summary header collapses or
+expands its details, showing `▾ Diff` or `▸ Diff`; `/find` expands it when a
+match is only in the diff body. It resolves the repository root with `git
+rev-parse --show-toplevel`, so changes from a subdirectory still cover the whole
+worktree.
+Staged and unstaged tracked files are read with per-file `git diff` runs in the
+repository root; untracked files are read directly. Each file section is
+syntax-highlighted with the existing diff renderer and tagged `staged`,
+`unstaged`, or `untracked`, with notes for binary, empty, symlink, mode-only,
+oversized, unmerged, or failed per-file diff entries. Output is capped at 100 files, 2,000 diff lines,
+and 128 KiB per untracked file, with note rows when capped. It is available only
+on local native connections (`--local`/built-in and `--stdio`); remote
+connections report that workspace diff is unavailable, and the browser and
+`hrns run` do not collect diffs. The result is client-local and does not enter
+the session history or require any server or ACP extension.
+
 The shared `/fork` command (no arguments) sends native ACP `session/fork` on the
 open connection when the agent advertises `sessionCapabilities.fork`. When idle,
 it omits `cursorId` to fork the full session; when a turn is running and the

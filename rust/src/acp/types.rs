@@ -458,6 +458,12 @@ pub enum Event {
         context: Option<(u64, u64)>,
         cost: Option<String>,
     },
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Diff {
+        request: u64,
+        session: Option<String>,
+        result: Result<DiffOutput, String>,
+    },
     Sessions {
         request_id: u64,
         result: Result<SessionPage, String>,
@@ -595,6 +601,12 @@ pub enum Event {
 pub struct SessionPage {
     pub items: Vec<SessionInfo>,
     pub cursor: Option<String>,
+}
+
+/// A collected working-tree diff, already laid out as transcript detail blocks.
+pub struct DiffOutput {
+    pub summary: String,
+    pub blocks: Vec<DetailBlock>,
 }
 
 pub enum Connection {

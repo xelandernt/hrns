@@ -319,6 +319,27 @@ impl App {
                     self.usage.cost = cost;
                 }
             }
+            Event::Diff {
+                request,
+                session,
+                result,
+            } => {
+                if self.pending_diff_request == Some(request) {
+                    self.pending_diff_request = None;
+                    if self.command_status.as_deref() == Some(super::DIFF_READING_STATUS) {
+                        self.command_status = None;
+                    }
+                    if self.ready && self.session.as_deref() == session.as_deref() {
+                        match result {
+                            Ok(output) => self.transcript.push_diff(output),
+                            Err(error) => self.transcript.push(
+                                Role::Error,
+                                format!("Could not read working tree changes: {error}"),
+                            ),
+                        }
+                    }
+                }
+            }
             Event::SessionClosed(id) => {
                 self.command_status =
                     Some(format!("Closed session {id}; the agent keeps its history"));
@@ -563,6 +584,7 @@ impl App {
                 self.ready = false;
                 self.turns = 0;
                 self.pending_prompts.clear();
+                self.cancel_pending_diff();
                 self.execution = None;
                 self.clear_approvals();
                 self.elicitations.clear();
@@ -587,6 +609,7 @@ impl App {
                 self.approval_mode = ApprovalMode::Ask;
                 self.approval_preference = None;
                 self.mcp_grants.clear();
+                self.cancel_pending_diff();
                 self.destination = destination;
                 self.workspace = None;
                 self.session = None;
@@ -661,6 +684,7 @@ impl App {
                 self.prompted = false;
                 self.turns = 0;
                 self.pending_prompts.clear();
+                self.cancel_pending_diff();
                 self.execution = None;
                 self.clear_approvals();
                 self.elicitations.clear();
@@ -807,6 +831,14 @@ impl App {
                 }
                 self.flush_queue();
             }
+        }
+    }
+
+    fn cancel_pending_diff(&mut self) {
+        if self.pending_diff_request.take().is_some()
+            && self.command_status.as_deref() == Some(super::DIFF_READING_STATUS)
+        {
+            self.command_status = None;
         }
     }
 

@@ -47,6 +47,10 @@ impl Transcript {
                     push_tool_section(&mut out, entry);
                     wrote_any = true;
                 }
+                Role::Diff => {
+                    push_diff_section(&mut out, entry);
+                    wrote_any = true;
+                }
                 Role::Compaction | Role::Command(_) | Role::Note | Role::Warning | Role::Error => {}
             }
         }
@@ -107,6 +111,19 @@ fn push_tool_section(out: &mut String, entry: &Entry) {
     {
         out.push('\n');
         push_fenced(out, "", detail);
+    }
+}
+
+fn push_diff_section(out: &mut String, entry: &Entry) {
+    push_blank_line(out);
+    let heading = single_line(&entry.text);
+    if heading.is_empty() {
+        out.push_str("### Diff\n");
+    } else {
+        let _ = writeln!(out, "### Diff: {heading}");
+    }
+    for block in &entry.detail_blocks {
+        push_detail_block(out, block);
     }
 }
 

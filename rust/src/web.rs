@@ -263,6 +263,9 @@ fn apply_effect(
         LocalEffect::Attach(_) => app.borrow_mut().event(Event::Warning(
             "Use /attach to open the browser file chooser".into(),
         )),
+        LocalEffect::Diff { .. } => app.borrow_mut().event(Event::Warning(
+            "Workspace diff is unavailable in the browser".into(),
+        )),
     }
 }
 

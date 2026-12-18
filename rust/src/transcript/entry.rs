@@ -21,6 +21,7 @@ pub enum Role {
     Thought,
     Tool,
     Compaction,
+    Diff,
     Command(String),
     Note,
     Warning,
@@ -51,10 +52,25 @@ impl Role {
         }
     }
 
-    pub(super) fn label(&self, palette: &Palette, expanded: bool) -> Option<Line<'_>> {
+    pub(super) fn label(
+        &self,
+        palette: &Palette,
+        expanded: bool,
+        has_detail: bool,
+    ) -> Option<Line<'_>> {
         let (name, color) = match self {
             Self::User => ("User", palette.accent),
             Self::Agent => ("Agent", palette.muted),
+            Self::Diff => (
+                if !has_detail {
+                    "Diff"
+                } else if expanded {
+                    "▾ Diff"
+                } else {
+                    "▸ Diff"
+                },
+                palette.muted,
+            ),
             Self::Note | Self::Warning | Self::Error => ("System", self.notice_color(palette)?),
             Self::Thought => (
                 if expanded {
@@ -202,6 +218,7 @@ impl Entry {
                 .detail
                 .as_ref()
                 .is_some_and(|detail| !detail.is_empty())
+            || (self.role == Role::Diff && !self.detail_blocks.is_empty())
     }
 
     /// Lay out the rows under a tool header: a few result lines and a counter while
@@ -291,7 +308,7 @@ impl Entry {
         animation_tick: Option<u128>,
         is_command: fn(&str) -> bool,
     ) -> Line<'_> {
-        if let Some(heading) = self.role.label(palette, self.expanded) {
+        if let Some(heading) = self.role.label(palette, self.expanded, self.has_detail()) {
             if row == 0 {
                 return heading;
             }

@@ -52,9 +52,9 @@ pub use tools::status_label;
 pub use types::{
     Action, Actions, AgentCommand, ApiKeyEndpoint, ApiKeyLoginSubmission, ApprovalScript,
     AuthChoice, Browse, BrowseInfo, ClientIoMode, CompactionEvent, CompactionPhase, ConnectTarget,
-    Connection, CursorAnchorKind, CursorEvent, Event, Events, ExecutionState, ExecutionStatus,
-    ModelChange, NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest, PlanContent,
-    PlanUpdateEvent, ProfileId, ProviderEdit, ProviderInfo, Services, SessionActivity,
+    Connection, CursorAnchorKind, CursorEvent, DiffOutput, Event, Events, ExecutionState,
+    ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest,
+    PlanContent, PlanUpdateEvent, ProfileId, ProviderEdit, ProviderInfo, Services, SessionActivity,
     SessionConnection, SessionPage, SessionTarget, SubagentEvent, SubagentPhase,
     SubagentStreamEvent, TerminalAuthRequest, session_activity,
 };

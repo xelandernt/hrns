@@ -68,7 +68,7 @@ impl App {
                         .to_owned(),
                     "Connection  /connect · /reconnect · /providers · /login · /mcp".to_owned(),
                     "Model  /models · /effort · /provider".to_owned(),
-                    "Transcript  /details · /thoughts · /find <text> · /previous · /next · /copy · /export [path] · /plan"
+                    "Transcript  /details · /thoughts · /find <text> · /previous · /next · /copy · /export [path] · /diff · /plan"
                         .to_owned(),
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /code-mode · /yolo · /theme · /sidebar"
@@ -77,7 +77,7 @@ impl App {
                     String::new(),
                     "Tab  Complete a command or argument".to_owned(),
                     "Ctrl+G  Open the Agents view".to_owned(),
-                    "Click a header  Toggle actions, reasoning or tool output".to_owned(),
+                    "Click a header  Toggle actions, reasoning, tool or diff output".to_owned(),
                     "Ctrl+O  Toggle all tool output".to_owned(),
                     "Wheel / Shift+↑ / Shift+↓  Scroll the transcript".to_owned(),
                     "PgUp / PgDn  Scroll the plan (or transcript when closed)".to_owned(),
@@ -448,6 +448,15 @@ impl App {
                 finish_draft(self);
                 self.transcript.jump_prompt(true);
             }
+            "/diff" => {
+                finish_draft(self);
+                self.show_workspace_diff();
+            }
+            text if text.starts_with("/diff ") => {
+                finish_draft(self);
+                self.transcript
+                    .push(Role::Warning, "Use /diff with no arguments".into());
+            }
             text if text.starts_with("/find ") => {
                 finish_draft(self);
                 if !self.transcript.find(text["/find ".len()..].trim()) {
@@ -513,6 +522,35 @@ impl App {
             ),
         }
         QueuedCommandOutcome::Executed
+    }
+
+    fn show_workspace_diff(&mut self) {
+        if self.remote {
+            self.transcript.push(
+                Role::Warning,
+                "Workspace diff is unavailable on remote connections".into(),
+            );
+            return;
+        }
+        if !self.ready {
+            self.transcript
+                .push(Role::Warning, "Connect before viewing changes".into());
+            return;
+        }
+        let (Some(session), Some(workspace)) = (self.session.clone(), self.workspace.clone())
+        else {
+            self.transcript
+                .push(Role::Warning, "Connect before viewing changes".into());
+            return;
+        };
+        self.next_diff_request += 1;
+        self.pending_diff_request = Some(self.next_diff_request);
+        self.command_status = Some(super::DIFF_READING_STATUS.into());
+        self.push_local_effect(LocalEffect::Diff {
+            request: self.next_diff_request,
+            session: Some(session),
+            workspace,
+        });
     }
 
     pub(super) fn run_agent_command(&mut self, command: &str) {

@@ -11,10 +11,10 @@ use agent_client_protocol::v1::schema::ToolCallStatus;
 pub(crate) use self::actions::ACTION_FRAME_MILLIS;
 use self::actions::ActionBlocks;
 use crate::acp::{
-    CompactionEvent, CompactionPhase, NoticeEvent, NoticeLevel, PermissionRequest, ToolDisplay,
-    ToolView,
+    CompactionEvent, CompactionPhase, DiffOutput, NoticeEvent, NoticeLevel, PermissionRequest,
+    ToolDisplay, ToolView,
 };
-use crate::highlight::diff::plain_text_for_blocks;
+use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
 use entry::{CompactionMeta, Entry, ToolMeta};
 pub use entry::{ManualApproval, Role};
 pub(crate) use entry::{inline as inline_markdown, markdown_heading};
@@ -431,6 +431,7 @@ impl Transcript {
             }
             Role::Thought => row == start,
             Role::Compaction => entry.has_detail() && row < start + entry.rows.len(),
+            Role::Diff => entry.has_detail() && row < start + 1 + entry.rows.len(),
             _ => false,
         };
         if !header_hit {
@@ -458,6 +459,41 @@ impl Transcript {
 
     pub fn append(&mut self, role: Role, text: String) {
         self.append_chunk(role, text, None, false, false, false);
+    }
+
+    /// Append a collected working-tree diff as a dedicated, always-expanded transcript entry.
+    pub fn push_diff(&mut self, output: DiffOutput) {
+        self.finish_actions();
+        self.output_pending |= !self.following;
+        let mut blocks: Vec<DetailBlock> = output.blocks;
+        sanitize_blocks(&mut blocks);
+        let detail = plain_text_for_blocks(&blocks);
+        let text = sanitize_summary(output.summary);
+        self.entries.push(Entry {
+            role: Role::Diff,
+            text,
+            rows: Vec::new(),
+            code_rows: Vec::new(),
+            highlighted_rows: BTreeMap::new(),
+            code_cache: BTreeMap::new(),
+            table_rows: BTreeMap::new(),
+            detail: Some(detail),
+            detail_blocks: blocks,
+            detail_rows: Vec::new(),
+            detail_lines: Vec::new(),
+            tool: None,
+            shell: false,
+            id: None,
+            expanded: true,
+            tool_status: None,
+            compaction: None,
+            approval: None,
+            notice_title: false,
+            action_heading: false,
+            action_visible: true,
+            action_preview: false,
+            end: 0,
+        });
     }
 
     /// Appends a user-message chunk, starting a new entry whenever `message_id` changes.

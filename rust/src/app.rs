@@ -77,6 +77,13 @@ pub enum LocalEffect {
         content: String,
     },
     Attach(String),
+    /// Collect the local working-tree diff; the answer arrives as `Event::Diff`.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Diff {
+        request: u64,
+        session: Option<String>,
+        workspace: PathBuf,
+    },
     Reconnect,
     Switch(SessionTarget),
     /// `request` identifies the change; see `App::connection_resolved`.
@@ -304,6 +311,8 @@ pub struct PendingMcpConsent {
     selected: usize,
 }
 
+pub(super) const DIFF_READING_STATUS: &str = "Reading working tree changes…";
+
 const MCP_CONSENT_CHOICES: [(&str, ConsentDecision); 4] = [
     ("Allow once", ConsentDecision::Once),
     ("Allow for this connection", ConsentDecision::Session),
@@ -340,6 +349,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/next", "Select the next prompt"),
     ("/copy", "Copy the latest reply"),
     ("/export", "Export the conversation as Markdown"),
+    ("/diff", "Show working tree changes"),
     ("/connect", "Connect to an ACP endpoint"),
     ("/reconnect", "Reconnect the transport"),
     ("/queue", "Queue a follow-up message or command"),
@@ -458,6 +468,8 @@ pub struct App {
     ready: bool,
     turns: usize,
     next_prompt_id: u64,
+    next_diff_request: u64,
+    pending_diff_request: Option<u64>,
     execution: Option<ExecutionState>,
     pending_prompts: VecDeque<PendingPrompt>,
     queue: VecDeque<QueuedEntry>,
@@ -573,6 +585,8 @@ impl App {
             ready: false,
             turns: 0,
             next_prompt_id: 1,
+            next_diff_request: 0,
+            pending_diff_request: None,
             execution: None,
             pending_prompts: VecDeque::new(),
             queue: VecDeque::new(),
