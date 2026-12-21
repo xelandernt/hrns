@@ -776,20 +776,9 @@ impl MarkdownLayout {
         let Some(linked) = links::parse(heading.unwrap_or(source)) else {
             return false;
         };
-        let spans = linked.spans;
-
-        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
-        let mut offset = 0;
-        let positioned: Vec<_> = spans
-            .iter()
-            .map(|span| {
-                let start = offset;
-                offset += span.content.len();
-                start..offset
-            })
-            .collect();
-        let mut first_span = 0;
-        let mut rows = wrap(&text, width);
+        let text = &linked.text;
+        let mut runs = linked.runs.as_slice();
+        let mut rows = wrap(text, width);
         if rows.is_empty() {
             rows.push(0..0);
         }
@@ -797,33 +786,24 @@ impl MarkdownLayout {
             let mut styled = Vec::new();
             #[cfg(not(target_family = "wasm"))]
             let mut row_links: Vec<LinkRange> = Vec::new();
-            while positioned
-                .get(first_span)
-                .is_some_and(|span| span.end <= row.start)
-            {
-                first_span += 1;
-            }
-            for (index, span_range) in positioned.iter().enumerate().skip(first_span) {
-                if span_range.start >= row.end {
-                    break;
-                }
-                let start = span_range.start.max(row.start);
-                let end = span_range.end.min(row.end);
-                let content = &text[start..end];
-                styled.push(Span::styled(content.to_owned(), spans[index].style));
+            runs = &runs[runs.partition_point(|run| run.bytes.end <= row.start)..];
+            for run in runs.iter().take_while(|run| run.bytes.start < row.end) {
+                let start = run.bytes.start.max(row.start);
+                let end = run.bytes.end.min(row.end);
+                styled.push(Span::styled(text[start..end].to_owned(), run.style));
                 #[cfg(not(target_family = "wasm"))]
-                if let Some(destination) = linked.links.get(&index) {
+                if let Some((id, url)) = &run.link {
                     let columns = text[row.start..start].width()..text[row.start..end].width();
                     if let Some(previous) = row_links.last_mut()
-                        && previous.span == destination.id
+                        && previous.span == *id
                         && previous.columns.end == columns.start
                     {
                         previous.columns.end = columns.end;
                     } else {
                         row_links.push(LinkRange {
-                            span: destination.id,
+                            span: *id,
                             columns,
-                            url: destination.url.clone(),
+                            url: url.clone(),
                         });
                     }
                 }

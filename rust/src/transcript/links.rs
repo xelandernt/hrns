@@ -1,93 +1,47 @@
-#[cfg(not(target_family = "wasm"))]
-use std::collections::BTreeMap;
-#[cfg(not(target_family = "wasm"))]
+use std::ops::Range;
 use std::sync::Arc;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Span;
 
 use crate::elicitation::is_safe_http_url;
 
+#[derive(Default)]
 pub(super) struct LinkedLine {
-    pub spans: Vec<Span<'static>>,
-    #[cfg(not(target_family = "wasm"))]
-    pub links: BTreeMap<usize, Destination>,
-    next_id: usize,
+    pub text: String,
+    pub runs: Vec<Run>,
 }
 
-#[derive(Clone)]
-pub(super) struct Destination {
+pub(super) struct Run {
+    pub bytes: Range<usize>,
+    pub style: Style,
     #[cfg(not(target_family = "wasm"))]
-    pub id: usize,
-    #[cfg(not(target_family = "wasm"))]
-    pub url: Arc<str>,
+    pub link: Option<(usize, Arc<str>)>,
 }
 
 impl LinkedLine {
-    fn destination(&mut self, url: &str) -> Option<Destination> {
-        #[cfg(not(target_family = "wasm"))]
-        let id = self.next_id;
-        self.next_id += 1;
-        if !is_safe_http_url(url) {
-            return None;
-        }
-        Some(Destination {
-            #[cfg(not(target_family = "wasm"))]
-            id,
-            #[cfg(not(target_family = "wasm"))]
-            url: Arc::from(url),
-        })
-    }
-
-    fn push(&mut self, text: &str, style: Style, destination: Option<&Destination>) {
+    fn push(&mut self, text: &str, style: Style, link: Option<(usize, Arc<str>)>) {
         #[cfg(target_family = "wasm")]
-        let _ = destination;
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(destination) = destination {
-            self.links.insert(self.spans.len(), destination.clone());
+        let _ = link;
+        let start = self.text.len();
+        // Markdown entities can introduce controls after transcript sanitization.
+        self.text.extend(text.chars().filter(|ch| !ch.is_control()));
+        if start != self.text.len() {
+            self.runs.push(Run {
+                bytes: start..self.text.len(),
+                style,
+                #[cfg(not(target_family = "wasm"))]
+                link,
+            });
         }
-        // Markdown entities can introduce control characters after transcript sanitization.
-        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        self.spans.push(Span::styled(text, style));
     }
 
-    fn push_text(&mut self, text: &str, style: Style, link: Option<&Option<Destination>>) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(link) = link {
-            self.push(
-                text,
-                style.add_modifier(Modifier::UNDERLINED),
-                link.as_ref(),
-            );
-            return;
-        }
-
-        let mut start = 0;
-        while let Some((offset, url)) =
-            text[start..]
-                .match_indices(['h', 'H'])
-                .find_map(|(offset, _)| {
-                    let offset = start + offset;
-                    bare_url(text, offset).map(|url| (offset, url))
-                })
-        {
-            if offset > start {
-                self.push(&text[start..offset], style, None);
-            }
-            let destination = self.destination(url);
-            self.push(
-                url,
-                style.fg(Color::Blue).add_modifier(Modifier::UNDERLINED),
-                destination.as_ref(),
-            );
-            start = offset + url.len();
-        }
-        if start < text.len() {
-            self.push(&text[start..], style, None);
-        }
+    pub fn into_spans(self) -> Vec<Span<'static>> {
+        self.runs
+            .into_iter()
+            .map(|run| Span::styled(self.text[run.bytes].to_owned(), run.style))
+            .collect()
     }
 }
 
@@ -96,130 +50,80 @@ pub(super) fn parse(text: &str) -> Option<LinkedLine> {
         return None;
     }
 
-    // Force inline parsing so a reply row's list marker and indentation stay visible.
-    let paragraph = protect_bare_urls(format!("x {text}"));
-    let mut line = LinkedLine {
-        spans: Vec::new(),
-        #[cfg(not(target_family = "wasm"))]
-        links: BTreeMap::new(),
-        next_id: 0,
-    };
+    // Keep list markers and indentation literal by forcing a paragraph.
+    let paragraph = format!("x {text}");
+    let mut line = LinkedLine::default();
     let mut style = Style::default();
+    // Bound bare URLs by the closing emphasis marker, e.g. **https://example.org**.
+    let mut limit = paragraph.len();
     let mut styles = Vec::new();
     let mut link = None;
-    let mut pending = String::new();
+    let mut consumed = 2; // Skip the synthetic paragraph prefix.
+    let mut last_link_end = 0;
+
     for (event, source) in Parser::new(&paragraph).into_offset_iter() {
-        if let Event::Text(value) = event {
-            let text = if source.start == 0 {
-                value.strip_prefix("x ").unwrap_or(&value)
-            } else {
-                &value
-            };
-            pending.push_str(text);
+        // A bare URL can span several Markdown events, e.g. /_path_?q=1.
+        if source.end <= consumed {
             continue;
         }
-        line.push_text(&pending, style, link.as_ref());
-        pending.clear();
         match event {
             Event::Start(Tag::Link {
                 dest_url,
                 link_type,
                 ..
             }) => {
-                styles.push(style);
+                last_link_end = source.end;
+                styles.push((style, limit));
+                style = style.underlined();
                 if link_type == LinkType::Autolink {
-                    style = style.fg(Color::Blue);
+                    style = style.blue();
                 }
-                link = Some(line.destination(&dest_url));
-            }
-            Event::End(TagEnd::Link) => {
-                link = None;
-                style = styles.pop().unwrap_or_default();
+                link = is_safe_http_url(&dest_url)
+                    .then(|| (source.start, Arc::from(dest_url.as_ref())));
             }
             Event::Start(Tag::Strong | Tag::Emphasis) => {
-                styles.push(style);
-                let modifier = if matches!(event, Event::Start(Tag::Strong)) {
-                    Modifier::BOLD
-                } else {
-                    Modifier::ITALIC
-                };
-                style = style.add_modifier(modifier);
+                styles.push((style, limit));
+                let strong = matches!(event, Event::Start(Tag::Strong));
+                style = if strong { style.bold() } else { style.italic() };
+                limit = source.end - if strong { 2 } else { 1 };
             }
-            Event::End(TagEnd::Strong | TagEnd::Emphasis) => {
-                style = styles.pop().unwrap_or_default();
-            }
-            Event::Code(code) => {
-                let code_style = style.fg(Color::Cyan);
-                if let Some(link) = &link {
-                    line.push(
-                        &code,
-                        code_style.add_modifier(Modifier::UNDERLINED),
-                        link.as_ref(),
-                    );
-                } else {
-                    line.push(&code, code_style, None);
+            Event::End(tag @ (TagEnd::Strong | TagEnd::Emphasis | TagEnd::Link)) => {
+                if tag == TagEnd::Link {
+                    link = None;
                 }
+                (style, limit) = styles.pop()?;
             }
+            Event::Code(code) => line.push(&code, style.cyan(), link.clone()),
             Event::InlineHtml(html) | Event::Html(html) => line.push(&html, style, None),
-            _ => {}
-        }
-    }
-    line.push_text(&pending, style, link.as_ref());
-    (line.next_id > 0).then_some(line)
-}
-
-/// Keep URL punctuation such as the underscores in `/_path_` from becoming inline markup.
-fn protect_bare_urls(paragraph: String) -> String {
-    if !paragraph.contains("://") {
-        return paragraph;
-    }
-
-    let mut delimited = String::new();
-    let mut copied = 0;
-    let mut emphasis_ends = Vec::new();
-    let mut link_depth = 0;
-
-    for (event, source) in Parser::new(&paragraph).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => link_depth += 1,
-            Event::End(TagEnd::Link | TagEnd::Image) => link_depth -= 1,
-            Event::Start(Tag::Strong) => emphasis_ends.push(source.end - 2),
-            Event::Start(Tag::Emphasis) => emphasis_ends.push(source.end - 1),
-            Event::End(TagEnd::Strong | TagEnd::Emphasis) => {
-                emphasis_ends.pop();
+            Event::Text(value)
+                if source.start >= consumed
+                    && (source.start < last_link_end || !value.contains("://")) =>
+            {
+                line.push(&value, style, link.clone());
             }
-            Event::Text(_) if link_depth == 0 && copied < source.end => {
-                let start = copied.max(source.start);
-                let limit = emphasis_ends.last().copied().unwrap_or(paragraph.len());
-                let end = source.end.min(limit);
-                if start >= end {
-                    continue;
-                }
-                for (offset, _) in paragraph[start..end].match_indices(['h', 'H']) {
-                    let start = start + offset;
-                    let Some(url) = bare_url(&paragraph[..limit], start) else {
-                        continue;
-                    };
-                    let end = start + url.len();
-                    if start >= copied && end > source.end {
-                        delimited.push_str(&paragraph[copied..start]);
-                        delimited.push('<');
-                        delimited.push_str(url);
-                        delimited.push('>');
-                        copied = end;
-                        break;
+            Event::Text(_) => {
+                let from = source.start.max(consumed);
+                let mut start = from;
+                for (offset, _) in paragraph[from..source.end].match_indices(['h', 'H']) {
+                    let pos = from + offset;
+                    if pos >= start
+                        && let Some(url) = bare_url(&paragraph[..limit], pos)
+                    {
+                        line.push(&paragraph[start..pos], style, None);
+                        line.push(url, style.blue().underlined(), Some((pos, Arc::from(url))));
+                        start = pos + url.len();
+                        last_link_end = start;
                     }
                 }
+                consumed = start;
+                if start < source.end {
+                    line.push(&paragraph[start..source.end], style, None);
+                }
             }
             _ => {}
         }
     }
-
-    if copied == 0 {
-        return paragraph;
-    }
-    delimited.push_str(&paragraph[copied..]);
-    delimited
+    (last_link_end > 0).then_some(line)
 }
 
 fn bare_url(text: &str, start: usize) -> Option<&str> {

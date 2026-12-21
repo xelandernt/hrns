@@ -582,7 +582,7 @@ pub(super) fn notice_line(
 
 pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
     if let Some(line) = super::links::parse(text) {
-        return line.spans;
+        return line.into_spans();
     }
     let mut spans = Vec::new();
     let mut rest = text;
