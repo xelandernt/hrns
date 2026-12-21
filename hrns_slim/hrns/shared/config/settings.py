@@ -174,7 +174,7 @@ class TuiSettings(BaseModel):
     sidebar: bool = False
     sidebar_width: int = Field(default=0, ge=0, le=65535)
     show_thoughts: bool = True
-    show_details: bool = True
+    details: Literal["on", "less", "off"] = "off"
     terminal_title: bool = True
 
 

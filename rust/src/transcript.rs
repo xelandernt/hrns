@@ -15,6 +15,7 @@ use crate::acp::{
     ToolDisplay, ToolView,
 };
 use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks};
+use crate::preferences::DetailsMode;
 use entry::{CompactionMeta, Entry, ToolMeta};
 pub use entry::{ManualApproval, Role};
 pub(crate) use entry::{inline as inline_markdown, markdown_heading};
@@ -124,6 +125,7 @@ impl Transcript {
         let ToolView {
             header,
             status,
+            kind,
             shell,
             blocks,
             preview,
@@ -135,6 +137,7 @@ impl Transcript {
         let text = sanitize_summary(header);
         let detail = plain_text_for_blocks(&blocks);
         let mut tool = ToolMeta {
+            kind,
             short: crate::acp::short_header(&text),
             preview,
             summary,
@@ -323,6 +326,7 @@ impl Transcript {
                 ToolView {
                     header: request.title.clone(),
                     status: ToolCallStatus::Pending,
+                    kind: request.kind,
                     shell: request.shell,
                     blocks: request.detail_blocks.clone(),
                     preview: Vec::new(),
@@ -518,14 +522,14 @@ impl Transcript {
         );
     }
 
-    pub fn show_details(&mut self, show: bool) {
-        if self.actions.set_compact(!show) {
+    pub fn set_details_mode(&mut self, mode: DetailsMode) {
+        if self.actions.set_mode(mode) {
             self.measured = 0;
         }
     }
 
-    pub fn details_shown(&self) -> bool {
-        !self.actions.compact()
+    pub fn details_mode(&self) -> DetailsMode {
+        self.actions.mode()
     }
 
     pub fn animating_actions(&self) -> bool {

@@ -1,7 +1,7 @@
 //! Lays a tool call out as a `Name(arguments)` header, a short collapsed result and the
 //! blocks an expanded row or the approval prompt shows.
 
-use agent_client_protocol::v1::schema::ToolCallStatus;
+use agent_client_protocol::v1::schema::{ToolCallStatus, ToolKind};
 
 use crate::highlight::MAX_HIGHLIGHT_BYTES;
 use crate::highlight::diff::{DetailBlock, DiffEntry, sanitize_blocks, unified_diff_rows};
@@ -14,6 +14,7 @@ pub struct ToolDisplay {
     /// Everything inside the parentheses, in full.
     pub arguments: String,
     pub status: ToolCallStatus,
+    pub kind: Option<ToolKind>,
     pub shell: bool,
     /// Whether the call's result is its file changes, so that once it has finished the
     /// text it printed is left out.
@@ -35,6 +36,7 @@ pub struct ToolView {
     /// The whole call as `Name(arguments)`.
     pub header: String,
     pub status: ToolCallStatus,
+    pub kind: Option<ToolKind>,
     pub shell: bool,
     /// Everything an expanded row and the approval prompt show.
     pub blocks: Vec<DetailBlock>,
@@ -283,6 +285,7 @@ impl ToolDisplay {
         ToolView {
             header,
             status: self.status,
+            kind: self.kind,
             shell: self.shell,
             blocks,
             preview,

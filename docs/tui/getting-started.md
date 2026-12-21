@@ -161,7 +161,7 @@ The composer offers four live completion triggers:
 
 ### Transcript & settings
 
-- `/details [on|off|always-on|always-off]` — toggle inline tool/action detail expansion
+- `/details [on|less|off|always-on|always-less|always-off]` — show actions inline, preview the latest two during a run, or show one expandable summary by tool type (default)
 - `/thoughts` — toggle reasoning/thought blocks
 - `/plan` — toggle the agent plan pane
 - `/find <text>` — search the transcript

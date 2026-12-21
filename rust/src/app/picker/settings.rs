@@ -4,7 +4,7 @@ use agent_client_protocol::v1::schema::{
 };
 
 use super::{Picker, Row, Source};
-use crate::app::{App, CODE_MODE_CHOICES, DETAILS_CHOICES};
+use crate::app::{App, CODE_MODE_CHOICES, DETAILS_CHOICES, DetailsMode};
 use crate::preferences::ApprovalMode;
 use crate::{options, theme, transcript::Role};
 
@@ -245,7 +245,7 @@ impl App {
     }
 
     pub(super) fn details_picker_rows(&self) -> Vec<Row> {
-        let shown = self.transcript.details_shown();
+        let mode = self.transcript.details_mode().label();
         let session_override = self
             .session
             .as_deref()
@@ -254,12 +254,10 @@ impl App {
         DETAILS_CHOICES
             .into_iter()
             .map(|(value, label)| {
-                let active = match value {
-                    "on" => session_override && shown,
-                    "off" => session_override && !shown,
-                    "always-on" => !session_override && self.preferences.show_details,
-                    "always-off" => !session_override && !self.preferences.show_details,
-                    _ => false,
+                let active = if session_override {
+                    value == mode
+                } else {
+                    value.strip_prefix("always-") == Some(mode)
                 };
                 Row {
                     value: value.into(),
@@ -274,7 +272,7 @@ impl App {
 
     pub(super) fn settings_picker_rows(&self) -> Vec<Row> {
         let on_off = |value: bool| if value { "on" } else { "off" };
-        let details_state = on_off(self.transcript.details_shown());
+        let details_state = self.transcript.details_mode().label();
         let details_scope = if self
             .session
             .as_deref()
@@ -317,7 +315,7 @@ impl App {
             Row {
                 value: "details".into(),
                 label: format!("Agent actions · {details_state} ({details_scope})"),
-                detail: "Toggle agent action visibility for this session".into(),
+                detail: "Cycle agent action visibility for this session".into(),
                 active: false,
                 session: None,
             },
@@ -363,10 +361,10 @@ impl App {
             "sidebar" => self.toggle_sidebar(),
             "thoughts" => self.toggle_thoughts(),
             "details" => {
-                let next = if self.transcript.details_shown() {
-                    "off"
-                } else {
-                    "on"
+                let next = match self.transcript.details_mode() {
+                    DetailsMode::On => "less",
+                    DetailsMode::Less => "off",
+                    DetailsMode::Off => "on",
                 };
                 self.apply_details(next);
             }

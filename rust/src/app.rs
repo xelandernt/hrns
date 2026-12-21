@@ -39,7 +39,7 @@ use crate::elicitation::{ElicitationReply, ElicitationState};
 #[cfg(not(target_family = "wasm"))]
 use crate::mcp_types::AuthAction;
 use crate::mcp_types::{ConsentDecision, Health};
-use crate::preferences::{ApprovalKey, ApprovalMode, Preferences};
+use crate::preferences::{ApprovalKey, ApprovalMode, DetailsMode, Preferences};
 use crate::skills::Skill;
 use crate::subagents::SubAgent;
 use crate::theme::{self, Palette};
@@ -339,7 +339,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/permissions", "Show or set the approval mode"),
     ("/code-mode", "Configure Code Mode for this or all sessions"),
     ("/yolo", "Auto-approve tools and collapse agent actions"),
-    ("/details", "Show or collapse agent actions"),
+    ("/details", "Choose how much agent activity to show"),
     ("/settings", "Show or set terminal settings"),
     ("/theme", "Show or select a theme"),
     ("/mcp", "Show MCP server health"),
@@ -368,10 +368,12 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/agent", "Run an advertised agent command"),
 ];
 
-const DETAILS_CHOICES: [(&str, &str); 4] = [
+const DETAILS_CHOICES: [(&str, &str); 6] = [
     ("on", "On for this session"),
+    ("less", "Less for this session"),
     ("off", "Off for this session"),
     ("always-on", "Always on"),
+    ("always-less", "Always less"),
     ("always-off", "Always off"),
 ];
 
@@ -477,7 +479,7 @@ pub struct App {
     attachment_reads: usize,
     features: AgentFeatures,
     session_inputs: HashMap<String, SessionInput>,
-    session_details: HashMap<String, bool>,
+    session_details: HashMap<String, DetailsMode>,
     auth_methods: Vec<AuthMethod>,
     loaded: bool,
     /// The current session produced a user turn, so quitting keeps it.
@@ -561,7 +563,7 @@ impl App {
     ) -> Self {
         let mut transcript = Transcript::new();
         transcript.show_thoughts(preferences.show_thoughts);
-        transcript.show_details(preferences.show_details);
+        transcript.set_details_mode(preferences.details);
         let theme = startup
             .theme
             .filter(|name| theme::NAMES.contains(&name.as_str()))

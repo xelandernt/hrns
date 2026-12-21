@@ -47,7 +47,7 @@ pub(super) struct ChildSession {
 impl ChildSession {
     fn new(session_id: String) -> Self {
         let mut transcript = Transcript::new();
-        transcript.show_details(true);
+        transcript.set_details_mode(super::DetailsMode::On);
         Self {
             title: session_id.clone(),
             session_id,
@@ -431,6 +431,7 @@ impl App {
             name: "Agent".into(),
             arguments,
             status,
+            kind: None,
             shell: false,
             edit: false,
             input,

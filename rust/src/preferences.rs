@@ -98,13 +98,42 @@ impl ApprovalMode {
     }
 }
 
+/// How much of each action block the transcript shows by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetailsMode {
+    On,
+    Less,
+    #[default]
+    Off,
+}
+
+impl DetailsMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "on" => Some(Self::On),
+            "less" => Some(Self::Less),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Less => "less",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub sidebar: bool,
     pub sidebar_width: u16,
     pub show_thoughts: bool,
-    pub show_details: bool,
+    pub details: DetailsMode,
     /// Mirror the session title into the terminal window/tab title (native TUI only).
     pub terminal_title: bool,
     pub theme: Option<String>,
@@ -116,7 +145,7 @@ impl Default for Preferences {
             sidebar: false,
             sidebar_width: 0,
             show_thoughts: true,
-            show_details: true,
+            details: DetailsMode::default(),
             terminal_title: true,
             theme: None,
         }
