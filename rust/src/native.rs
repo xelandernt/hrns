@@ -435,6 +435,7 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let position = app.draw(frame, animation_tick);
                     quit.draw(frame, &app.palette());
                     if !quit.active() {
+                        app.annotate_transcript_links(frame);
                         cursor = position;
                     }
                 })?;

@@ -170,6 +170,7 @@ pub(super) struct ToolMeta {
 
 #[cfg(not(target_family = "wasm"))]
 pub(super) struct LinkRange {
+    pub span: usize,
     pub columns: Range<usize>,
     pub url: String,
 }

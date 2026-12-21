@@ -459,6 +459,7 @@ impl Transcript {
                 {
                     let prefix = indent.width() + entry.preview_prefix_width(usize::from(width));
                     visible.links.extend(links.iter().map(|link| VisibleLink {
+                        id: (index, entry.rows[text_row].start, link.span),
                         row: visible.lines.len() as u16,
                         columns: prefix + link.columns.start..prefix + link.columns.end,
                         url: &link.url,
@@ -598,6 +599,7 @@ impl Transcript {
 
 #[cfg(not(target_family = "wasm"))]
 pub struct VisibleLink<'a> {
+    pub id: (usize, usize, usize),
     pub row: u16,
     pub columns: Range<usize>,
     pub url: &'a str,
@@ -785,6 +787,7 @@ impl MarkdownLayout {
                     .find_map(|&(span, url)| (span == index).then_some(url).flatten())
                 {
                     row_links.push(LinkRange {
+                        span: index,
                         columns: text[row.start..start].width()..text[row.start..end].width(),
                         url: url.to_owned(),
                     });

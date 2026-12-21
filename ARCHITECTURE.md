@@ -96,9 +96,10 @@ input. Deployments that need those capabilities use the native client.
 
 The native TUI keeps the caret hidden during screen updates and moves it to the
 composer before showing it. Click transcript HTTP(S) links to open them in the
-default browser. Drag to select transcript text and copy with Ctrl+C on Windows
-and Linux, or Command+C on macOS when the terminal forwards that shortcut. Two
-Ctrl+C presses within one second open the normal quit flow.
+default browser. The TUI supplies OSC 8 hyperlink metadata so compatible terminals
+can provide their own link hover behavior. Drag to select transcript text and copy
+with Ctrl+C on Windows and Linux, or Command+C on macOS when the terminal forwards
+that shortcut. Two Ctrl+C presses within one second open the normal quit flow.
 
 Native clipboard actions, including transcript selection, `/copy`, and `/btw` copy,
 run in the TUI client.

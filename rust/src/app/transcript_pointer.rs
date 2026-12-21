@@ -1,6 +1,9 @@
+use std::fmt::Write as _;
+use std::num::NonZeroU16;
 use std::ops::Range;
 
 use ratatui::Frame;
+use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
@@ -20,6 +23,7 @@ pub(super) struct TranscriptPointer {
 }
 
 struct Link {
+    id: (usize, usize, usize),
     y: u16,
     columns: Range<usize>,
     url: String,
@@ -55,8 +59,10 @@ impl TranscriptPointer {
                 .iter()
                 .filter(|link| link.row < area.height)
                 .map(|link| Link {
+                    id: link.id,
                     y: area.y + link.row,
-                    columns: x + link.columns.start..x + link.columns.end,
+                    columns: x + link.columns.start
+                        ..(x + link.columns.end).min(usize::from(area.right())),
                     url: link.url.to_owned(),
                 }),
         );
@@ -119,6 +125,39 @@ impl TranscriptPointer {
 }
 
 impl App {
+    /// Attach OSC 8 metadata after rendering and selection have read the plain cells.
+    pub fn annotate_transcript_links(&self, frame: &mut Frame) {
+        let buffer = frame.buffer_mut();
+        let mut symbol = String::new();
+        for link in &self.transcript_pointer.links {
+            let (entry, line, span) = link.id;
+            symbol.clear();
+            let _ = write!(
+                symbol,
+                "\x1b]8;id=hrns-{entry}-{line}-{span};{}\x1b\\",
+                link.url
+            );
+            let prefix_len = symbol.len();
+            let mut column = link.columns.start;
+            while column < link.columns.end {
+                let cell = &mut buffer[(column as u16, link.y)];
+                let text = cell.symbol();
+                let width = NonZeroU16::new(text.width() as u16).unwrap_or(NonZeroU16::MIN);
+                column += usize::from(width.get());
+                if column > link.columns.end {
+                    break;
+                }
+
+                // Wrap each cell so a partial redraw never leaks an active link to other cells.
+                symbol.truncate(prefix_len);
+                symbol.push_str(text);
+                symbol.push_str("\x1b]8;;\x1b\\");
+                cell.set_symbol(&symbol)
+                    .set_diff_option(CellDiffOption::ForcedWidth(width));
+            }
+        }
+    }
+
     pub fn native_pointer_down(&mut self, position: Position) -> bool {
         let pointer = &mut self.transcript_pointer;
         let cleared = pointer.selection.is_some();
