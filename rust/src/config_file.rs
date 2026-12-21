@@ -83,8 +83,12 @@ pub fn load_preferences(explicit: Option<&Path>) -> io::Result<Preferences> {
     if let Some(show_thoughts) = tui.get("show_thoughts").and_then(Item::as_bool) {
         preferences.show_thoughts = show_thoughts;
     }
-    if let Some(show_details) = tui.get("show_details").and_then(Item::as_bool) {
-        preferences.show_details = show_details;
+    if let Some(details) = tui
+        .get("details")
+        .and_then(Item::as_str)
+        .and_then(crate::preferences::DetailsMode::parse)
+    {
+        preferences.details = details;
     }
     if let Some(terminal_title) = tui.get("terminal_title").and_then(Item::as_bool) {
         preferences.terminal_title = terminal_title;
@@ -126,10 +130,10 @@ pub fn save_preferences(explicit: Option<&Path>, preferences: &Preferences) -> i
         } else {
             tui.insert("show_thoughts", value(preferences.show_thoughts));
         }
-        if preferences.show_details == defaults.show_details {
-            tui.remove("show_details");
+        if preferences.details == defaults.details {
+            tui.remove("details");
         } else {
-            tui.insert("show_details", value(preferences.show_details));
+            tui.insert("details", value(preferences.details.label()));
         }
         if preferences.terminal_title == defaults.terminal_title {
             tui.remove("terminal_title");

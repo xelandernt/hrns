@@ -84,12 +84,12 @@ impl App {
                 self.client_io = client_io;
                 let session_changed = self.session.as_deref() != Some(&session);
                 if !loaded || session_changed {
-                    let show_details = self
+                    let details = self
                         .session_details
                         .get(&session)
                         .copied()
-                        .unwrap_or(self.preferences.show_details);
-                    self.transcript.show_details(show_details);
+                        .unwrap_or(self.preferences.details);
+                    self.transcript.set_details_mode(details);
                 }
                 if session_changed {
                     self.pending_prompts.clear();
@@ -398,12 +398,12 @@ impl App {
                 self.child_sessions.clear();
                 self.selected_provider = None;
                 self.loaded = true;
-                if let Some(show) = self
+                if let Some(mode) = self
                     .session
                     .as_deref()
                     .and_then(|previous| self.session_details.get(previous).copied())
                 {
-                    self.session_details.insert(session.clone(), show);
+                    self.session_details.insert(session.clone(), mode);
                 }
                 if self
                     .session

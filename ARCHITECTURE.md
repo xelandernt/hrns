@@ -472,16 +472,16 @@ origin; local daemon identity uses the session store instead of the daemon's
 transient port). The built-in themes are `dark` and `light`.
 
 The Ratatui transcript groups tool calls and reasoning between user and agent
-messages. With details off, the active block shows its action count, an
-animated indicator and a preview of its latest two actions. For live turns
-initiated by the client, the elapsed time runs from the first action until the
-next message or the end of the turn. The clickable summary retains the final
-count and elapsed time.
-Pending approvals and transcript notices stay visible. The transcript retains
-the actions for expansion and search. `/details on`, `/details off` and `/yolo`
-change visibility for the current session. `/details always-on` and
-`/details always-off` save the client default in the TUI state. The initial
-default is on. Bare `/details` opens a picker for the four visibility options.
+messages. The default `off` mode shows one live, expandable line per block,
+counting finished tools by type using their ACP kinds. The `less` mode shows
+the latest two actions in the active block and collapses the block when it
+finishes. Its heading keeps the action count and, for client-initiated live
+turns, the elapsed time. The `on` mode shows actions inline.
+
+Pending approvals and transcript notices stay visible. Both collapsed modes
+retain actions for expansion and search. Bare `/details` opens a picker with
+session choices (`on`, `less`, `off`) and saved defaults (`always-on`,
+`always-less`, `always-off`). `/yolo` selects `off` for the current session.
 
 ACP `plan_update` (`items` and `markdown`, with optional `path`) and `plan_removed`
 notifications populate the Plan panel. Plans are tracked by `planId`, displaying

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use agent_client_protocol::v1::schema::ToolCallStatus;
+use agent_client_protocol::v1::schema::{ToolCallStatus, ToolKind};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 
@@ -157,6 +157,7 @@ fn format_compact_count(value: u64) -> String {
 
 /// What a tool entry shows besides its full header and its expanded details.
 pub(super) struct ToolMeta {
+    pub(super) kind: Option<ToolKind>,
     /// One-line form of a header that is long or spans lines; shown while collapsed.
     pub(super) short: Option<String>,
     /// The few result lines a collapsed tool shows.

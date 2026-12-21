@@ -276,9 +276,10 @@ impl App {
             "/yolo" => {
                 finish_draft(self);
                 if self.set_approval_mode(ApprovalMode::All) {
-                    self.transcript.show_details(false);
+                    self.transcript.set_details_mode(super::DetailsMode::Off);
                     if let Some(session) = &self.session {
-                        self.session_details.insert(session.clone(), false);
+                        self.session_details
+                            .insert(session.clone(), super::DetailsMode::Off);
                     }
                 }
             }
@@ -688,35 +689,29 @@ impl App {
     }
 
     pub(super) fn apply_details(&mut self, choice: &str) {
-        let (show, save) = match choice {
-            "on" => (true, false),
-            "off" => (false, false),
-            "always-on" => (true, true),
-            "always-off" => (false, true),
-            _ => {
-                self.transcript.push(
-                    Role::Warning,
-                    "Use /details on · off · always-on · always-off".into(),
-                );
-                return;
-            }
+        let saved_choice = choice.strip_prefix("always-");
+        let Some(mode) = super::DetailsMode::parse(saved_choice.unwrap_or(choice)) else {
+            self.transcript.push(
+                Role::Warning,
+                "Use /details on · less · off · always-on · always-less · always-off".into(),
+            );
+            return;
         };
-        self.transcript.show_details(show);
-        if save {
-            self.preferences.show_details = show;
+        self.transcript.set_details_mode(mode);
+        let scope = if saved_choice.is_some() {
+            self.preferences.details = mode;
             self.save_preferences();
             if let Some(session) = &self.session {
                 self.session_details.remove(session);
             }
-        } else if let Some(session) = &self.session {
-            self.session_details.insert(session.clone(), show);
-        }
-        let scope = if save {
             "saved default"
         } else {
+            if let Some(session) = &self.session {
+                self.session_details.insert(session.clone(), mode);
+            }
             "this session"
         };
-        self.command_status = Some(format!("Details {} · {scope}", on_off(show)));
+        self.command_status = Some(format!("Details {} · {scope}", mode.label()));
     }
 
     fn print_settings(&mut self) {

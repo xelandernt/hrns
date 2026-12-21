@@ -406,7 +406,7 @@ impl Transcript {
                 let is_action_heading = !self.headless && entry_row == 0 && entry.action_heading;
                 let mut line =
                     if is_action_heading && let Some(heading) = self.actions.layout(index).0 {
-                        heading.line(palette, animation_tick)
+                        heading.line(&self.entries[index..], palette, animation_tick)
                     } else {
                         let line_row = if self.headless {
                             entry_row
