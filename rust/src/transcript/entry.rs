@@ -169,12 +169,21 @@ pub(super) struct ToolMeta {
     pub(super) preview_lines: usize,
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct LinkRange {
+    pub span: usize,
+    pub columns: Range<usize>,
+    pub url: std::sync::Arc<str>,
+}
+
 pub(super) struct Entry {
     pub(super) role: Role,
     pub(super) text: String,
     pub(super) rows: Vec<Range<usize>>,
     pub(super) code_rows: Vec<bool>,
     pub(super) highlighted_rows: BTreeMap<usize, Line<'static>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) link_rows: BTreeMap<usize, Vec<LinkRange>>,
     pub(super) code_cache: BTreeMap<usize, IncrementalCodeHighlighter>,
     pub(super) table_rows: BTreeMap<usize, Line<'static>>,
     pub(super) detail: Option<String>,
@@ -573,21 +582,12 @@ pub(super) fn notice_line(
 }
 
 pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
+    if let Some(line) = super::links::parse(text) {
+        return line.into_spans();
+    }
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some((label, url, tail)) = link(rest) {
-            spans.push(Span::styled(
-                label,
-                Style::default().add_modifier(ratatui::style::Modifier::UNDERLINED),
-            ));
-            if !url.is_empty() {
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(url, Style::default().fg(Color::Blue)));
-            }
-            rest = tail;
-            continue;
-        }
         if let Some(tail) = rest.strip_prefix("**")
             && let Some(end) = tail.find("**")
         {
@@ -632,12 +632,4 @@ pub(crate) fn markdown_heading(text: &str) -> Option<&str> {
     let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
     ((1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' '))
         .then(|| trimmed[hashes..].trim_start())
-}
-
-fn link(text: &str) -> Option<(&str, &str, &str)> {
-    let tail = text.strip_prefix('[')?;
-    let close = tail.find("](")?;
-    let rest = &tail[close + 2..];
-    let end = rest.find(')')?;
-    Some((&tail[..close], &rest[..end], &rest[end + 1..]))
 }

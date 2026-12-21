@@ -18,8 +18,13 @@ use crossterm::event::{
     EnableFocusChange, EnableMouseCapture, MouseButton, MouseEventKind,
 };
 use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::style::Print;
 use futures::channel::mpsc;
+use ratatui::backend::Backend;
 use ratatui::layout::Position;
 
 use crate::acp::{
@@ -387,18 +392,13 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
         app.event(Event::Warning(warning));
     }
     let result = (|| -> io::Result<()> {
-        crossterm::execute!(
-            stdout(),
-            EnableBracketedPaste,
-            EnableFocusChange,
-            EnableMouseCapture,
-            Print(MOUSE_ENCODING)
-        )?;
+        enable_terminal_modes()?;
         let mut dirty = true;
         let started = Instant::now();
         let mut next_refresh = started + Duration::from_secs(2);
         let mut last_draw_tick = 0;
         let mut quit = quit::Quit::default();
+        let mut last_interrupt = None;
         loop {
             for _ in 0..256 {
                 let Ok(update) = event_rx.try_recv() else {
@@ -427,12 +427,29 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
             effects.title.show(app.terminal_title());
             let animation_tick = started.elapsed().as_millis() / ACTION_FRAME_MILLIS;
             if dirty || (animation_tick != last_draw_tick && app.animating()) {
+                // Ratatui shows the cursor before moving it. Keep it hidden through the
+                // diff so Windows does not briefly show it at the last changed cell.
+                terminal.hide_cursor()?;
+                let mut cursor = None;
                 terminal.draw(|frame| {
-                    app.draw(frame, animation_tick);
+                    let position = app.draw(frame, animation_tick);
                     quit.draw(frame, &app.palette());
+                    if !quit.active() {
+                        app.annotate_transcript_links(frame);
+                        cursor = position;
+                    }
                 })?;
+                if let Some(position) = cursor {
+                    terminal.set_cursor_position(position)?;
+                    terminal.show_cursor()?;
+                    Backend::flush(terminal.backend_mut())?;
+                }
                 last_draw_tick = animation_tick;
                 dirty = false;
+            }
+            if last_interrupt.is_some_and(|time: Instant| time.elapsed() > Duration::from_secs(1)) {
+                last_interrupt = None;
+                dirty |= app.show_quit_hint(false);
             }
             if !event::poll(Duration::from_millis(16))? {
                 continue;
@@ -444,11 +461,41 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
                         dirty = true;
                         continue;
                     }
-                    if matches!(key.code, KeyCode::Char('c' | 'q'))
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
+                    let ctrl_c =
+                        key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
+                    if ctrl_c {
+                        if key.kind != KeyEventKind::Press {
+                            continue;
+                        }
+                        if last_interrupt
+                            .take()
+                            .is_some_and(|time| time.elapsed() <= Duration::from_secs(1))
+                        {
+                            app.show_quit_hint(false);
+                            quit.open(&app);
+                        } else {
+                            last_interrupt = Some(Instant::now());
+                            if cfg!(target_os = "macos") || !app.copy_transcript_selection() {
+                                app.show_quit_hint(true);
+                            }
+                        }
+                        dirty = true;
+                        continue;
+                    }
+                    last_interrupt = None;
+                    dirty |= app.show_quit_hint(false);
+                    if key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::CONTROL {
                         quit.open(&app);
                         dirty = true;
+                        continue;
+                    }
+                    if cfg!(target_os = "macos")
+                        && key.code == KeyCode::Char('c')
+                        && key.modifiers == KeyModifiers::SUPER
+                    {
+                        if key.kind == KeyEventKind::Press {
+                            dirty |= app.copy_transcript_selection();
+                        }
                         continue;
                     }
                     if let Some(key) = translate(key) {
@@ -470,12 +517,14 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
                     dirty |= match mouse.kind {
                         MouseEventKind::ScrollUp => app.pointer_scroll(position, -3),
                         MouseEventKind::ScrollDown => app.pointer_scroll(position, 3),
-                        MouseEventKind::Down(MouseButton::Left) => app.pointer_down(position),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            app.native_pointer_down(position)
+                        }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            app.pointer_drag(position) | app.pointer_move(position)
+                            app.native_pointer_drag(position) | app.pointer_move(position)
                         }
                         MouseEventKind::Up(MouseButton::Left) => {
-                            app.pointer_up(position) | app.pointer_move(position)
+                            app.native_pointer_up(position) | app.pointer_move(position)
                         }
                         MouseEventKind::Moved => app.pointer_move(position),
                         _ => false,
@@ -485,6 +534,10 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
                     // Windows Terminal and ConPTY drop mouse modes on focus changes, as do some
                     // other terminals; re-assert them the way OpenCode's terminal does.
                     crossterm::execute!(stdout(), EnableMouseCapture, Print(MOUSE_ENCODING))?;
+                }
+                TerminalEvent::FocusLost => {
+                    last_interrupt = None;
+                    dirty |= app.show_quit_hint(false);
                 }
                 TerminalEvent::Resize(_, _) => dirty = true,
                 _ => {}
@@ -909,13 +962,7 @@ fn run_terminal_auth(
     if let Ok(reinit) = init_terminal() {
         *terminal = reinit;
     }
-    let _ = crossterm::execute!(
-        stdout(),
-        EnableBracketedPaste,
-        EnableFocusChange,
-        EnableMouseCapture,
-        Print(MOUSE_ENCODING)
-    );
+    let _ = enable_terminal_modes();
     let _ = terminal.clear();
 
     let status = status?;
@@ -926,7 +973,30 @@ fn run_terminal_auth(
     }
 }
 
+fn enable_terminal_modes() -> io::Result<()> {
+    #[cfg(unix)]
+    crossterm::execute!(
+        stdout(),
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+        )
+    )?;
+
+    crossterm::execute!(
+        stdout(),
+        EnableBracketedPaste,
+        EnableFocusChange,
+        EnableMouseCapture,
+        Print(MOUSE_ENCODING)
+    )
+}
+
 fn disable_terminal_modes() -> io::Result<()> {
+    #[cfg(unix)]
+    let keyboard = crossterm::execute!(stdout(), PopKeyboardEnhancementFlags);
+    #[cfg(not(unix))]
+    let keyboard = Ok(());
     let mouse = crossterm::execute!(stdout(), DisableMouseCapture);
     let rest = crossterm::execute!(
         stdout(),
@@ -934,7 +1004,7 @@ fn disable_terminal_modes() -> io::Result<()> {
         DisableBracketedPaste,
         DisableFocusChange
     );
-    mouse.and(rest)
+    keyboard.and(mouse).and(rest)
 }
 
 fn prepare_export_base(app: &App, explicit: Option<&str>, default_name: &str) -> (PathBuf, bool) {

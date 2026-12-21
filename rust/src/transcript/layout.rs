@@ -11,7 +11,10 @@ use crate::theme::Palette;
 
 use super::Transcript;
 use super::actions::ActionRows;
-use super::entry::{ManualApproval, Role};
+#[cfg(not(target_family = "wasm"))]
+use super::entry::LinkRange;
+use super::entry::{ManualApproval, Role, markdown_heading};
+use super::links;
 use super::table;
 
 pub(super) enum AnchorRow {
@@ -388,6 +391,10 @@ impl Transcript {
             }
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        {
+            visible.top = self.top;
+        }
         let mut row = self.top;
         let mut index = self.entries.partition_point(|entry| entry.end <= row);
         let animation_tick = self.animating_actions().then_some(animation_tick);
@@ -404,21 +411,21 @@ impl Transcript {
             while row < entry.end {
                 let entry_row = row - start;
                 let is_action_heading = !self.headless && entry_row == 0 && entry.action_heading;
+                let line_row = if self.headless {
+                    entry_row
+                        + usize::from(
+                            entry
+                                .role
+                                .label(palette, entry.expanded, entry.has_detail())
+                                .is_some(),
+                        )
+                } else {
+                    entry_row.saturating_sub(usize::from(entry.action_heading))
+                };
                 let mut line =
                     if is_action_heading && let Some(heading) = self.actions.layout(index).0 {
                         heading.line(&self.entries[index..], palette, animation_tick)
                     } else {
-                        let line_row = if self.headless {
-                            entry_row
-                                + usize::from(
-                                    entry
-                                        .role
-                                        .label(palette, entry.expanded, entry.has_detail())
-                                        .is_some(),
-                                )
-                        } else {
-                            entry_row.saturating_sub(usize::from(entry.action_heading))
-                        };
                         entry.line(line_row, palette, animation_tick, is_command)
                     };
                 let indent = entry
@@ -440,6 +447,42 @@ impl Transcript {
                         );
                     }
                 }
+                #[cfg(not(target_family = "wasm"))]
+                let mut copy_row = CopyRow::default();
+                #[cfg(not(target_family = "wasm"))]
+                if !is_action_heading
+                    && let Some(text_row) = line_row.checked_sub(usize::from(
+                        entry.heading_rows() > usize::from(entry.action_heading),
+                    ))
+                    && let Some(source) = entry.rows.get(text_row)
+                {
+                    let prefix = indent.width() + entry.preview_prefix_width(usize::from(width));
+                    if let Some(links) = entry.link_rows.get(&text_row) {
+                        visible.links.extend(links.iter().map(|link| VisibleLink {
+                            id: (index, source.start, link.span),
+                            row: visible.lines.len() as u16,
+                            columns: prefix + link.columns.start..prefix + link.columns.end,
+                            url: &link.url,
+                        }));
+                    }
+
+                    if text_row > 0 && !entry.table_rows.contains_key(&text_row) {
+                        let previous_row = text_row - 1;
+                        let previous = &entry.rows[previous_row];
+                        copy_row.continues = !entry.table_rows.contains_key(&previous_row)
+                            && (previous.end == source.start
+                                || (previous == source
+                                    && !source.is_empty()
+                                    && entry.highlighted_rows.contains_key(&text_row)));
+                        copy_row.prefix = (prefix
+                            + match entry.role {
+                                Role::Tool => 4 + 2 * usize::from(entry.approval.is_some()),
+                                Role::Compaction => 4,
+                                Role::Command(_) => 2,
+                                _ => 0,
+                            }) as u16;
+                    }
+                }
                 if entry.role == Role::User && entry_row < content_rows {
                     if line.width() == 0 {
                         line.spans.push(Span::raw(" "));
@@ -456,6 +499,11 @@ impl Transcript {
                     visible
                         .notice_borders
                         .push(((row - self.top) as u16, color));
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    copy_row.width = line.width().min(usize::from(width)) as u16;
+                    visible.copy_rows.push(copy_row);
                 }
                 visible.lines.push(line);
                 if visible.lines.len() == usize::from(height) {
@@ -506,6 +554,8 @@ impl Transcript {
             );
             entry.table_rows.clear();
             entry.highlighted_rows.clear();
+            #[cfg(not(target_family = "wasm"))]
+            entry.link_rows.clear();
             if entry.role == Role::Thought && !entry.expanded {
                 entry.rows.clear();
                 entry.code_rows.clear();
@@ -516,6 +566,10 @@ impl Transcript {
                 entry.rows = layout.rows;
                 entry.code_rows = layout.code_rows;
                 entry.highlighted_rows = layout.highlighted_rows;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    entry.link_rows = layout.link_rows;
+                }
                 entry.table_rows = layout.table_rows;
             } else {
                 let indent = match entry.role {
@@ -566,8 +620,30 @@ impl Transcript {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub struct VisibleLink<'a> {
+    pub id: (usize, usize, usize),
+    pub row: u16,
+    pub columns: Range<usize>,
+    pub url: &'a std::sync::Arc<str>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CopyRow {
+    pub width: u16,
+    pub prefix: u16,
+    pub continues: bool,
+}
+
 #[derive(Default)]
 pub struct VisibleTranscript<'a> {
+    #[cfg(not(target_family = "wasm"))]
+    pub top: usize,
+    #[cfg(not(target_family = "wasm"))]
+    pub links: Vec<VisibleLink<'a>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) copy_rows: Vec<CopyRow>,
     pub lines: Vec<Line<'a>>,
     pub notice_borders: Vec<(u16, Color)>,
 }
@@ -577,6 +653,8 @@ pub(super) struct MarkdownLayout {
     rows: Vec<Range<usize>>,
     code_rows: Vec<bool>,
     highlighted_rows: BTreeMap<usize, Line<'static>>,
+    #[cfg(not(target_family = "wasm"))]
+    link_rows: BTreeMap<usize, Vec<LinkRange>>,
     table_rows: BTreeMap<usize, Line<'static>>,
 }
 
@@ -675,6 +753,12 @@ impl MarkdownLayout {
                 continue;
             }
 
+            let trimmed = highlight::strip_line_ending(line);
+            if (trimmed.contains("://") || trimmed.contains("]("))
+                && self.push_link_line(trimmed, line_start, width)
+            {
+                continue;
+            }
             for range in wrap(line, width) {
                 self.rows
                     .push(line_start + range.start..line_start + range.end);
@@ -685,6 +769,57 @@ impl MarkdownLayout {
         if let Some(unclosed) = fence {
             self.flush_code_block(unclosed, width, palette, code_cache);
         }
+    }
+
+    fn push_link_line(&mut self, source: &str, start: usize, width: usize) -> bool {
+        let heading = markdown_heading(source);
+        let Some(linked) = links::parse(heading.unwrap_or(source)) else {
+            return false;
+        };
+        let text = &linked.text;
+        let mut runs = linked.runs.as_slice();
+        let mut rows = wrap(text, width);
+        if rows.is_empty() {
+            rows.push(0..0);
+        }
+        for row in rows {
+            let mut styled = Vec::new();
+            #[cfg(not(target_family = "wasm"))]
+            let mut row_links: Vec<LinkRange> = Vec::new();
+            runs = &runs[runs.partition_point(|run| run.bytes.end <= row.start)..];
+            for run in runs.iter().take_while(|run| run.bytes.start < row.end) {
+                let start = run.bytes.start.max(row.start);
+                let end = run.bytes.end.min(row.end);
+                styled.push(Span::styled(text[start..end].to_owned(), run.style));
+                #[cfg(not(target_family = "wasm"))]
+                if let Some((id, url)) = &run.link {
+                    let columns = text[row.start..start].width()..text[row.start..end].width();
+                    if let Some(previous) = row_links.last_mut()
+                        && previous.span == *id
+                        && previous.columns.end == columns.start
+                    {
+                        previous.columns.end = columns.end;
+                    } else {
+                        row_links.push(LinkRange {
+                            span: *id,
+                            columns,
+                            url: url.clone(),
+                        });
+                    }
+                }
+            }
+            let row_index = self.rows.len();
+            let mut line = Line::from(styled);
+            if heading.is_some() {
+                line = line.bold();
+            }
+            self.highlighted_rows.insert(row_index, line);
+            #[cfg(not(target_family = "wasm"))]
+            self.link_rows.insert(row_index, row_links);
+            self.rows.push(start..start + source.len());
+            self.code_rows.push(false);
+        }
+        true
     }
 
     fn flush_code_block(

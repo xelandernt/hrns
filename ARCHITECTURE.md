@@ -94,7 +94,16 @@ browser advertises no client filesystem, terminal or MCP capability and serves
 no workspace callback; only its own file chooser and clipboard act on user
 input. Deployments that need those capabilities use the native client.
 
-Native clipboard actions, including `/copy` and `/btw` copy, run in the TUI client.
+The native TUI keeps the caret hidden during screen updates and moves it to the
+composer before showing it. Click transcript HTTP(S) links to open them in the
+default browser. The TUI supplies OSC 8 hyperlink metadata so compatible terminals
+can provide their own link hover behavior. Drag to select transcript text and copy
+with Ctrl+C on Windows and Linux, or Command+C on macOS when the terminal forwards
+that shortcut. Copying reply text joins viewport wraps and preserves source line
+breaks. Two Ctrl+C presses within one second open the normal quit flow.
+
+Native clipboard actions, including transcript selection, `/copy`, and `/btw` copy,
+run in the TUI client.
 Local Windows sessions use the system clipboard via `arboard` and fall back to OSC 52
 if that write fails. Local macOS sessions use `pbcopy`; SSH sessions and other native
 platforms send OSC 52 to the terminal. The TUI distinguishes a successful native or
@@ -1696,6 +1705,10 @@ loading and host invocation.
    `_build_harness_skills` selects `duplicate_names='keep_first'` and
    `_adopt_first_package` assigns the winning library's bundled files. Review these
    integration methods when upgrading the skills dependency.
+
+`build_agent()` uses the `hrns` skill catalog as its single source of skills,
+including when called with a custom `Coder`. The catalog resolves and
+deduplicates library paths in precedence order before discovery.
 
 The catalog and prompt references use ACP `_meta["hrns/skills"]`. The client sends a
 skill ID; the server validates it against the session catalog and prepends instructions

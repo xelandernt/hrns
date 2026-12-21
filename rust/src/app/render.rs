@@ -29,7 +29,7 @@ const PROMPT_MARKER_WIDTH: u16 = 2;
 const TRANSCRIPT_AND_STATUS_ROWS: u16 = 2;
 
 impl App {
-    pub fn draw(&mut self, frame: &mut Frame, animation_tick: u128) {
+    pub fn draw(&mut self, frame: &mut Frame, animation_tick: u128) -> Option<Position> {
         let palette = self.palette();
         let area = frame.area();
         frame.render_widget(
@@ -47,8 +47,11 @@ impl App {
         {
             self.viewport.clear_geometry();
             self.plan_panel.clear_geometry();
-            self.draw_agents(frame, area, picker, &palette);
-            return;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.transcript_pointer = Default::default();
+            }
+            return self.draw_agents(frame, area, picker, &palette);
         }
         let consent_active = !credential_input && !self.mcp_consent.is_empty();
         let modal_elicitation =
@@ -248,6 +251,23 @@ impl App {
                 animation_tick,
                 is_local_command,
             );
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if credential_input
+                    || self.picker.is_some()
+                    || self.providers.is_some()
+                    || self.btw.is_some()
+                    || modal_elicitation
+                {
+                    self.transcript_pointer = Default::default();
+                } else {
+                    self.transcript_pointer.set_view(
+                        self.viewport.area,
+                        self.session.as_deref(),
+                        &visible,
+                    );
+                }
+            }
             frame.render_widget(
                 Text::from(visible.lines).style(
                     Style::default()
@@ -256,6 +276,8 @@ impl App {
                 ),
                 transcript,
             );
+            #[cfg(not(target_family = "wasm"))]
+            self.transcript_pointer.paint(frame);
             if transcript.x > area.x {
                 for (row, color) in visible.notice_borders {
                     frame.buffer_mut().set_string(
@@ -423,6 +445,7 @@ impl App {
         }
         let input = block.inner(composer);
         frame.render_widget(block, composer);
+        let mut cursor = None;
         if input.width > PROMPT_MARKER_WIDTH && input.height > 0 {
             let [prompt, input] =
                 Layout::horizontal([Constraint::Length(PROMPT_MARKER_WIDTH), Constraint::Min(1)])
@@ -437,7 +460,7 @@ impl App {
             };
             frame.render_widget(Paragraph::new(text).scroll((scroll, 0)), input);
             if prompt_active {
-                frame.set_cursor_position(Position::new(input.x + column, input.y + row - scroll));
+                cursor = Some(Position::new(input.x + column, input.y + row - scroll));
             }
         }
         let status_hint = if self.mcp_consent.front().is_some() {
@@ -538,6 +561,7 @@ impl App {
         {
             self.draw_btw(frame, area, &palette, animation_tick);
         }
+        cursor
     }
 
     fn composer_text(&self, rows: Vec<Range<usize>>, palette: &Palette) -> Text<'_> {

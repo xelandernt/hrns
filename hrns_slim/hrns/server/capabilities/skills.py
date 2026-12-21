@@ -129,7 +129,7 @@ class Skills(SkillsCapability[AgentDepsT]):
     ) -> None:
         if not libraries and not skills:
             raise ValueError("Skills needs at least one library directory or programmatic skill.")
-        self.libraries = tuple(Path(path) for path in libraries)
+        self.libraries = tuple(dict.fromkeys(Path(path).resolve() for path in libraries))
         self.cwd = Path(cwd)
         self._catalog: SkillCatalog | None = None
         self._programmatic = tuple(skills)
@@ -193,7 +193,7 @@ class Skills(SkillsCapability[AgentDepsT]):
             explicit.append(path)
 
         discovered = (base / PROJECT_LIBRARY, Path.home() / USER_LIBRARY)
-        libraries = tuple(dict.fromkeys([*explicit, *(p for p in discovered if p.is_dir())]))
+        libraries = [*explicit, *(path for path in discovered if path.is_dir())]
         if not libraries:
             return None
         return cls(

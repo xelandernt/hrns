@@ -17,6 +17,8 @@ mod render;
 mod sessions;
 mod status_words;
 mod subagent_sessions;
+#[cfg(not(target_family = "wasm"))]
+mod transcript_pointer;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use render::{draw_choice_list, draw_modal_frame};
@@ -495,6 +497,8 @@ pub struct App {
     draft: Composer,
     transcript: Transcript,
     viewport: ViewportState,
+    #[cfg(not(target_family = "wasm"))]
+    transcript_pointer: transcript_pointer::TranscriptPointer,
     approvals: VecDeque<PendingApproval>,
     elicitations: VecDeque<PendingElicitation>,
     mcp_consent: VecDeque<PendingMcpConsent>,
@@ -611,6 +615,8 @@ impl App {
             draft: Composer::default(),
             transcript,
             viewport: ViewportState::default(),
+            #[cfg(not(target_family = "wasm"))]
+            transcript_pointer: transcript_pointer::TranscriptPointer::default(),
             approvals: VecDeque::new(),
             elicitations: VecDeque::new(),
             mcp_consent: VecDeque::new(),
