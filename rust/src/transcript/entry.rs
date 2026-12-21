@@ -585,32 +585,22 @@ pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
 
 pub(super) fn inline_links<'a>(
     text: &'a str,
-    mut record_link: impl FnMut(Range<usize>, &'a str),
+    mut record_link: impl FnMut(usize, Option<&'a str>),
 ) -> Vec<Span<'a>> {
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
         if let Some((label, url, tail)) = link(rest) {
-            let start = spans.len();
-            spans.push(Span::styled(
-                label,
-                Style::default().add_modifier(ratatui::style::Modifier::UNDERLINED),
-            ));
-            if !url.is_empty() {
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(url, Style::default().fg(Color::Blue)));
-            }
-            if crate::elicitation::is_safe_http_url(url) {
-                record_link(start..spans.len(), url);
-            }
+            let destination = crate::elicitation::is_safe_http_url(url).then_some(url);
+            record_link(spans.len(), destination);
+            spans.push(label.underlined());
             rest = tail;
             continue;
         }
         let offset = text.len() - rest.len();
         if let Some(url) = bare_url(text, offset) {
-            let start = spans.len();
+            record_link(spans.len(), Some(url));
             spans.push(url.fg(Color::Blue).underlined());
-            record_link(start..spans.len(), url);
             rest = &rest[url.len()..];
             continue;
         }

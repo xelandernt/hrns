@@ -739,8 +739,8 @@ impl MarkdownLayout {
     fn push_link_line(&mut self, source: &str, start: usize, width: usize) -> bool {
         let heading = markdown_heading(source);
         let mut links = Vec::new();
-        let spans = inline_links(heading.unwrap_or(source), |range, url| {
-            links.push((range, url))
+        let spans = inline_links(heading.unwrap_or(source), |span, url| {
+            links.push((span, url))
         });
         if links.is_empty() {
             return false;
@@ -757,11 +757,18 @@ impl MarkdownLayout {
             })
             .collect();
         let mut first_span = 0;
-        for row in wrap(&text, width) {
+        let mut rows = wrap(&text, width);
+        if rows.is_empty() {
+            rows.push(0..0);
+        }
+        for row in rows {
             let mut styled = Vec::new();
             #[cfg(not(target_family = "wasm"))]
             let mut row_links = Vec::new();
-            while positioned[first_span].end <= row.start {
+            while positioned
+                .get(first_span)
+                .is_some_and(|span| span.end <= row.start)
+            {
                 first_span += 1;
             }
             for (index, span_range) in positioned.iter().enumerate().skip(first_span) {
@@ -773,10 +780,13 @@ impl MarkdownLayout {
                 let content = &text[start..end];
                 styled.push(Span::styled(content.to_owned(), spans[index].style));
                 #[cfg(not(target_family = "wasm"))]
-                if let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&index)) {
+                if let Some(url) = links
+                    .iter()
+                    .find_map(|&(span, url)| (span == index).then_some(url).flatten())
+                {
                     row_links.push(LinkRange {
                         columns: text[row.start..start].width()..text[row.start..end].width(),
-                        url: (*url).to_owned(),
+                        url: url.to_owned(),
                     });
                 }
             }
