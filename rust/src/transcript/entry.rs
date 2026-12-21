@@ -168,12 +168,20 @@ pub(super) struct ToolMeta {
     pub(super) preview_lines: usize,
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct LinkRange {
+    pub columns: Range<usize>,
+    pub url: String,
+}
+
 pub(super) struct Entry {
     pub(super) role: Role,
     pub(super) text: String,
     pub(super) rows: Vec<Range<usize>>,
     pub(super) code_rows: Vec<bool>,
     pub(super) highlighted_rows: BTreeMap<usize, Line<'static>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) link_rows: BTreeMap<usize, Vec<LinkRange>>,
     pub(super) code_cache: BTreeMap<usize, IncrementalCodeHighlighter>,
     pub(super) table_rows: BTreeMap<usize, Line<'static>>,
     pub(super) detail: Option<String>,
@@ -572,10 +580,18 @@ pub(super) fn notice_line(
 }
 
 pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
+    inline_links(text, |_, _| {})
+}
+
+pub(super) fn inline_links<'a>(
+    text: &'a str,
+    mut record_link: impl FnMut(Range<usize>, &'a str),
+) -> Vec<Span<'a>> {
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
         if let Some((label, url, tail)) = link(rest) {
+            let start = spans.len();
             spans.push(Span::styled(
                 label,
                 Style::default().add_modifier(ratatui::style::Modifier::UNDERLINED),
@@ -584,7 +600,18 @@ pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(url, Style::default().fg(Color::Blue)));
             }
+            if crate::elicitation::is_safe_http_url(url) {
+                record_link(start..spans.len(), url);
+            }
             rest = tail;
+            continue;
+        }
+        let offset = text.len() - rest.len();
+        if let Some(url) = bare_url(text, offset) {
+            let start = spans.len();
+            spans.push(url.fg(Color::Blue).underlined());
+            record_link(start..spans.len(), url);
+            rest = &rest[url.len()..];
             continue;
         }
         if let Some(tail) = rest.strip_prefix("**")
@@ -618,7 +645,10 @@ pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
         let next = rest
             .char_indices()
             .skip(1)
-            .find(|(_, ch)| matches!(ch, '*' | '_' | '`' | '['))
+            .find(|&(index, ch)| {
+                matches!(ch, '*' | '_' | '`' | '[')
+                    || (matches!(ch, 'h' | 'H') && bare_url(text, offset + index).is_some())
+            })
             .map_or(rest.len(), |(index, _)| index);
         spans.push(Span::raw(&rest[..next]));
         rest = &rest[next..];
@@ -637,6 +667,58 @@ fn link(text: &str) -> Option<(&str, &str, &str)> {
     let tail = text.strip_prefix('[')?;
     let close = tail.find("](")?;
     let rest = &tail[close + 2..];
-    let end = rest.find(')')?;
-    Some((&tail[..close], &rest[..end], &rest[end + 1..]))
+    let mut depth = 0;
+    for (offset, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => {
+                let destination = rest[..offset].trim();
+                let url = if let Some(angle) = destination.strip_prefix('<') {
+                    angle.split_once('>')?.0
+                } else {
+                    destination.split_whitespace().next().unwrap_or("")
+                };
+                return Some((&tail[..close], url, &rest[offset + 1..]));
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn bare_url(text: &str, start: usize) -> Option<&str> {
+    let rest = &text[start..];
+    if text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | '@'))
+    {
+        return None;
+    }
+    if !rest
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        && !rest
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return None;
+    }
+    let end = rest
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '`'))
+        .unwrap_or(rest.len());
+    let mut url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
+    loop {
+        let pair = match url.as_bytes().last() {
+            Some(b')') => ('(', ')'),
+            Some(b']') => ('[', ']'),
+            _ => break,
+        };
+        if url.matches(pair.1).count() <= url.matches(pair.0).count() {
+            break;
+        }
+        url = &url[..url.len() - 1];
+    }
+    crate::elicitation::is_safe_http_url(url).then_some(url)
 }

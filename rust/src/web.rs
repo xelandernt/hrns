@@ -134,7 +134,11 @@ impl WebTerminal {
             let animation_tick = js_sys::Date::now() as u128 / ACTION_FRAME_MILLIS;
             display
                 .terminal
-                .draw(|frame| app.draw(frame, animation_tick))
+                .draw(|frame| {
+                    if let Some(cursor) = app.draw(frame, animation_tick) {
+                        frame.set_cursor_position(cursor);
+                    }
+                })
                 .map_err(js_error)?;
         }
         Ok(())

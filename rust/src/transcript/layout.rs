@@ -11,7 +11,9 @@ use crate::theme::Palette;
 
 use super::Transcript;
 use super::actions::ActionRows;
-use super::entry::{ManualApproval, Role};
+#[cfg(not(target_family = "wasm"))]
+use super::entry::LinkRange;
+use super::entry::{ManualApproval, Role, inline_links, markdown_heading};
 use super::table;
 
 pub(super) enum AnchorRow {
@@ -388,6 +390,10 @@ impl Transcript {
             }
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        {
+            visible.top = self.top;
+        }
         let mut row = self.top;
         let mut index = self.entries.partition_point(|entry| entry.end <= row);
         let animation_tick = self.animating_actions().then_some(animation_tick);
@@ -404,21 +410,21 @@ impl Transcript {
             while row < entry.end {
                 let entry_row = row - start;
                 let is_action_heading = !self.headless && entry_row == 0 && entry.action_heading;
+                let line_row = if self.headless {
+                    entry_row
+                        + usize::from(
+                            entry
+                                .role
+                                .label(palette, entry.expanded, entry.has_detail())
+                                .is_some(),
+                        )
+                } else {
+                    entry_row.saturating_sub(usize::from(entry.action_heading))
+                };
                 let mut line =
                     if is_action_heading && let Some(heading) = self.actions.layout(index).0 {
                         heading.line(palette, animation_tick)
                     } else {
-                        let line_row = if self.headless {
-                            entry_row
-                                + usize::from(
-                                    entry
-                                        .role
-                                        .label(palette, entry.expanded, entry.has_detail())
-                                        .is_some(),
-                                )
-                        } else {
-                            entry_row.saturating_sub(usize::from(entry.action_heading))
-                        };
                         entry.line(line_row, palette, animation_tick, is_command)
                     };
                 let indent = entry
@@ -439,6 +445,24 @@ impl Transcript {
                             Span::styled(indent, Style::default().bg(palette.background)),
                         );
                     }
+                }
+                #[cfg(not(target_family = "wasm"))]
+                if !is_action_heading
+                    && !entry.link_rows.is_empty()
+                    && let Some(text_row) = line_row.checked_sub(usize::from(
+                        entry
+                            .role
+                            .label(palette, entry.expanded, entry.has_detail())
+                            .is_some(),
+                    ))
+                    && let Some(links) = entry.link_rows.get(&text_row)
+                {
+                    let prefix = indent.width() + entry.preview_prefix_width(usize::from(width));
+                    visible.links.extend(links.iter().map(|link| VisibleLink {
+                        row: visible.lines.len() as u16,
+                        columns: prefix + link.columns.start..prefix + link.columns.end,
+                        url: &link.url,
+                    }));
                 }
                 if entry.role == Role::User && entry_row < content_rows {
                     if line.width() == 0 {
@@ -506,6 +530,8 @@ impl Transcript {
             );
             entry.table_rows.clear();
             entry.highlighted_rows.clear();
+            #[cfg(not(target_family = "wasm"))]
+            entry.link_rows.clear();
             if entry.role == Role::Thought && !entry.expanded {
                 entry.rows.clear();
                 entry.code_rows.clear();
@@ -516,6 +542,10 @@ impl Transcript {
                 entry.rows = layout.rows;
                 entry.code_rows = layout.code_rows;
                 entry.highlighted_rows = layout.highlighted_rows;
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    entry.link_rows = layout.link_rows;
+                }
                 entry.table_rows = layout.table_rows;
             } else {
                 let indent = match entry.role {
@@ -566,8 +596,19 @@ impl Transcript {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub struct VisibleLink<'a> {
+    pub row: u16,
+    pub columns: Range<usize>,
+    pub url: &'a str,
+}
+
 #[derive(Default)]
 pub struct VisibleTranscript<'a> {
+    #[cfg(not(target_family = "wasm"))]
+    pub top: usize,
+    #[cfg(not(target_family = "wasm"))]
+    pub links: Vec<VisibleLink<'a>>,
     pub lines: Vec<Line<'a>>,
     pub notice_borders: Vec<(u16, Color)>,
 }
@@ -577,6 +618,8 @@ pub(super) struct MarkdownLayout {
     rows: Vec<Range<usize>>,
     code_rows: Vec<bool>,
     highlighted_rows: BTreeMap<usize, Line<'static>>,
+    #[cfg(not(target_family = "wasm"))]
+    link_rows: BTreeMap<usize, Vec<LinkRange>>,
     table_rows: BTreeMap<usize, Line<'static>>,
 }
 
@@ -675,6 +718,12 @@ impl MarkdownLayout {
                 continue;
             }
 
+            let trimmed = highlight::strip_line_ending(line);
+            if (trimmed.contains("://") || trimmed.contains("]("))
+                && self.push_link_line(trimmed, line_start, width)
+            {
+                continue;
+            }
             for range in wrap(line, width) {
                 self.rows
                     .push(line_start + range.start..line_start + range.end);
@@ -685,6 +734,64 @@ impl MarkdownLayout {
         if let Some(unclosed) = fence {
             self.flush_code_block(unclosed, width, palette, code_cache);
         }
+    }
+
+    fn push_link_line(&mut self, source: &str, start: usize, width: usize) -> bool {
+        let heading = markdown_heading(source);
+        let mut links = Vec::new();
+        let spans = inline_links(heading.unwrap_or(source), |range, url| {
+            links.push((range, url))
+        });
+        if links.is_empty() {
+            return false;
+        }
+
+        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        let mut offset = 0;
+        let positioned: Vec<_> = spans
+            .iter()
+            .map(|span| {
+                let start = offset;
+                offset += span.content.len();
+                start..offset
+            })
+            .collect();
+        let mut first_span = 0;
+        for row in wrap(&text, width) {
+            let mut styled = Vec::new();
+            #[cfg(not(target_family = "wasm"))]
+            let mut row_links = Vec::new();
+            while positioned[first_span].end <= row.start {
+                first_span += 1;
+            }
+            for (index, span_range) in positioned.iter().enumerate().skip(first_span) {
+                if span_range.start >= row.end {
+                    break;
+                }
+                let start = span_range.start.max(row.start);
+                let end = span_range.end.min(row.end);
+                let content = &text[start..end];
+                styled.push(Span::styled(content.to_owned(), spans[index].style));
+                #[cfg(not(target_family = "wasm"))]
+                if let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&index)) {
+                    row_links.push(LinkRange {
+                        columns: text[row.start..start].width()..text[row.start..end].width(),
+                        url: (*url).to_owned(),
+                    });
+                }
+            }
+            let row_index = self.rows.len();
+            let mut line = Line::from(styled);
+            if heading.is_some() {
+                line = line.bold();
+            }
+            self.highlighted_rows.insert(row_index, line);
+            #[cfg(not(target_family = "wasm"))]
+            self.link_rows.insert(row_index, row_links);
+            self.rows.push(start..start + source.len());
+            self.code_rows.push(false);
+        }
+        true
     }
 
     fn flush_code_block(

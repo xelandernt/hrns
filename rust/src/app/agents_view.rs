@@ -24,7 +24,7 @@ impl App {
         area: Rect,
         picker: &Picker,
         palette: &Palette,
-    ) {
+    ) -> Option<Position> {
         let Source::Sessions {
             profile,
             dialog,
@@ -32,7 +32,7 @@ impl App {
             ..
         } = &picker.source
         else {
-            return;
+            return None;
         };
         let rows = self.picker_rows(picker);
         let selected = rows.get(picker.selected);
@@ -172,8 +172,11 @@ impl App {
                 draw_workspace_input(frame, area, input, palette)
             }
             Some(SessionDialog::Rename(dialog)) => draw_rename_dialog(frame, area, dialog, palette),
-            Some(SessionDialog::Delete(dialog)) => draw_delete_dialog(frame, area, dialog, palette),
-            None => {}
+            Some(SessionDialog::Delete(dialog)) => {
+                draw_delete_dialog(frame, area, dialog, palette);
+                None
+            }
+            None => None,
         }
     }
 }
@@ -252,11 +255,16 @@ fn tab_label(tab: &ProfileId, tabs: &[ProfileId]) -> String {
     format!("{label} ({kind})")
 }
 
-fn draw_workspace_input(frame: &mut Frame, area: Rect, input: &WorkspaceInput, palette: &Palette) {
+fn draw_workspace_input(
+    frame: &mut Frame,
+    area: Rect,
+    input: &WorkspaceInput,
+    palette: &Palette,
+) -> Option<Position> {
     let height = 6 + input.suggestions.len().min(6) as u16;
     let body = agents_dialog(frame, area, "New session · Workspace path", height, palette);
     if body.is_empty() {
-        return;
+        return None;
     }
     let [field, suggestions, feedback, footer] = Layout::vertical([
         Constraint::Length(2),
@@ -265,7 +273,7 @@ fn draw_workspace_input(frame: &mut Frame, area: Rect, input: &WorkspaceInput, p
         Constraint::Length(1),
     ])
     .areas(body);
-    draw_editor_field(frame, field, &input.editor, true);
+    let cursor = draw_editor_field(frame, field, &input.editor);
     if !input.suggestions.is_empty() {
         let mut state = ListState::default().with_selected(Some(input.selected));
         let list = List::new(input.suggestions.iter().map(String::as_str))
@@ -281,12 +289,18 @@ fn draw_workspace_input(frame: &mut Frame, area: Rect, input: &WorkspaceInput, p
         "↑/↓  Select    Tab/Enter  Insert    Esc  Close suggestions"
     };
     frame.render_widget(Paragraph::new(hint).fg(palette.muted), footer);
+    cursor
 }
 
-fn draw_rename_dialog(frame: &mut Frame, area: Rect, dialog: &RenameDialog, palette: &Palette) {
+fn draw_rename_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    dialog: &RenameDialog,
+    palette: &Palette,
+) -> Option<Position> {
     let body = agents_dialog(frame, area, "Rename session", 7, palette);
     if body.is_empty() {
-        return;
+        return None;
     }
     let [workspace, field, feedback, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -299,12 +313,8 @@ fn draw_rename_dialog(frame: &mut Frame, area: Rect, dialog: &RenameDialog, pale
         Paragraph::new(dialog.workspace.as_str()).fg(palette.muted),
         workspace,
     );
-    draw_editor_field(
-        frame,
-        field,
-        &dialog.editor,
-        !matches!(dialog.progress, RenameProgress::Pending),
-    );
+    let cursor = draw_editor_field(frame, field, &dialog.editor)
+        .filter(|_| !matches!(dialog.progress, RenameProgress::Pending));
     let hint = match &dialog.progress {
         RenameProgress::Edit => "Enter  Rename    Esc  Cancel",
         RenameProgress::Pending => "Renaming session…",
@@ -314,11 +324,12 @@ fn draw_rename_dialog(frame: &mut Frame, area: Rect, dialog: &RenameDialog, pale
         }
     };
     frame.render_widget(Paragraph::new(hint).fg(palette.muted), footer);
+    cursor
 }
 
-fn draw_editor_field(frame: &mut Frame, field: Rect, editor: &Composer, show_cursor: bool) {
+fn draw_editor_field(frame: &mut Frame, field: Rect, editor: &Composer) -> Option<Position> {
     if field.is_empty() {
-        return;
+        return None;
     }
     let (rows, (row, col)) = editor.display(field.width);
     let scroll = row.saturating_sub(field.height - 1);
@@ -327,9 +338,7 @@ fn draw_editor_field(frame: &mut Frame, field: Rect, editor: &Composer, show_cur
         .map(|range| Line::from(&editor.text()[range]))
         .collect();
     frame.render_widget(Paragraph::new(text).scroll((scroll, 0)), field);
-    if show_cursor {
-        frame.set_cursor_position(Position::new(field.x + col, field.y + row - scroll));
-    }
+    Some(Position::new(field.x + col, field.y + row - scroll))
 }
 
 fn draw_delete_dialog(frame: &mut Frame, area: Rect, dialog: &DeleteDialog, palette: &Palette) {

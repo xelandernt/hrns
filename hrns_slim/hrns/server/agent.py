@@ -91,7 +91,8 @@ def build_agent(
             RetryOnModelErrors[None](retry_on=(ModelConnectionError,)),
             report_tool_errors(),
             resolved_workspace,
-            coder or Coder(sub_agents=False),
+            # This agent binds its own Skills catalog for prompt references and ACP discovery.
+            coder or Coder(skills=False, sub_agents=False),
             # Post-execution hooks run in reverse order, so spills see the
             # result before Coder's truncation. An explicit workspace keeps
             # the dedicated result readers available alongside read_file.

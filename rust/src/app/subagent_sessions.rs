@@ -676,6 +676,9 @@ impl App {
                 animation_tick,
                 is_local_command,
             );
+            #[cfg(not(target_family = "wasm"))]
+            self.transcript_pointer
+                .set_view(body, Some(&active_id), &visible);
             frame.render_widget(
                 Text::from(visible.lines).style(
                     Style::default()
@@ -684,6 +687,8 @@ impl App {
                 ),
                 body,
             );
+            #[cfg(not(target_family = "wasm"))]
+            self.transcript_pointer.paint(frame);
             if body.x > area.x {
                 for (row, color) in visible.notice_borders {
                     frame.buffer_mut().set_string(

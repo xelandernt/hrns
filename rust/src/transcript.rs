@@ -18,6 +18,8 @@ use crate::highlight::diff::{DetailBlock, plain_text_for_blocks, sanitize_blocks
 use entry::{CompactionMeta, Entry, ToolMeta};
 pub use entry::{ManualApproval, Role};
 pub(crate) use entry::{inline as inline_markdown, markdown_heading};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use layout::VisibleTranscript;
 pub(crate) use layout::{wrap, wrap_up_to, wrap_words};
 
 #[derive(Default)]
@@ -95,6 +97,8 @@ impl Transcript {
             rows: Vec::new(),
             code_rows: Vec::new(),
             highlighted_rows: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            link_rows: BTreeMap::new(),
             code_cache: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail: None,
@@ -164,6 +168,8 @@ impl Transcript {
             rows: Vec::new(),
             code_rows: Vec::new(),
             highlighted_rows: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            link_rows: BTreeMap::new(),
             code_cache: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail: Some(detail),
@@ -255,6 +261,8 @@ impl Transcript {
             rows: Vec::new(),
             code_rows: Vec::new(),
             highlighted_rows: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            link_rows: BTreeMap::new(),
             code_cache: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail,
@@ -475,6 +483,8 @@ impl Transcript {
             rows: Vec::new(),
             code_rows: Vec::new(),
             highlighted_rows: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            link_rows: BTreeMap::new(),
             code_cache: BTreeMap::new(),
             table_rows: BTreeMap::new(),
             detail: Some(detail),
