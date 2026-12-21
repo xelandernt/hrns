@@ -10,6 +10,7 @@ from pydantic_ai.capabilities import RetryOnModelErrors
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness import Skills as HarnessSkills
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 
 from hrns.server.capabilities import (
@@ -52,7 +53,8 @@ def build_agent(
     Skills are on by default: ``<cwd>/.agents/skills`` and ``~/.agents/skills`` are
     picked up when they exist, and no capability is added when neither does. Pass
     :class:`~hrns.shared.config.SkillsSettings` to add libraries, narrow the selection,
-    or turn the capability off.
+    or turn the capability off. This setting owns skill discovery when a custom
+    ``Coder`` is supplied as well.
 
     Subagents are on by default: ``delegate_task`` delegates to ``self`` or to roles
     discovered under ``.agents/agents``, ``.claude/agents``, and ``.codex/agents`` in
@@ -75,6 +77,15 @@ def build_agent(
         raise ValueError("Pass model= or set HRNS_MODEL to a Pydantic AI model id.")
 
     resolved_skills = Skills.from_settings(skills or SkillsSettings(), cwd=cwd)
+    resolved_coder = (
+        Coder(skills=False, sub_agents=False)
+        if coder is None
+        else coder.visit_and_replace(
+            lambda capability: (
+                None if isinstance(capability, (HarnessSkills, Skills)) else capability
+            )
+        )
+    )
     resolved_subagents = SubAgents.from_settings(
         subagents or SubAgentsSettings(), cwd=cwd, approval=approval
     )
@@ -91,8 +102,7 @@ def build_agent(
             RetryOnModelErrors[None](retry_on=(ModelConnectionError,)),
             report_tool_errors(),
             resolved_workspace,
-            # This agent binds its own Skills catalog for prompt references and ACP discovery.
-            coder or Coder(skills=False, sub_agents=False),
+            *([resolved_coder] if resolved_coder is not None else []),
             # Post-execution hooks run in reverse order, so spills see the
             # result before Coder's truncation. An explicit workspace keeps
             # the dedicated result readers available alongside read_file.

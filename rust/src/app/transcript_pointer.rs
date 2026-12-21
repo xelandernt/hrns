@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::num::NonZeroU16;
 use std::ops::Range;
+use std::sync::Arc;
 
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
@@ -9,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::{App, CopyTarget, LocalEffect};
-use crate::transcript::VisibleTranscript;
+use crate::transcript::{CopyRow, VisibleTranscript};
 
 #[derive(Default)]
 pub(super) struct TranscriptPointer {
@@ -17,6 +18,7 @@ pub(super) struct TranscriptPointer {
     session: Option<String>,
     top: usize,
     links: Vec<Link>,
+    rows: Vec<CopyRow>,
     press: Option<Position>,
     selection: Option<(Position, Position)>,
     text: String,
@@ -26,7 +28,7 @@ struct Link {
     id: (usize, usize, usize),
     y: u16,
     columns: Range<usize>,
-    url: String,
+    url: Arc<str>,
 }
 
 impl TranscriptPointer {
@@ -52,6 +54,7 @@ impl TranscriptPointer {
             }
         }
         self.links.clear();
+        self.rows.clone_from(&transcript.copy_rows);
         let x = usize::from(area.x);
         self.links.extend(
             transcript
@@ -63,7 +66,7 @@ impl TranscriptPointer {
                     y: area.y + link.row,
                     columns: x + link.columns.start
                         ..(x + link.columns.end).min(usize::from(area.right())),
-                    url: link.url.to_owned(),
+                    url: link.url.clone(),
                 }),
         );
     }
@@ -74,22 +77,29 @@ impl TranscriptPointer {
             return;
         };
         let buffer = frame.buffer_mut();
-        let mut line = String::new();
         for y in start.y..=end.y {
-            let from = if y == start.y { start.x } else { self.area.x };
-            let to = if y == end.y {
-                end.x + 1
+            let row = self.rows[usize::from(y - self.area.y)];
+            let from = if y == start.y {
+                start.x
+            } else if row.continues {
+                self.area.x.saturating_add(row.prefix)
             } else {
-                self.area.right()
+                self.text.push('\n');
+                self.area.x
+            };
+            let row_end = self.area.x + row.width.min(self.area.width);
+            let to = if y == end.y {
+                (end.x + 1).min(row_end)
+            } else {
+                row_end
             };
             let mut x = self.area.x;
-            line.clear();
             while x < to {
                 let cell = &mut buffer[(x, y)];
                 let symbol = cell.symbol();
                 let next = x.saturating_add(symbol.width().max(1) as u16);
                 if next > from {
-                    line.push_str(symbol);
+                    self.text.push_str(symbol);
                     for column in x..next.min(self.area.right()) {
                         buffer[(column, y)]
                             .set_style(Style::new().add_modifier(Modifier::REVERSED));
@@ -97,10 +107,6 @@ impl TranscriptPointer {
                 }
                 x = next;
             }
-            if y != start.y {
-                self.text.push('\n');
-            }
-            self.text.push_str(line.trim_end_matches(' '));
         }
     }
 
@@ -140,20 +146,34 @@ impl App {
             let prefix_len = symbol.len();
             let mut column = link.columns.start;
             while column < link.columns.end {
-                let cell = &mut buffer[(column as u16, link.y)];
-                let text = cell.symbol();
-                let width = NonZeroU16::new(text.width() as u16).unwrap_or(NonZeroU16::MIN);
-                column += usize::from(width.get());
-                if column > link.columns.end {
-                    break;
+                let run_start = column;
+                let style = buffer[(column as u16, link.y)].style();
+                symbol.truncate(prefix_len);
+
+                while column < link.columns.end {
+                    let cell = &buffer[(column as u16, link.y)];
+                    let text = cell.symbol();
+                    let width = text.width().max(1);
+                    if cell.style() != style || column + width > link.columns.end {
+                        break;
+                    }
+                    symbol.push_str(text);
+                    column += width;
                 }
 
-                // Wrap each cell so a partial redraw never leaks an active link to other cells.
-                symbol.truncate(prefix_len);
-                symbol.push_str(text);
+                let Some(width) = NonZeroU16::new((column - run_start) as u16) else {
+                    break;
+                };
                 symbol.push_str("\x1b]8;;\x1b\\");
-                cell.set_symbol(&symbol)
+                buffer[(run_start as u16, link.y)]
+                    .set_symbol(&symbol)
                     .set_diff_option(CellDiffOption::ForcedWidth(width));
+
+                // A style run is written as one diff cell. If it later shrinks, its former
+                // continuation cells compare unequal to plain cells and lose their old links.
+                for covered in run_start + 1..column {
+                    buffer[(covered as u16, link.y)].set_diff_option(CellDiffOption::Skip);
+                }
             }
         }
     }
@@ -192,7 +212,7 @@ impl App {
             .iter()
             .find(|link| link.y == position.y && link.columns.contains(&usize::from(position.x)))
         {
-            let url = link.url.clone();
+            let url = link.url.to_string();
             self.push_local_effect(LocalEffect::OpenUrl(url));
             return true;
         }

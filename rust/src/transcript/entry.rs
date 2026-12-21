@@ -172,7 +172,7 @@ pub(super) struct ToolMeta {
 pub(super) struct LinkRange {
     pub span: usize,
     pub columns: Range<usize>,
-    pub url: String,
+    pub url: std::sync::Arc<str>,
 }
 
 pub(super) struct Entry {
@@ -581,30 +581,12 @@ pub(super) fn notice_line(
 }
 
 pub(crate) fn inline(text: &str) -> Vec<Span<'_>> {
-    inline_links(text, |_, _| {})
-}
-
-pub(super) fn inline_links<'a>(
-    text: &'a str,
-    mut record_link: impl FnMut(usize, Option<&'a str>),
-) -> Vec<Span<'a>> {
+    if let Some(line) = super::links::parse(text) {
+        return line.spans;
+    }
     let mut spans = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some((label, url, tail)) = link(rest) {
-            let destination = crate::elicitation::is_safe_http_url(url).then_some(url);
-            record_link(spans.len(), destination);
-            spans.push(label.underlined());
-            rest = tail;
-            continue;
-        }
-        let offset = text.len() - rest.len();
-        if let Some(url) = bare_url(text, offset) {
-            record_link(spans.len(), Some(url));
-            spans.push(url.fg(Color::Blue).underlined());
-            rest = &rest[url.len()..];
-            continue;
-        }
         if let Some(tail) = rest.strip_prefix("**")
             && let Some(end) = tail.find("**")
         {
@@ -636,10 +618,7 @@ pub(super) fn inline_links<'a>(
         let next = rest
             .char_indices()
             .skip(1)
-            .find(|&(index, ch)| {
-                matches!(ch, '*' | '_' | '`' | '[')
-                    || (matches!(ch, 'h' | 'H') && bare_url(text, offset + index).is_some())
-            })
+            .find(|(_, ch)| matches!(ch, '*' | '_' | '`' | '['))
             .map_or(rest.len(), |(index, _)| index);
         spans.push(Span::raw(&rest[..next]));
         rest = &rest[next..];
@@ -652,64 +631,4 @@ pub(crate) fn markdown_heading(text: &str) -> Option<&str> {
     let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
     ((1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' '))
         .then(|| trimmed[hashes..].trim_start())
-}
-
-fn link(text: &str) -> Option<(&str, &str, &str)> {
-    let tail = text.strip_prefix('[')?;
-    let close = tail.find("](")?;
-    let rest = &tail[close + 2..];
-    let mut depth = 0;
-    for (offset, ch) in rest.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' if depth == 0 => {
-                let destination = rest[..offset].trim();
-                let url = if let Some(angle) = destination.strip_prefix('<') {
-                    angle.split_once('>')?.0
-                } else {
-                    destination.split_whitespace().next().unwrap_or("")
-                };
-                return Some((&tail[..close], url, &rest[offset + 1..]));
-            }
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn bare_url(text: &str, start: usize) -> Option<&str> {
-    let rest = &text[start..];
-    if text[..start]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | '@'))
-    {
-        return None;
-    }
-    if !rest
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        && !rest
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-    {
-        return None;
-    }
-    let end = rest
-        .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '`'))
-        .unwrap_or(rest.len());
-    let mut url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
-    loop {
-        let pair = match url.as_bytes().last() {
-            Some(b')') => ('(', ')'),
-            Some(b']') => ('[', ']'),
-            _ => break,
-        };
-        if url.matches(pair.1).count() <= url.matches(pair.0).count() {
-            break;
-        }
-        url = &url[..url.len() - 1];
-    }
-    crate::elicitation::is_safe_http_url(url).then_some(url)
 }

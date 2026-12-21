@@ -2,6 +2,7 @@ mod actions;
 mod entry;
 mod export;
 mod layout;
+mod links;
 mod table;
 
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ use entry::{CompactionMeta, Entry, ToolMeta};
 pub use entry::{ManualApproval, Role};
 pub(crate) use entry::{inline as inline_markdown, markdown_heading};
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use layout::VisibleTranscript;
+pub(crate) use layout::{CopyRow, VisibleTranscript};
 pub(crate) use layout::{wrap, wrap_up_to, wrap_words};
 
 #[derive(Default)]

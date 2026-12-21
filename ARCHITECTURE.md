@@ -99,7 +99,8 @@ composer before showing it. Click transcript HTTP(S) links to open them in the
 default browser. The TUI supplies OSC 8 hyperlink metadata so compatible terminals
 can provide their own link hover behavior. Drag to select transcript text and copy
 with Ctrl+C on Windows and Linux, or Command+C on macOS when the terminal forwards
-that shortcut. Two Ctrl+C presses within one second open the normal quit flow.
+that shortcut. Copying reply text joins viewport wraps and preserves source line
+breaks. Two Ctrl+C presses within one second open the normal quit flow.
 
 Native clipboard actions, including transcript selection, `/copy`, and `/btw` copy,
 run in the TUI client.
@@ -1705,8 +1706,8 @@ loading and host invocation.
    `_adopt_first_package` assigns the winning library's bundled files. Review these
    integration methods when upgrading the skills dependency.
 
-The default agent disables the upstream `Coder` skill loader and uses the
-`hrns` skill catalog as its single source of skills. The catalog resolves and
+`build_agent()` uses the `hrns` skill catalog as its single source of skills,
+including when called with a custom `Coder`. The catalog resolves and
 deduplicates library paths in precedence order before discovery.
 
 The catalog and prompt references use ACP `_meta["hrns/skills"]`. The client sends a

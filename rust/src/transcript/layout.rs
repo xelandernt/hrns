@@ -13,7 +13,8 @@ use super::Transcript;
 use super::actions::ActionRows;
 #[cfg(not(target_family = "wasm"))]
 use super::entry::LinkRange;
-use super::entry::{ManualApproval, Role, inline_links, markdown_heading};
+use super::entry::{ManualApproval, Role, markdown_heading};
+use super::links;
 use super::table;
 
 pub(super) enum AnchorRow {
@@ -447,23 +448,40 @@ impl Transcript {
                     }
                 }
                 #[cfg(not(target_family = "wasm"))]
+                let mut copy_row = CopyRow::default();
+                #[cfg(not(target_family = "wasm"))]
                 if !is_action_heading
-                    && !entry.link_rows.is_empty()
                     && let Some(text_row) = line_row.checked_sub(usize::from(
-                        entry
-                            .role
-                            .label(palette, entry.expanded, entry.has_detail())
-                            .is_some(),
+                        entry.heading_rows() > usize::from(entry.action_heading),
                     ))
-                    && let Some(links) = entry.link_rows.get(&text_row)
+                    && let Some(source) = entry.rows.get(text_row)
                 {
                     let prefix = indent.width() + entry.preview_prefix_width(usize::from(width));
-                    visible.links.extend(links.iter().map(|link| VisibleLink {
-                        id: (index, entry.rows[text_row].start, link.span),
-                        row: visible.lines.len() as u16,
-                        columns: prefix + link.columns.start..prefix + link.columns.end,
-                        url: &link.url,
-                    }));
+                    if let Some(links) = entry.link_rows.get(&text_row) {
+                        visible.links.extend(links.iter().map(|link| VisibleLink {
+                            id: (index, source.start, link.span),
+                            row: visible.lines.len() as u16,
+                            columns: prefix + link.columns.start..prefix + link.columns.end,
+                            url: &link.url,
+                        }));
+                    }
+
+                    if text_row > 0 && !entry.table_rows.contains_key(&text_row) {
+                        let previous_row = text_row - 1;
+                        let previous = &entry.rows[previous_row];
+                        copy_row.continues = !entry.table_rows.contains_key(&previous_row)
+                            && (previous.end == source.start
+                                || (previous == source
+                                    && !source.is_empty()
+                                    && entry.highlighted_rows.contains_key(&text_row)));
+                        copy_row.prefix = (prefix
+                            + match entry.role {
+                                Role::Tool => 4 + 2 * usize::from(entry.approval.is_some()),
+                                Role::Compaction => 4,
+                                Role::Command(_) => 2,
+                                _ => 0,
+                            }) as u16;
+                    }
                 }
                 if entry.role == Role::User && entry_row < content_rows {
                     if line.width() == 0 {
@@ -481,6 +499,11 @@ impl Transcript {
                     visible
                         .notice_borders
                         .push(((row - self.top) as u16, color));
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    copy_row.width = line.width().min(usize::from(width)) as u16;
+                    visible.copy_rows.push(copy_row);
                 }
                 visible.lines.push(line);
                 if visible.lines.len() == usize::from(height) {
@@ -602,7 +625,15 @@ pub struct VisibleLink<'a> {
     pub id: (usize, usize, usize),
     pub row: u16,
     pub columns: Range<usize>,
-    pub url: &'a str,
+    pub url: &'a std::sync::Arc<str>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CopyRow {
+    pub width: u16,
+    pub prefix: u16,
+    pub continues: bool,
 }
 
 #[derive(Default)]
@@ -611,6 +642,8 @@ pub struct VisibleTranscript<'a> {
     pub top: usize,
     #[cfg(not(target_family = "wasm"))]
     pub links: Vec<VisibleLink<'a>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) copy_rows: Vec<CopyRow>,
     pub lines: Vec<Line<'a>>,
     pub notice_borders: Vec<(u16, Color)>,
 }
@@ -740,13 +773,10 @@ impl MarkdownLayout {
 
     fn push_link_line(&mut self, source: &str, start: usize, width: usize) -> bool {
         let heading = markdown_heading(source);
-        let mut links = Vec::new();
-        let spans = inline_links(heading.unwrap_or(source), |span, url| {
-            links.push((span, url))
-        });
-        if links.is_empty() {
+        let Some(linked) = links::parse(heading.unwrap_or(source)) else {
             return false;
-        }
+        };
+        let spans = linked.spans;
 
         let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
         let mut offset = 0;
@@ -766,7 +796,7 @@ impl MarkdownLayout {
         for row in rows {
             let mut styled = Vec::new();
             #[cfg(not(target_family = "wasm"))]
-            let mut row_links = Vec::new();
+            let mut row_links: Vec<LinkRange> = Vec::new();
             while positioned
                 .get(first_span)
                 .is_some_and(|span| span.end <= row.start)
@@ -782,15 +812,20 @@ impl MarkdownLayout {
                 let content = &text[start..end];
                 styled.push(Span::styled(content.to_owned(), spans[index].style));
                 #[cfg(not(target_family = "wasm"))]
-                if let Some(url) = links
-                    .iter()
-                    .find_map(|&(span, url)| (span == index).then_some(url).flatten())
-                {
-                    row_links.push(LinkRange {
-                        span: index,
-                        columns: text[row.start..start].width()..text[row.start..end].width(),
-                        url: url.to_owned(),
-                    });
+                if let Some(destination) = linked.links.get(&index) {
+                    let columns = text[row.start..start].width()..text[row.start..end].width();
+                    if let Some(previous) = row_links.last_mut()
+                        && previous.span == destination.id
+                        && previous.columns.end == columns.start
+                    {
+                        previous.columns.end = columns.end;
+                    } else {
+                        row_links.push(LinkRange {
+                            span: destination.id,
+                            columns,
+                            url: destination.url.clone(),
+                        });
+                    }
                 }
             }
             let row_index = self.rows.len();

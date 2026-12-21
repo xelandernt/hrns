@@ -40,7 +40,7 @@ flowchart LR
 ## `build_agent`
 
 [`build_agent`][hrns.server.agent.build_agent] assembles `RetryOnModelErrors`, `LocalWorkspace(cwd)`,
-[`Coder(sub_agents=False)`][hrns.server.capabilities.coder.Coder], `ToolOutputLimits`,
+[`Coder(skills=False, sub_agents=False)`][hrns.server.capabilities.coder.Coder], `ToolOutputLimits`,
 [`Compaction()`][hrns.server.capabilities.compaction.Compaction],
 [`Plan()`][hrns.server.capabilities.plan.Plan], [`AskUser()`][hrns.server.capabilities.ask_user.AskUser],
 [`SubAgents.from_settings(...)`][hrns.server.capabilities.subagents.SubAgents.from_settings],
@@ -67,6 +67,9 @@ agent = build_agent(
     approval=True,  # (3)!
 )
 ```
+
+`build_agent` uses its own skill catalog for both default and custom `Coder` instances.
+Configure the libraries through `SkillsSettings`.
 
 1. Omit `model` (or pass `None`) to read the `HRNS_MODEL` environment variable instead.
 2. Keep `sub_agents=False` on `Coder` so [`SubAgents`][hrns.server.capabilities.subagents.SubAgents] owns `delegate_task` and ACP child session streaming.
