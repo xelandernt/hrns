@@ -12,6 +12,10 @@ TIMEOUT = 8
 HOLD_MODEL_FILE = "hold-model"
 #: While a file with this name exists in the workspace, the fixture summary model fails.
 FAIL_SUMMARY_FILE = "fail-summary"
+#: While a file with this name exists in the workspace, the fixture subagent waits before replying.
+HOLD_CHILD_FILE = "hold-child"
+#: While a file with this name exists in the workspace, requests with a subagent's result fail.
+FAIL_RESULT_FILE = "fail-result"
 
 
 def as_object(value: object) -> Message:
@@ -35,7 +39,7 @@ class Peer:
         self.next_id = 0
 
     @classmethod
-    async def start(cls, workspace: Path) -> "Peer":
+    async def start(cls, workspace: Path, *agent_args: str) -> "Peer":
         env = {
             key: value for key, value in os.environ.items() if not key.upper().startswith("HRNS_")
         }
@@ -45,6 +49,7 @@ class Peer:
             "-m",
             "tests.acp.agent",
             str(workspace),
+            *agent_args,
             env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -90,6 +95,15 @@ class Peer:
                     raise AssertionError(
                         f"Expected {method} before the response, received {self.responses[pending]!r}"
                     )
+                since = len(self.messages)
+                await self.receive()
+
+    async def wait_for_update(self, session_id: str, *, since: int, **fields: object) -> Message:
+        async with asyncio.timeout(TIMEOUT):
+            while True:
+                for update in self.updates(session_id, since=since):
+                    if fields.items() <= update.items():
+                        return update
                 since = len(self.messages)
                 await self.receive()
 

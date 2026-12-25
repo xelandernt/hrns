@@ -38,6 +38,8 @@ pub struct ToolView {
     pub status: ToolCallStatus,
     pub kind: Option<ToolKind>,
     pub shell: bool,
+    /// Whether the call runs a subagent, which may outlive the turn.
+    pub subagent: bool,
     /// Everything an expanded row and the approval prompt show.
     pub blocks: Vec<DetailBlock>,
     /// The few result lines a collapsed row shows.
@@ -286,6 +288,7 @@ impl ToolDisplay {
             header,
             status: self.status,
             kind: self.kind,
+            subagent: self.subagent_session_id.is_some(),
             shell: self.shell,
             blocks,
             preview,

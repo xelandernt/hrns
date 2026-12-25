@@ -117,7 +117,7 @@ Press ++ctrl+g++ or run `/agents` to open the Agents view.
 - Turns keep running in the background when you switch sessions or exit the terminal.
 - The Agents view shows which sessions are running, waiting for approval/input, or open in another terminal.
 - `/new` starts a fresh session in the current workspace; `/new /path/to/workspace` opens one in another directory.
-- `/fork` branches cleanly from the last completed turn (even while a turn is running in the background, via ACP session cursors), `/rename <title>` sets a persistent title, `/close` stops and detaches the live session, and `/delete [id]` deletes a stored session.
+- `/fork` branches cleanly from the last completed turn (even while a turn is running in the background, via ACP session cursors), `/rename <title>` sets a persistent title, `/close` stops and detaches the live session (cancel its running subagents first), and `/delete [id]` deletes a stored session.
 
 ## Mentions & completions
 
@@ -179,6 +179,7 @@ When a tool inside `run_code` needs approval, the TUI shows the script and the
 pending tool together. Press ++tab++ to switch panes and ++page-up++ or
 ++page-down++ to scroll. The approval choices stay below the previews.
 - `/skills`, `/subagents`, `/subagents roles`, `/subagent [name]` — browse skills and drill into child subagent transcripts
+  (subagents run in the background by default: the status bar counts them, and ++x++ in a subagent's view cancels it)
 - `/agent <command>` — invoke an agent-advertised slash command whose name collides with a local TUI command
 - `/help` — show all local and agent-advertised commands
 

@@ -1795,8 +1795,40 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   `_DelegationController` runs each child inside its own task so cancelling one child
   aborts only that child (transitioning its `subagent_update` to `idle` with
   `stopReason: "cancelled"` and returning a cancellation note to the parent so sibling
-  subagents and the parent turn continue), while cancelling the parent cancels all active
-  children.
+  subagents and the parent turn continue), while cancelling the parent cancels the
+  children it waits for. Background children keep running.
+- Delegation runs in the background by default, and the model can pass
+  `background: false` to wait. `_DelegationController` waits regardless for calls with an
+  `output_schema`, calls from Code Mode scripts, workspaces that cannot outlive the run,
+  and clients without `clientCapabilities.subagents`. The last ones could neither see nor
+  approve what the child does. `SessionSubagentsController` (`runtime_background.py`) owns
+  the session's side of it. The rest of the design:
+  - Each live session owns one Harness `DelegationTasks`. Only background calls bind it, so
+    waiting calls keep their result and error behavior. A background call returns the
+    Harness receipt as its tool result.
+  - This needs no ACP extension. A child may send updates and requests after the parent's
+    `session/prompt` response, and the parent may work while no prompt is pending. A turn's
+    `SubagentSessionRegistry` lives until its last background child has finished. Updates
+    after the turn's commit go directly to the stored transcript, and the turn's own
+    registry keeps tool call IDs of different turns apart.
+  - `DelegationReports` puts a finished child's result into the running turn. Without one,
+    `Session` starts a turn that has no prompt, in the session's context and not the
+    child's. Each result starts at most one turn, so a failing model is not retried in a
+    loop. The user sees a notice, and the next prompt delivers the result. Harness counts a
+    result as delivered once it is in the run's messages, so a turn whose messages are
+    dropped marks it as undelivered again. A child the user cancelled starts no turn either.
+  - The number of turns that results may start has no limit of its own. Configured
+    `usage_limits` hold for a prompt, its background children and the turns their results
+    start (`SharedUsageLimits`). These runs keep separate `RunUsage` objects, and each limit
+    check adds the others' current usage. Once the limits are used up, results wait for the
+    next prompt, which starts with fresh limits, and the user sees a notice.
+  - The child counts its usage separately, because the parent run may end first. Its cost is
+    added to the session when it finishes.
+  - Running background children keep the local daemon alive after the last client leaves.
+    Their approvals wait for the next client.
+  - Closing a session stops its background children and stores their undelivered results in
+    the history. The TUI therefore refuses `/close` while subagents run. Children that a restored or forked transcript still shows as running are
+    marked as cancelled, and the agent is told that they will not report.
 - Dynamic model and reasoning effort routing binds the session's `ModelResolver` and
   current selection via `bind_subagent_model_context`. `_DelegationController` exposes
   read-only `list_models`, extends `delegate_task` with optional `model` and `effort`,
@@ -1833,11 +1865,14 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   and labels child approval/question overlays with `[<child title>]`. The child transcript
   hides the completion `session_message` when it repeats the answer the child just
   streamed, since the server sends both; a reply that was never streamed, such as
-  structured output, is shown. The wire format is unchanged.
+  structured output, is shown. The wire format is unchanged. The status bar counts running
+  subagents. Agent text starts a new entry when its `messageId` changes, so the answer to a
+  background result does not continue the previous one.
 - The Python client (`HrnsAcpClient` / `hrns run`) advertises
   `clientCapabilities.subagents`, buffers child replay alongside parent `session/load`,
   routes child updates/interactions cleanly, and reports subagent sessions in stderr
-  progress and `--json` output.
+  progress and `--json` output. `hrns run` ends once no subagent runs and the agent has
+  used their results, and fails if a turn for a result failed.
 - A minimal, optional `_meta["hrns/subagents"]` payload (modeled on `hrns/skills`)
   remains on the server and Rust TUI to advertise the pre-run role catalog on
   `session/new` / `session/load` and carry `#name` mentions on `session/prompt`. It is

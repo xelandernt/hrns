@@ -158,6 +158,7 @@ fn format_compact_count(value: u64) -> String {
 /// What a tool entry shows besides its full header and its expanded details.
 pub(super) struct ToolMeta {
     pub(super) kind: Option<ToolKind>,
+    pub(super) subagent: bool,
     /// One-line form of a header that is long or spans lines; shown while collapsed.
     pub(super) short: Option<String>,
     /// The few result lines a collapsed tool shows.

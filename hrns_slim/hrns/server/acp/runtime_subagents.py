@@ -6,6 +6,9 @@ parent's tool call. Child thoughts, messages, tool calls, diffs, approvals, and
 elicitations flow on the child's own ``session_id`` so clients can render structured
 activity inline or in a dedicated child view and cancel individual subagents via
 ``session/cancel``.
+
+A background child outlives the turn that started it. Its turn's registry stays with it and
+keeps sending its updates, which ACP allows while no prompt is pending.
 """
 
 from __future__ import annotations
@@ -53,7 +56,7 @@ ToolFieldsBuilder = Callable[[ToolCallPart, str], _ToolCallFields]
 
 @dataclass(kw_only=True)
 class ActiveSubagentSession:
-    """Live state of one restricted ACP child session during a parent turn."""
+    """Live state of one restricted ACP child session."""
 
     session_id: str
     parent_session_id: str
@@ -74,10 +77,12 @@ class ActiveSubagentSession:
     shell_outcomes: dict[str, _ShellOutcome] = field(default_factory=dict[str, _ShellOutcome])
     waiting_count: int = 0
     finished: bool = False
+    #: The background task running this child, which the parent's turn does not wait for.
+    task_id: str | None = None
 
 
 class SubagentSessionRegistry:
-    """Tracks active restricted ACP child sessions owned by a parent session turn."""
+    """Tracks the restricted ACP child sessions that one parent turn started."""
 
     def __init__(
         self,
@@ -88,6 +93,8 @@ class SubagentSessionRegistry:
         send_parent: SendParentUpdate,
         send_child: SendScopedUpdate,
         build_tool_fields: ToolFieldsBuilder,
+        cancel_background: Callable[[str], None],
+        on_background_finished: Callable[[RunUsage | None], None],
     ) -> None:
         self._turn = turn
         self._parent_session_id = parent_session_id
@@ -95,8 +102,13 @@ class SubagentSessionRegistry:
         self._send_parent = send_parent
         self._send_child = send_child
         self._build_tool_fields = build_tool_fields
+        self._cancel_background = cancel_background
+        self._on_background_finished = on_background_finished
         self._by_tool_call: dict[str, ActiveSubagentSession] = {}
         self._by_session_id: dict[str, ActiveSubagentSession] = {}
+
+    def is_for(self, turn: _TurnState | None) -> bool:
+        return self._turn is turn
 
     def by_tool_call(self, tool_call_id: str) -> ActiveSubagentSession | None:
         return self._by_tool_call.get(tool_call_id)
@@ -106,6 +118,13 @@ class SubagentSessionRegistry:
 
     def active_sessions(self) -> tuple[ActiveSubagentSession, ...]:
         return tuple(session for session in self._by_session_id.values() if not session.finished)
+
+    def _foreground_sessions(self) -> tuple[ActiveSubagentSession, ...]:
+        return tuple(child for child in self.active_sessions() if child.task_id is None)
+
+    def background_task_ids(self) -> tuple[str, ...]:
+        """The running background tasks this turn started."""
+        return tuple(child.task_id for child in self.active_sessions() if child.task_id is not None)
 
     async def on_start(
         self,
@@ -201,6 +220,9 @@ class SubagentSessionRegistry:
                 ),
             )
 
+    async def on_background(self, *, tool_call_id: str, task_id: str) -> None:
+        self._by_tool_call[tool_call_id].task_id = task_id
+
     async def on_finish(
         self,
         *,
@@ -214,6 +236,10 @@ class SubagentSessionRegistry:
         if child is None or child.finished:
             return
         child.finished = True
+        if child.task_id is not None:
+            # First, so a client that waits for the session already sees it busy with the result
+            # when this child turns idle.
+            self._on_background_finished(usage)
         for child_call_id in child.started - child.resulted:
             await self._send_child(
                 self._turn,
@@ -298,22 +324,24 @@ class SubagentSessionRegistry:
         child = self._by_session_id.get(child_session_id)
         if child is None or child.finished:
             return False
-        if not child.cancel_task.done():
+        if child.task_id is not None:
+            self._cancel_background(child.task_id)
+        elif not child.cancel_task.done():
             child.cancel_task.cancel()
         return True
 
     def cancel_all(self) -> None:
-        """Cancel all active child tasks (used when the parent turn is cancelled)."""
-        for child in self._by_session_id.values():
-            if not child.finished and not child.cancel_task.done():
+        """Cancel the children the parent turn waits for (used when it is cancelled)."""
+        for child in self._foreground_sessions():
+            if not child.cancel_task.done():
                 child.cancel_task.cancel()
 
     async def cancel_and_drain(self) -> None:
-        """Cancel all active child tasks and wait for them to unwind."""
+        """Cancel the children the parent turn waits for, and wait for them to unwind."""
         tasks = [
             child.cancel_task
-            for child in self._by_session_id.values()
-            if not child.finished and not child.cancel_task.done()
+            for child in self._foreground_sessions()
+            if not child.cancel_task.done()
         ]
         for task in tasks:
             task.cancel()
@@ -321,8 +349,8 @@ class SubagentSessionRegistry:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def finish_active(self, *, status: str, error: str | None = None) -> None:
-        """Finalize any still-active child sessions with a terminal state."""
-        for child in self.active_sessions():
+        """Finalize any foreground child sessions still active with a terminal state."""
+        for child in self._foreground_sessions():
             await self.on_finish(
                 tool_call_id=child.parent_tool_call_id,
                 status=status,

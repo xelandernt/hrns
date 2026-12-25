@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from inspect import isawaitable
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -108,7 +109,13 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._revision = 0
         self._last_outcome: str | None = None
         self._last_usage: schema.Usage | None = None
+        #: Who sent the last prompt. A turn that a background result starts runs for them.
+        self._principal: object | None = None
+        #: Where turns run. A background result arrives in the context of the subagent, which a
+        #: turn of the main agent must not inherit.
+        self._context = copy_context()
         runtime.on_state = self._publish
+        runtime.subagents.on_result = self._wake
         runtime.take_steering = self._take_steering
 
     def status(self) -> dict[str, object]:
@@ -129,8 +136,22 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
     def execution_status(self) -> Literal["idle", "running", "waiting"]:
         """Return ``"waiting"`` for pending user interaction, ``"running"`` while active/queued, or ``"idle"``."""
         if self._active is None:
-            return "running" if self._queue else "idle"
+            return "running" if self._has_work() else "idle"
         return "waiting" if self._runtime.interactions.waiting else "running"
+
+    def has_background_work(self) -> bool:
+        """Return whether subagents run that no turn waits for."""
+        return self._runtime.subagents.has_running()
+
+    def _has_work(self) -> bool:
+        return bool(self._queue) or self._runtime.subagents.has_result()
+
+    def _wake(self) -> None:
+        """Start a turn for a finished background subagent, unless one is running."""
+        if self._closed or self._worker is not None or not self._has_work():
+            return
+        self._publish()
+        self._start_worker()
 
     def _publish(self) -> None:
         self._revision += 1
@@ -199,13 +220,13 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         return await self._accept(prompt, steer=steer, principal=principal)
 
     def has_active_subagent(self, child_session_id: str) -> bool:
-        return self._runtime.has_active_subagent(child_session_id)
+        return self._runtime.subagents.is_active(child_session_id)
 
     def cancel_subagent(self, child_session_id: str) -> bool:
-        return self._runtime.cancel_subagent(child_session_id)
+        return self._runtime.subagents.cancel(child_session_id)
 
     def owns_subagent(self, child_session_id: str) -> bool:
-        return self._runtime.owns_subagent(child_session_id)
+        return self._runtime.subagents.owns(child_session_id)
 
     async def set_title(self, title: str) -> None:
         await self._runtime.set_title(title)
@@ -253,11 +274,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         blocks = (
             (schema.TextContentBlock(text=prompt),) if isinstance(prompt, str) else tuple(prompt)
         )
-        handle = TurnHandle[OutputDataT](
-            uuid4().hex, blocks, asyncio.get_running_loop().create_future(), _principal=principal
-        )
-        # Consume unobserved failures without changing what result() raises.
-        handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        handle = self._new_handle(blocks, principal)
         if (
             steer
             and self._active is not None
@@ -267,7 +284,19 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             self._steering.append(handle)
         else:
             self._queue.append(handle)
+        self._context = copy_context()
         self._start_worker()
+        return handle
+
+    @staticmethod
+    def _new_handle(
+        prompt: tuple[PromptContentBlock, ...], principal: object | None
+    ) -> TurnHandle[OutputDataT]:
+        handle = TurnHandle[OutputDataT](
+            uuid4().hex, prompt, asyncio.get_running_loop().create_future(), _principal=principal
+        )
+        # Consume unobserved failures without changing what result() raises.
+        handle._future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
         return handle
 
     def _take_steering(self) -> tuple[SteeringPrompt, ...]:
@@ -283,13 +312,17 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 handle._future.set_result(TurnResult("cancelled"))
 
     def _start_worker(self) -> None:
-        if self._queue and self._worker is None:
-            self._worker = asyncio.create_task(self._drain())
+        if self._has_work() and self._worker is None:
+            self._worker = asyncio.create_task(self._drain(), context=self._context.copy())
 
     async def _drain(self) -> None:
         try:
-            while self._queue and not self._closed:
-                handle = self._queue.popleft()
+            while self._has_work() and not self._closed:
+                # A prompt also delivers waiting background results, so it goes first.
+                handle = (
+                    self._queue.popleft() if self._queue else self._new_handle((), self._principal)
+                )
+                self._principal = handle._principal
                 self._active = handle
                 self._runtime.last_output = None
                 self._runtime.workflow_invoked = False
@@ -325,6 +358,9 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                     self._cancel_steering()
                     for accepted in (handle, *self._joined):
                         accepted._future.set_exception(exc)
+                    if not handle.prompt:
+                        # No prompt request waits for this turn to report the error.
+                        await self._runtime.commands.report_failed_wake(exc)
                 finally:
                     self._joined.clear()
                     # These messages were meant for this turn; run them before
@@ -334,7 +370,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                     self._active = None
                     self._execution = None
                     # An idle update would let clients send local follow-ups ahead of queued work.
-                    if self._closed or not self._queue:
+                    if self._closed or not self._has_work():
                         self._publish()
         finally:
             self._worker = None
@@ -367,10 +403,11 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._closed = True
         await self.cancel()
         await self.clear_queue()
-        await self._runtime.flush_persistence()
-        await self._runtime.close_delivery()
         if self._worker is not None:
             await asyncio.shield(self._worker)
+        await self._runtime.subagents.close()
+        await self._runtime.flush_persistence()
+        await self._runtime.close_delivery()
         if self._runtime.observer is not None:
             self._runtime.observer.close()
         self._registration._sessions.pop(self.session_id, None)
@@ -700,7 +737,10 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 await session._runtime.config.push_option_changes(before.get(sid))
 
     def has_pending_runs(self) -> bool:
-        return any(session.execution_status() != "idle" for session in self._sessions.values())
+        return any(
+            session.execution_status() != "idle" or session.has_background_work()
+            for session in self._sessions.values()
+        )
 
 
 class AcpServer(Generic[PrincipalT]):
@@ -754,7 +794,8 @@ class AcpServer(Generic[PrincipalT]):
                 "always allow" / "always reject" decisions.
             permission_modes: Allowed values for the ``permissions`` session config option.
                 Defaults to ``("ask", "reads", "all")``; pass ``()`` to disable the option.
-            usage_limits: Optional Pydantic AI ``UsageLimits`` applied to every run.
+            usage_limits: Optional Pydantic AI ``UsageLimits`` applied to every run. Background
+                subagents and the turns their results start share the limits of the prompt.
             tool_presenter: Optional ``ToolCallPresenter`` customizing ACP tool-call UI.
             mcp_capabilities: Advertised client MCP transports (requires ``attachment_config``).
             workspace_root: Optional host directory restricting local session ``cwd`` paths.

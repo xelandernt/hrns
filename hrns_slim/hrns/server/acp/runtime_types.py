@@ -406,6 +406,8 @@ class _TurnState:
     current_thought_message_id: str | None = None
     last_completed_tool_call_id: str | None = None
     emitted_step_tool_cursors: set[str] = field(default_factory=set[str])
+    #: Set once the turn's updates are committed. Background subagents still send theirs after.
+    committed: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

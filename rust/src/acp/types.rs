@@ -533,7 +533,10 @@ pub enum Event {
         message_id: Option<String>,
         separate_block: bool,
     },
-    Chunk(String),
+    Chunk {
+        text: String,
+        message_id: Option<String>,
+    },
     Thought(String),
     CommandStatus(String),
     Notice(NoticeEvent),

@@ -152,6 +152,7 @@ impl Transcript {
             status,
             kind,
             shell,
+            subagent,
             blocks,
             preview,
             summary,
@@ -163,6 +164,7 @@ impl Transcript {
         let detail = plain_text_for_blocks(&blocks);
         let mut tool = ToolMeta {
             kind,
+            subagent,
             short: crate::acp::short_header(&text),
             preview,
             summary,
@@ -357,6 +359,7 @@ impl Transcript {
                     status: ToolCallStatus::Pending,
                     kind: request.kind,
                     shell: request.shell,
+                    subagent: false,
                     blocks: request.detail_blocks.clone(),
                     preview: Vec::new(),
                     summary: None,
@@ -540,6 +543,11 @@ impl Transcript {
         separate_block: bool,
     ) -> bool {
         self.append_chunk(Role::User, text, message_id, separate_block, false, false)
+    }
+
+    /// Appends an agent-message chunk, starting a new entry whenever `message_id` changes.
+    pub fn append_agent_chunk(&mut self, text: String, message_id: Option<String>) {
+        self.append_chunk(Role::Agent, text, message_id, false, false, false);
     }
 
     pub fn append_thought(&mut self, text: String, live: bool) {

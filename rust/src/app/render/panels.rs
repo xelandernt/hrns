@@ -383,6 +383,19 @@ impl App {
                 left_budget,
             );
         }
+        let subagents = self.child_sessions.running();
+        if subagents > 0 {
+            let noun = if subagents == 1 {
+                "subagent"
+            } else {
+                "subagents"
+            };
+            append_status_field(
+                &mut left,
+                Line::from(format!("{subagents} {noun} running · /subagents")),
+                left_budget,
+            );
+        }
 
         let effort = self
             .options

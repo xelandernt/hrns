@@ -242,6 +242,11 @@ impl SubagentSessions {
         self.order.iter().filter_map(|id| self.by_id.get(id))
     }
 
+    /// The subagents still running, which may outlive the turn that started them.
+    pub(super) fn running(&self) -> usize {
+        self.iter().filter(|child| child.is_active()).count()
+    }
+
     pub(super) fn get(&self, session_id: &str) -> Option<&ChildSession> {
         self.by_id.get(session_id)
     }
@@ -384,10 +389,25 @@ impl SubagentSessions {
     }
 }
 
+fn cancelling_status(title: &str) -> String {
+    format!("Cancelling subagent {title}…")
+}
+
 impl App {
     pub(super) fn handle_subagent_updated(&mut self, event: SubagentEvent) {
         let session_id = event.session_id.clone();
+        let was_cancelling = self
+            .child_sessions
+            .get(&session_id)
+            .is_some_and(|child| child.cancelling);
         let parent_tool_id = self.child_sessions.apply_update(event);
+        if was_cancelling
+            && let Some(child) = self.child_sessions.get(&session_id)
+            && !child.cancelling
+            && self.command_status.as_deref() == Some(&cancelling_status(&child.title))
+        {
+            self.command_status = None;
+        }
         if let Some(tool_id) = parent_tool_id {
             self.refresh_inline_subagent_card(&tool_id, &session_id);
         }
@@ -515,7 +535,7 @@ impl App {
             .is_ok()
         {
             child.cancelling = true;
-            self.command_status = Some(format!("Cancelling subagent {title}…"));
+            self.command_status = Some(cancelling_status(&title));
             if let Some(tool_id) = parent_tool_id {
                 self.refresh_inline_subagent_card(&tool_id, &id);
             }

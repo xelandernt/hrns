@@ -66,8 +66,9 @@ When a [`ModelResolver`](models-and-providers.md) is registered:
 - **`_meta["hrns/skills"]`** — advertises the [`Skills`](skills.md) catalog on `session/new` /
   `session/load` and carries `$name` mentions on `session/prompt`.
 - **`_meta["hrns/subagents"]`** — advertises the [`SubAgents`](subagents.md) catalog and carries
-  `#name` mentions. Subagent execution itself uses standard ACP subagent child sessions and
-  tool-call updates.
+  `#name` mentions. Subagent execution itself, including
+  [background subagents](subagents.md#background-and-foreground), uses standard ACP subagent
+  child sessions and tool-call updates.
 - **`_hrns/session/state` / `hrns/session/state`** — synchronizes revisioned server-started turn
   state (`sessionId`, `revision`, `status`, `activeTurnId`, `lastOutcome`).
 

@@ -4,13 +4,14 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
+from functools import partialmethod
 from pathlib import Path
 
 from acp import schema
 from acp.interfaces import Client
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -21,9 +22,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.usage import UsageLimits
 
 from hrns.server.acp import (
     AcpAttachmentConfig,
+    AcpServer,
     AcpSession,
     SessionContext,
     acp_mcp_toolsets,
@@ -38,7 +41,7 @@ from hrns.server.models import ResolvedModel
 from hrns.server.providers import ProviderConfig
 from hrns.shared.config.settings import HrnsConfig, ProviderEntry
 
-from .peer import FAIL_SUMMARY_FILE, HOLD_MODEL_FILE
+from .peer import FAIL_RESULT_FILE, FAIL_SUMMARY_FILE, HOLD_CHILD_FILE, HOLD_MODEL_FILE
 
 #: A prompt that makes the agent compact its context before answering, as a threshold would.
 AUTO_COMPACT_PROMPT = "Compact automatically"
@@ -112,6 +115,14 @@ async def stream(
     )
     last = messages[-1]
     if isinstance(last, ModelRequest):
+        if any(
+            isinstance(part, UserPromptPart) and "<task_output" in prompt_text(part)
+            for part in last.parts
+        ):
+            if (Path(sys.argv[1]) / FAIL_RESULT_FILE).exists():
+                raise ModelHTTPError(500, "fixture")
+            yield "Result received"
+            return
         for part in last.parts:
             if isinstance(part, UserPromptPart):
                 text = prompt_text(part)
@@ -139,6 +150,8 @@ async def stream(
                         return
                 plain = text.removeprefix("<agent_message>").removesuffix("</agent_message>")
                 if plain == "Do fixture work":
+                    while (Path(sys.argv[1]) / HOLD_CHILD_FILE).exists():
+                        await asyncio.sleep(0.01)
                     yield "Child fixture reply"
                     return
             if isinstance(part, ToolReturnPart) and part.tool_name in {
@@ -220,6 +233,10 @@ if __name__ == "__main__":
         )
     )
     auth = Authentication(resolver)
+    if len(sys.argv) > 2:
+        # Only `add_agent` takes usage limits, and `run_acp_stdio` calls it.
+        limits = UsageLimits(request_limit=int(sys.argv[2]))
+        setattr(AcpServer, "add_agent", partialmethod(AcpServer.add_agent, usage_limits=limits))
     run_acp_stdio(
         factory,
         session_store=LocalSessionStore(Path(sys.argv[1]) / "sessions.sqlite3"),

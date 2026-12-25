@@ -198,6 +198,7 @@ fn shell_view(
         status,
         kind: Some(ToolKind::Execute),
         shell: true,
+        subagent: false,
         blocks,
         preview,
         summary,

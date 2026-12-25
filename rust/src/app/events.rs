@@ -17,7 +17,7 @@ impl App {
         if matches!(
             &event,
             Event::UserChunk { .. }
-                | Event::Chunk(_)
+                | Event::Chunk { .. }
                 | Event::Thought(_)
                 | Event::Tool { .. }
                 | Event::Plan(PlanUpdateEvent::Upsert { .. })
@@ -497,7 +497,9 @@ impl App {
                     self.consume_pending_echo(message_id.as_deref());
                 }
             }
-            Event::Chunk(text) => self.transcript.append(Role::Agent, text),
+            Event::Chunk { text, message_id } => {
+                self.transcript.append_agent_chunk(text, message_id);
+            }
             Event::Thought(text) => self.transcript.append_thought(text, self.turns > 0),
             Event::CommandStatus(text) => self.command_status = Some(text),
             Event::Notice(notice) => {

@@ -18,6 +18,35 @@ flowchart LR
     child -->|"final result"| parent
 ```
 
+## Background and foreground
+
+`delegate_task` runs the child in the background by default. The parent gets a receipt at once
+and continues, and it can end its turn while the child works. When the child finishes, its
+result goes to the parent, which starts a new turn by itself if it is idle.
+
+The parent model passes `background: false` when it needs the result for its next step. These
+calls always wait:
+
+- calls with an `output_schema`
+- calls from a Code Mode script
+- calls in a workspace that cannot outlive the parent's run, such as a remote sandbox
+- calls for a client that does not advertise `clientCapabilities.subagents`
+
+Background children have the same tools and approval rules as other children, so they can edit
+files. They share the parent's working tree.
+
+A background child keeps running when you cancel the parent's turn or, with the local daemon,
+close the client. Its approvals wait until a client is attached again. Closing the session or
+stopping the server cancels it. The terminal UI asks you to cancel running subagents before
+`/close`.
+
+If the turn for a result fails, the result is kept for your next message.
+
+[`usage_limits`](servers.md) cover everything one prompt leads to: its turn, its background
+children and the turns their results start. Once they are used up, a finished child starts no
+turn. The user gets a notice, and the next message delivers the result with fresh limits. Without
+`usage_limits` there is no limit on how often results can continue the conversation.
+
 ## Structured results
 
 Pass an object-shaped JSON Schema as `output_schema` on a direct `delegate_task` call
@@ -173,7 +202,7 @@ When a session has a registered [`ModelResolver`][hrns.server.models.ModelResolv
 - Each delegation creates a restricted ACP child session advertised via `subagent_update` and
   linked from the parent `delegate_task` tool call (`ToolCallContent(type="session")`).
 - Cancelling a child `session_id` (`session/cancel`, or ++x++ in the TUI) cancels only that child;
-  cancelling the parent cancels all active children.
+  cancelling the parent cancels the children it waits for. Background children continue.
 - Child approvals and `ask_user_question` calls route directly on the child's `session_id` without
   blocking sibling subagents.
 

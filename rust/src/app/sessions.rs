@@ -410,6 +410,13 @@ impl App {
             );
             return;
         }
+        if closing_current && self.child_sessions.running() > 0 {
+            self.transcript.push(
+                Role::Warning,
+                "Cancel the running subagents before closing their session · /subagents".into(),
+            );
+            return;
+        }
         if closing_current && self.shell.in_foreground() {
             self.transcript
                 .push(Role::Warning, super::shell::SWITCH_BLOCKED.into());

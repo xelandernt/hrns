@@ -20,6 +20,9 @@ the local ``hrns`` runtime and ACP adapter need on top of it:
   ``DeferredToolRequests`` and inherits the approval policy (when enabled), and per-run
   stream, deferral, and lifecycle handlers can be bound so the ACP adapter exposes each
   delegation as a restricted ACP child session with per-child cancellation.
+* **Background delegation.** When a host binds a task owner with
+  :func:`bind_subagent_tasks`, ``delegate_task`` returns a receipt by default and the child
+  keeps running after the parent's turn. The owner reports its result to the parent.
 """
 
 from __future__ import annotations
@@ -42,12 +45,18 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgent
+from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai_harness.sub_agents import (
+    SELF_AGENT_NAME,
+    DelegationTaskEvent,
+    DelegationTasks,
+    SubAgent,
+)
 
 from hrns.server._workspace import report_tool_errors
 from hrns.shared.config.settings import SubAgentsSettings
 
-from ..code_mode import code_mode_for_run
+from ..code_mode import code_mode_for_run, current_code_script
 from .subagent_models import (
     _EFFORT_DEFAULT,
     LIST_MODELS_TOOL_NAME,
@@ -62,7 +71,12 @@ from .subagent_models import (
     _resolve_delegation_override,
     bind_subagent_model_context,
 )
-from .subagent_output import StructuredSubAgents, compile_output_schema, requested_output
+from .subagent_output import (
+    StructuredSubAgents,
+    background_usage,
+    compile_output_schema,
+    requested_output,
+)
 from .subagent_roles import CONVENTION_DIRS, _build_role_agent, _discover_roles, _LoadedRole
 
 __all__ = [
@@ -78,12 +92,14 @@ __all__ = [
     "bind_subagent_event_handler",
     "bind_subagent_lifecycle",
     "bind_subagent_model_context",
+    "bind_subagent_tasks",
     "find_subagents",
+    "report_background_delegation",
 ]
 
 # Top-level run = 1, its direct delegates = 2. Subagents never delegate further.
 _SINGLE_LEVEL_MAX_DEPTH = 2
-_DELEGATE_EXTRA_ARGS = frozenset({"model", "effort", "output_schema"})
+_DELEGATE_EXTRA_ARGS = frozenset({"model", "effort", "output_schema", "background"})
 
 _SELF_DESCRIPTION = (
     "A fresh run of this agent with all tools, instructions, and capabilities for a "
@@ -116,6 +132,8 @@ class SubAgentLifecycle(Protocol):
         cancel_task: asyncio.Task[object],
     ) -> None: ...
 
+    async def on_background(self, *, tool_call_id: str, task_id: str) -> None: ...
+
     async def on_finish(
         self,
         *,
@@ -145,6 +163,52 @@ _lifecycle_handler: ContextVar[SubAgentLifecycle | None] = ContextVar(
 _active_delegation: ContextVar[_ActiveDelegation | None] = ContextVar(
     "hrns_active_delegation", default=None
 )
+
+_background_tasks: ContextVar[DelegationTasks | None] = ContextVar(
+    "hrns_subagent_background_tasks", default=None
+)
+
+
+@contextmanager
+def bind_subagent_tasks(tasks: DelegationTasks | None) -> Generator[None, None, None]:
+    """Let delegations in the current async context run in the background, owned by ``tasks``."""
+    token = _background_tasks.set(tasks)
+    try:
+        yield
+    finally:
+        _background_tasks.reset(token)
+
+
+async def report_background_delegation(event: DelegationTaskEvent) -> None:
+    """Forward a background child's start and end to the lifecycle of the turn that started it.
+
+    The task owner calls this in the child's own context, which still carries that turn's
+    handlers after the turn has ended.
+    """
+    lifecycle = _lifecycle_handler.get()
+    active = _active_delegation.get()
+    if event.event is not None or lifecycle is None or active is None:
+        return
+    task = event.task
+    tool_call_id = active.call_id_path[0]
+    if task.status == "running":
+        await lifecycle.on_background(tool_call_id=tool_call_id, task_id=task.id)
+        return
+    status = {"ok": "completed", "cancelled": "cancelled"}.get(task.outcome or "", "error")
+    await lifecycle.on_finish(
+        tool_call_id=tool_call_id,
+        status=status,
+        output=task.output if status == "completed" else None,
+        error=task.output if status == "error" else None,
+        usage=background_usage.get(),
+    )
+    # A background child is never resumed, so its history would only take up memory.
+    task.messages = []
+
+
+def _outlives_run(workspace: Workspace) -> bool:
+    """Whether a child may keep using ``workspace`` after the parent's run has ended."""
+    return not workspace.attached or isinstance(workspace.backend, LocalWorkspaceBackend)
 
 
 @contextmanager
@@ -347,7 +411,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
         return self._lookup_toolset
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
-        def instructions(_ctx: RunContext[AgentDepsT]) -> str | None:
+        def instructions(ctx: RunContext[AgentDepsT]) -> str | None:
             if _active_delegation.get() is not None:
                 return None
             parts = [
@@ -356,6 +420,16 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                 "parallel investigation; a sub-agent starts from a fresh context and re-explores "
                 "the repository, multiplying latency and cost."
             ]
+            if _background_tasks.get() is not None and _outlives_run(ctx.workspace):
+                parts.append(
+                    f"`{self._tool_name}` runs the sub-agent in the background by default: it "
+                    "returns a receipt at once and you can continue with other work. The result "
+                    "reaches you by itself as a `<task_output>` message, even after you have "
+                    "ended your turn, so do not poll or sleep. When nothing else is left to do, "
+                    "tell the user what is running and end your turn. Pass `background: false` "
+                    "when your next step needs the result. Sub-agents share your working tree: "
+                    "do not edit files that a running sub-agent was asked to change."
+                )
             if _model_context.get() is not None:
                 parts.append(
                     f"When delegating on a different model or reasoning effort, pass optional "
@@ -375,6 +449,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
     ) -> list[ToolDefinition]:
         in_child = _active_delegation.get() is not None
         has_model_context = not in_child and _model_context.get() is not None
+        can_background = _background_tasks.get() is not None and _outlives_run(ctx.workspace)
         updated: list[ToolDefinition] = []
         for tool_def in tool_defs:
             if tool_def.name == LIST_MODELS_TOOL_NAME:
@@ -405,6 +480,21 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                         ),
                     }
                     schema["properties"] = properties
+                    tool_def = replace(tool_def, parameters_json_schema=schema)
+                if can_background:
+                    schema = {**tool_def.parameters_json_schema}
+                    schema["properties"] = {
+                        **schema.get("properties", {}),
+                        "background": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": (
+                                "Whether to return a receipt at once and deliver the result later "
+                                "as a message. Pass false to wait for the result. Calls from a "
+                                "script and calls with `output_schema` always wait."
+                            ),
+                        },
+                    }
                     tool_def = replace(tool_def, parameters_json_schema=schema)
             updated.append(tool_def)
         return updated
@@ -495,6 +585,18 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             )
 
         current = _active_delegation.get()
+        requested_background = raw_call_args.get("background", True)
+        if not isinstance(requested_background, bool):
+            raise ModelRetry("`background` must be a boolean.")
+        tasks = (
+            _background_tasks.get()
+            if requested_background
+            and current is None
+            and output is None
+            and current_code_script() is None
+            and _outlives_run(ctx.workspace)
+            else None
+        )
         if current is None:
             next_state = _ActiveDelegation(
                 call_id_path=(call.tool_call_id,),
@@ -509,6 +611,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
         delegation_token = _active_delegation.set(next_state)
         override_token = _child_model_override.set(child_override)
         output_token = requested_output.set(output)
+        usage_token = background_usage.set(RunUsage() if tasks is not None else None)
         model_ctx_token = (
             _model_context.set(next_model_ctx) if next_model_ctx is not model_ctx else None
         )
@@ -546,7 +649,10 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
 
             async def run_child() -> object:
                 await ready.wait()
-                return await handler(args)
+                if tasks is None:
+                    return await handler(args)
+                with tasks.bind():
+                    return await handler({**args, "background": True, "resume": None})
 
             child_task: asyncio.Task[object] = asyncio.create_task(run_child())
             try:
@@ -568,6 +674,10 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             try:
                 result = await child_task
             except asyncio.CancelledError:
+                if tasks is not None and child_task.done() and not child_task.cancelled():
+                    # The child was handed over before this call was cancelled, and reports its
+                    # own end.
+                    raise
                 current_task = asyncio.current_task()
                 parent_cancelling = current_task is not None and current_task.cancelling() > 0
                 if parent_cancelling:
@@ -602,6 +712,9 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                 )
                 raise
             else:
+                if tasks is not None:
+                    # The receipt. `report_background_delegation` finishes the child.
+                    return result
                 await lifecycle.on_finish(
                     tool_call_id=call.tool_call_id,
                     status="completed",
@@ -615,6 +728,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                 _model_context.reset(model_ctx_token)
             _child_model_override.reset(override_token)
             requested_output.reset(output_token)
+            background_usage.reset(usage_token)
             _active_delegation.reset(delegation_token)
 
 

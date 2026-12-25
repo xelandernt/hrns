@@ -124,7 +124,11 @@ pub(super) fn text_update(
             })
         }
         SessionUpdate::AgentMessageChunk(chunk) => {
-            content_text(&chunk.content).map(|text| Event::Chunk(text.into_owned()))
+            let message_id = chunk.message_id.map(|id| id.0.to_string());
+            content_text(&chunk.content).map(|text| Event::Chunk {
+                text: text.into_owned(),
+                message_id,
+            })
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
             content_text(&chunk.content).map(|text| Event::Thought(text.into_owned()))

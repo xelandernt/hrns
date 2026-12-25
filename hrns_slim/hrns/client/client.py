@@ -384,6 +384,11 @@ class HrnsAcpClient:
             outcome=AllowedOutcome(outcome="selected", option_id=decision.option_id)
         )
 
+    def take_interaction_error(self) -> HrnsClientError | None:
+        """Return and clear the interaction the policy could not answer, if any."""
+        error, self._pending_interaction_error = self._pending_interaction_error, None
+        return error
+
     async def create_elicitation(
         self, message: str, mode: ElicitationMode, **kwargs: object
     ) -> CreateElicitationResponse:

@@ -125,12 +125,29 @@ fn activity_summary(entries: &[Entry], active: bool) -> String {
         counts[index] += 1;
     }
 
-    let labels: Vec<_> = TYPES
+    let mut labels: Vec<_> = TYPES
         .iter()
         .zip(counts)
         .filter(|&(_, count)| count > 0)
         .map(|(&(_, singular, plural), count)| count_label(count, singular, plural))
         .collect();
+    if !active {
+        // The turn is over, but it may have left subagents running in the background.
+        let running = entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry.tool_status, Some(ToolCallStatus::InProgress))
+                    && entry.tool.as_ref().is_some_and(|tool| tool.subagent)
+            })
+            .count();
+        if running > 0 {
+            labels.push(count_label(
+                running,
+                "subagent running",
+                "subagents running",
+            ));
+        }
+    }
     if labels.is_empty() {
         return match (active, has_tools) {
             (true, true) => "Running…",

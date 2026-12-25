@@ -158,6 +158,22 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
         for chunk in chunk_text(text):
             await self._runtime.deliver_update(updates.update_agent_message_text(chunk))
 
+    async def report_failed_wake(self, error: Exception) -> None:
+        """Tell the user that the agent could not continue with a background result."""
+        await self._deliver_notice(
+            "Could not continue with a background subagent's result",
+            severity="error",
+            description=f"{str(error).rstrip('.')}. Send a message to try again.",
+        )
+
+    async def report_held_results(self) -> None:
+        """Tell the user that background results wait because the usage limits are reached."""
+        await self._deliver_notice(
+            "A background subagent finished after the usage limit was reached",
+            severity="warning",
+            description="Send a message to continue with its result.",
+        )
+
     async def _deliver_notice(
         self,
         title: str,

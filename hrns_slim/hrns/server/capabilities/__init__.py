@@ -41,7 +41,9 @@ from .subagents import (
     bind_subagent_event_handler,
     bind_subagent_lifecycle,
     bind_subagent_model_context,
+    bind_subagent_tasks,
     find_subagents,
+    report_background_delegation,
 )
 from .workflows import Workflows
 
@@ -88,8 +90,10 @@ __all__ = [
     "bind_subagent_event_handler",
     "bind_subagent_lifecycle",
     "bind_subagent_model_context",
+    "bind_subagent_tasks",
     "find_skills",
     "find_slash_commands",
     "find_subagents",
     "parse_slash_command",
+    "report_background_delegation",
 ]

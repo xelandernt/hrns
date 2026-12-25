@@ -44,6 +44,7 @@ from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness.sub_agents import DelegationReports
 
 from hrns.server.capabilities import (
     CompactionLifecycleEvent,
@@ -57,6 +58,7 @@ from hrns.server.capabilities import (
     bind_subagent_event_handler,
     bind_subagent_lifecycle,
     bind_subagent_model_context,
+    bind_subagent_tasks,
     find_skills,
     find_subagents,
 )
@@ -82,11 +84,11 @@ from .permission import (
 )
 from .presentation import ToolCallPresenter, default_coding_presenter
 from .runtime_approvals import SessionApprovalsController
+from .runtime_background import SessionSubagentsController
 from .runtime_commands import SessionCommandsController
 from .runtime_config import SessionConfigController
 from .runtime_delivery import SessionDelivery
 from .runtime_events import SessionEventEmitter
-from .runtime_subagents import SubagentSessionRegistry
 from .runtime_types import (
     _MODEL_CONFIG_ID,
     SKILLS_META_KEY,
@@ -162,13 +164,9 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         self.live_cursors: list[StoredCursor] = []
         self._live_history: list[ModelMessage] | None = None
         self._live_history_fallback: list[ModelMessage] | None = None
-        self._active_subagents: SubagentSessionRegistry | None = None
         self.interactions = Interactions()
         self._session_store = session_store
         self._persist_lock = asyncio.Lock()
-        self._usage_limits = (
-            usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
-        )
         self._state: SessionState[AgentDepsT] | None = None
         #: The session title the attached client has been told (explicit or derived).
         self._title: str | None = None
@@ -194,6 +192,12 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             permission_policy=permission_policy or default_permission_scope,
         )
         self.commands = SessionCommandsController(self)
+        self.subagents = SessionSubagentsController(
+            self,
+            usage_limits=(
+                usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
+            ),
+        )
 
     @property
     def agent(self) -> AbstractAgent[AgentDepsT, OutputDataT]:
@@ -211,10 +215,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
     def maybe_state(self) -> SessionState[AgentDepsT] | None:
         return self._state
 
-    @property
-    def active_subagents(self) -> SubagentSessionRegistry | None:
-        return self._active_subagents
-
     def active_subagents_capability(self) -> SubAgents[AgentDepsT] | None:
         extra = (
             self._state.config.capabilities
@@ -222,29 +222,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             else ()
         )
         return find_subagents(self._agent, extra)
-
-    def cancel_subagent(self, child_session_id: str) -> bool:
-        """Cancel a single active restricted child session if owned by this runtime."""
-        registry = self._active_subagents
-        return registry.cancel_child(child_session_id) if registry is not None else False
-
-    def has_active_subagent(self, child_session_id: str) -> bool:
-        """Return whether ``child_session_id`` is currently active under this runtime."""
-        registry = self._active_subagents
-        if registry is None:
-            return False
-        child = registry.by_session_id(child_session_id)
-        return child is not None and not child.finished
-
-    def owns_subagent(self, child_session_id: str) -> bool:
-        """Return whether ``child_session_id`` belongs to this session (live or persisted)."""
-        if self._active_subagents is not None and (
-            self._active_subagents.by_session_id(child_session_id) is not None
-        ):
-            return True
-        if child_session_id in self.live_subagent_updates:
-            return True
-        return self._state is not None and child_session_id in self._state.subagent_updates
 
     async def create(self, session_id: str, cwd: str, config: AcpSessionConfig[AgentDepsT]) -> None:
         choices = self.config.model_choices()
@@ -288,9 +265,10 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         model_changed = self.config.reconcile_model(self.state)
         settings_changed = self.config.reconcile_setting_selections(self.state)
         permissions_changed = self.config.reconcile_permission_mode(self.state)
+        subagents_lost = self.subagents.finish_lost(self.state)
         if persist:
             await self._save(self.state)
-        elif model_changed or settings_changed or permissions_changed:
+        elif model_changed or settings_changed or permissions_changed or subagents_lost:
             await self.persist(self.state)
 
     @staticmethod
@@ -545,7 +523,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             self._clear_live_history()
             self.live_updates = []
             self.live_subagent_updates = {}
-            self._active_subagents = None
+            self.subagents.end_turn()
 
     async def _run_turn(
         self,
@@ -566,23 +544,17 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         self.live_updates = turn.updates
         self.live_subagent_updates = turn.subagent_updates
         self.live_cursors = turn.cursors
-        subagent_registry = SubagentSessionRegistry(
-            turn=turn,
-            parent_session_id=state.session_id,
-            cwd=state.cwd,
-            send_parent=self.send_update,
-            send_child=self.send_child_update,
-            build_tool_fields=lambda call, cwd: self.events.tool_call_fields(
-                call, cwd, default_kind=None
-            ),
+        subagent_registry, usage_limits = await self.subagents.begin_turn(
+            turn, prompted=bool(prompt)
         )
-        self._active_subagents = subagent_registry
+        show_subagents = self.subagents.client_shows_subagents()
 
         history = state.history
         usage = RunUsage()
         stop_reason: schema.StopReason = "end_turn"
         deferred_results: DeferredToolResults | None = None
-        run_input: list[UserContent] | None = user_content
+        # A turn that a background result started has no prompt of its own.
+        run_input: list[UserContent] | None = user_content or None
         output_type: OutputSpec[OutputDataT | DeferredToolRequests] = [
             self._agent.output_type,
             DeferredToolRequests,
@@ -665,13 +637,14 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 skills = await self.config.resolve_skills(prompt)
                 requested_subagents = self.config.resolve_subagents(prompt)
                 await self.record_user_blocks(turn, prompt, message_id=message_id)
-            run_input = await self.config.with_skill_instructions(state, user_content, skills)
-            run_input = self.config.with_subagent_requests(run_input, requested_subagents)
-            await self.config.announce_skills(turn, skills)
-            self._live_history_fallback = [
-                *history,
-                ModelRequest(parts=[UserPromptPart(run_input)]),
-            ]
+            if user_content:
+                run_input = await self.config.with_skill_instructions(state, user_content, skills)
+                run_input = self.config.with_subagent_requests(run_input, requested_subagents)
+                await self.config.announce_skills(turn, skills)
+                self._live_history_fallback = [
+                    *history,
+                    ModelRequest(parts=[UserPromptPart(run_input)]),
+                ]
 
             async def handle_subagent_stream(
                 call_id_path: tuple[str, ...],
@@ -686,9 +659,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 _agent_path: tuple[str, ...],
                 requests: DeferredToolRequests,
             ) -> DeferredToolResults:
-                return await self.approvals.resolve_subagent_deferred(
-                    turn, state, call_id_path, requests
-                )
+                child = subagent_registry.by_tool_call(call_id_path[0]) if call_id_path else None
+                return await self.approvals.resolve_subagent_deferred(turn, state, child, requests)
 
             async def handle_code_approval(
                 _ctx: RunContext[AgentDepsT], /, *, requests: DeferredToolRequests
@@ -737,6 +709,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     bind_subagent_event_handler(handle_subagent_stream),
                     bind_subagent_deferred_handler(handle_subagent_deferred),
                     bind_subagent_lifecycle(subagent_registry),
+                    bind_subagent_tasks(self.subagents.tasks if show_subagents else None),
                     bind_subagent_model_context(subagent_models),
                     bind_code_mode(code_mode),
                     capture_run_messages() as captured,
@@ -755,6 +728,11 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                             code_mode_for_run if code_mode else code_script_tracking,
                             code_approval,
                             steering,
+                            DelegationReports(
+                                self.subagents.tasks,
+                                conversation_id=state.session_id,
+                                priority="asap",
+                            ),
                         ],
                         toolsets=[
                             *(config.toolsets or ()),
@@ -763,7 +741,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                         workspace=config.workspace,
                         model=resolved_model.model if resolved_model is not None else None,
                         model_settings=self.config.run_settings(state, resolved_model),
-                        usage_limits=self._usage_limits,
+                        usage=usage_limits.track(RunUsage()),
+                        usage_limits=usage_limits,
                     ) as stream:
 
                         async def emit(event: AgentStreamEvent) -> None:
@@ -894,12 +873,14 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     self.observer.interrupted(captured)
                 if captured:
                     history = _committable_history(captured, turn.started)
+                    self.subagents.keep_dropped_results(captured, history)
                 stop_reason = _usage_limit_stop_reason(exc)
         except Exception as exc:
             self._clear_live_history()
             if self.observer is not None:
                 self.observer.interrupted(captured)
             await subagent_registry.cancel_and_drain()
+            await self.subagents.abandon_turn()
             await self.events.fail_outstanding_tool_calls(turn)
             await subagent_registry.finish_active(
                 status="error", error=str(exc) or type(exc).__name__
@@ -924,6 +905,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         state.transcript.extend(turn.updates)
         for child_id, child_items in turn.subagent_updates.items():
             state.subagent_updates.setdefault(child_id, []).extend(child_items)
+        turn.committed = True
         if turn.last_agent_message_id is not None:
             await self._emit_cursor(
                 turn,
@@ -991,8 +973,20 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             self.live_updates = []
             await self.persist(state)
 
+    def _record_late_update(self, update: SessionUpdate) -> None:
+        """Record an update of a committed turn, ahead of the running turn's own updates."""
+        self.state.transcript.append(update)
+        # Positions in the running turn count from the end of the committed transcript.
+        self.live_cursors[:] = [
+            replace(cursor, transcript_len=cursor.transcript_len + 1)
+            for cursor in self.live_cursors
+        ]
+
     async def send_update(self, turn: _TurnState, update: SessionUpdate) -> None:
-        turn.updates.append(update)
+        if turn.committed:
+            self._record_late_update(update)
+        else:
+            turn.updates.append(update)
         translated = self.delivery.replayable_update(update)
         if translated is not None:
             await self.deliver_update(translated)
@@ -1000,7 +994,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
     async def send_child_update(
         self, turn: _TurnState, child_session_id: str, update: SessionUpdate
     ) -> None:
-        turn.subagent_updates.setdefault(child_session_id, []).append(update)
+        recorded = self.state.subagent_updates if turn.committed else turn.subagent_updates
+        recorded.setdefault(child_session_id, []).append(update)
         if not self.delivery.supports_subagent_sessions():
             return
         translated = self.delivery.replayable_update(update)
