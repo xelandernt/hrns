@@ -1,4 +1,4 @@
-use crate::attachments::{Attachment, Prompt};
+use crate::attachments::{Attachment, Prompt, ShellResult};
 use crate::transcript::Role;
 
 use super::{App, LocalEffect, is_local_command, slash_command};
@@ -7,25 +7,32 @@ pub(super) struct PendingPrompt {
     pub(super) id: u64,
     pub(super) text: String,
     pub(super) attachments: Vec<Attachment>,
+    pub(super) context: Vec<ShellResult>,
     pub(super) echoed_message_id: Option<String>,
 }
 
 impl PendingPrompt {
     pub(super) fn text(&self) -> &str {
-        &self.text
+        if self.text.is_empty() && !self.context.is_empty() {
+            "Shell command output"
+        } else {
+            &self.text
+        }
     }
 }
 
 pub(super) enum QueuedEntry {
     Prompt(Prompt),
     Command(String),
+    /// A shell command, with the `!` that marks it.
+    Shell(String),
 }
 
 impl QueuedEntry {
     pub(super) fn text(&self) -> &str {
         match self {
             Self::Prompt(prompt) => &prompt.text,
-            Self::Command(command) => command,
+            Self::Command(command) | Self::Shell(command) => command,
         }
     }
 }
@@ -124,6 +131,11 @@ impl App {
                 QueuedEntry::Command(command) => {
                     self.draft.set_text(&format!("/queue {command}"));
                 }
+                QueuedEntry::Shell(command) => {
+                    self.draft
+                        .set_text(command.strip_prefix('!').unwrap_or(&command));
+                    self.draft.set_shell(true);
+                }
             }
         }
     }
@@ -134,6 +146,7 @@ impl App {
             || self.connection_changing()
             || self.turns > 0
             || self.remote_busy()
+            || self.shell.in_foreground()
             || self.preparing_switch
             || self.forking
             || self.ending_current_session
@@ -165,6 +178,9 @@ impl App {
                         break;
                     }
                 }
+                QueuedEntry::Shell(command) => {
+                    self.start_shell(command.strip_prefix('!').unwrap_or(&command));
+                }
                 QueuedEntry::Command(command) => {
                     match self.execute_queued_command(command.clone()) {
                         QueuedCommandOutcome::Executed => {}
@@ -191,6 +207,7 @@ impl App {
     }
 
     pub(super) fn clear_queue_for_switch(&mut self) {
+        self.clear_shell_context();
         if !self.queue.is_empty() {
             self.queue.clear();
             self.transcript.push(
@@ -202,6 +219,10 @@ impl App {
 
     fn restore_prompt_to_draft(&mut self, text: String, attachments: Vec<Attachment>) {
         if !text.is_empty() {
+            if self.draft.is_shell() {
+                // A message must not end up in a shell command; the command stays in history.
+                self.draft.submit();
+            }
             let current = self.draft.expanded_text().into_owned();
             if current.is_empty() {
                 self.draft.set_text(&text);
@@ -223,6 +244,13 @@ impl App {
 
     pub(super) fn consume_pending_echo(&mut self, message_id: Option<&str>) {
         if let Some(id) = message_id {
+            if self
+                .pending_prompts
+                .iter()
+                .any(|item| item.echoed_message_id.as_deref() == Some(id))
+            {
+                return;
+            }
             if let Some(item) = self
                 .pending_prompts
                 .iter_mut()
@@ -266,6 +294,7 @@ impl App {
             && restore_if_unconsumed
             && item.echoed_message_id.is_none()
         {
+            self.shell_context.splice(..0, item.context);
             self.restore_prompt_to_draft(item.text, item.attachments);
         }
     }

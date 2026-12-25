@@ -42,7 +42,7 @@ ignore = "0.4"
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "net", "time", "process", "io-util", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "time", "process", "io-util", "sync", "macros", "signal"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 directories = "6"
@@ -73,7 +73,7 @@ keyring = { version = "3.6", features = ["apple-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3.6.1", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

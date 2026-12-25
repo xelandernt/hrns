@@ -55,8 +55,8 @@ pub use types::{
     Connection, CursorAnchorKind, CursorEvent, DiffOutput, Event, Events, ExecutionState,
     ExecutionStatus, ModelChange, NoticeEvent, NoticeLevel, PermissionChoice, PermissionRequest,
     PlanContent, PlanUpdateEvent, ProfileId, ProviderEdit, ProviderInfo, Services, SessionActivity,
-    SessionConnection, SessionPage, SessionTarget, SubagentEvent, SubagentPhase,
-    SubagentStreamEvent, TerminalAuthRequest, session_activity,
+    SessionConnection, SessionPage, SessionTarget, ShellExit, ShellUpdate, SubagentEvent,
+    SubagentPhase, SubagentStreamEvent, TerminalAuthRequest, session_activity,
 };
 
 use rpc::{find_workspace, needs_workspace, respond};

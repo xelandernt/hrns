@@ -18,6 +18,8 @@ pub struct Composer {
 #[derive(Clone, Default, PartialEq)]
 struct Draft {
     text: String,
+    /// The text is a shell command rather than a message.
+    shell: bool,
     pastes: Vec<Paste>,
 }
 
@@ -30,6 +32,15 @@ struct Paste {
 impl Composer {
     pub fn text(&self) -> &str {
         &self.draft.text
+    }
+
+    pub fn is_shell(&self) -> bool {
+        self.draft.shell
+    }
+
+    /// Switch the draft between a message and a shell command, keeping its text.
+    pub fn set_shell(&mut self, shell: bool) {
+        self.draft.shell = shell;
     }
 
     pub fn expanded_text(&self) -> Cow<'_, str> {
@@ -125,6 +136,7 @@ impl Composer {
     pub fn set_text(&mut self, text: &str) {
         self.draft.text.clear();
         self.draft.text.push_str(text);
+        self.draft.shell = false;
         self.draft.pastes.clear();
         self.cursor = text.len();
         self.recalled = None;

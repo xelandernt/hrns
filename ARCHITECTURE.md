@@ -139,6 +139,43 @@ connections report that workspace diff is unavailable, and the browser and
 `hrns run` do not collect diffs. The result is client-local and does not enter
 the session history or require any server or ACP extension.
 
+Shell mode runs a command the user types after `!` in the session workspace
+(`rust/src/app/shell.rs` for state, `rust/src/native/shell.rs` for processes).
+Typing or pasting `!` into an empty composer enters it; the mode is part of the
+draft, so history, queued commands and per-session drafts keep it. Like `/diff` it
+needs a local native connection. It is not available in the browser, and running
+commands on a remote server would need a server opt-in and an ACP extension.
+
+- The agent learns about a command only through ordinary `session/prompt` text blocks,
+  so any ACP agent works. When a command exits, its result is sent as a prompt and the
+  agent responds. `[tui] respond_to_shell_commands = false` holds the result for the
+  next message instead, as do a user stop, a move to the background, and a background
+  command finishing. A message already queued carries the result itself. Held results
+  stay with the session the command ran in, like its draft and queue: a fork does not get
+  them, and connections without per-session input drop them with a note on a switch. They
+  are lost when the TUI exits, and wait past slash commands, which agents recognize by how
+  the prompt starts. A closing tag inside the output is escaped, so output cannot end its
+  block and pass for the user's words.
+- A result block is recognized when the server echoes or replays it, so it renders as
+  the command rather than as a user message. The client that ran it skips the echo,
+  and shows the command again when it sends a result whose entry a replay dropped.
+- Only one command runs in the foreground, and only between turns: `!` commands and
+  messages share the FIFO queue. It must be stopped or moved to the background before
+  the session or connection changes. `Ctrl+B` moves it to the background while it runs
+  and toggles the sidebar otherwise. `/shells` lists, shows and stops background
+  commands, which outlive a session switch but not the TUI.
+- Commands run through `$SHELL -c` (PowerShell on Windows) without approval, stdin or
+  a controlling terminal, so interactive programs fail instead of drawing over the TUI.
+  Each command starts in the workspace; a `cd` does not carry over. Stopping sends
+  SIGTERM to the process group and SIGKILL after two seconds.
+  On SIGTERM and SIGHUP the TUI stops every command before it exits, because a command in
+  its own session would otherwise outlive a closed terminal. On Windows each command runs in
+  a job object, which ends the tree at once when stopped and when the TUI exits for any
+  reason. Children a finished command left behind (`server &`) are not tracked and keep
+  running.
+- The TUI keeps the last 256 KiB of output and shows the last ten lines until expanded.
+  The agent gets at most the first 10 kB and last 20 kB, with a marker in between.
+
 The shared `/fork` command (no arguments) sends native ACP `session/fork` on the
 open connection when the agent advertises `sessionCapabilities.fork`. When idle,
 it omits `cursorId` to fork the full session; when a turn is running and the
@@ -334,7 +371,8 @@ queued items survive a reconnect to the same session. The next `Ready`
 refreshes the session, workspace and agent capabilities after the client
 discards connection-scoped state, approvals and in-flight turns. The local
 queue holds both prompts (`QueuedEntry::Prompt`) and delayed slash commands
-(`QueuedEntry::Command`, including local commands, `/btw`, and nested `/queue`).
+(`QueuedEntry::Command`, including local commands, `/btw`, and nested `/queue`),
+as well as shell commands (`QueuedEntry::Shell`).
 Once the session is idle and no modal, picker, or async transition is active,
 the client drains the queue in FIFO order: non-blocking local commands run and
 draining continues, while turns, pending model/session changes, or interactive

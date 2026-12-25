@@ -270,6 +270,8 @@ fn apply_effect(
         LocalEffect::Diff { .. } => app.borrow_mut().event(Event::Warning(
             "Workspace diff is unavailable in the browser".into(),
         )),
+        // Shell mode cannot be entered in the browser.
+        LocalEffect::RunShell { .. } | LocalEffect::StopShell(_) => {}
     }
 }
 

@@ -464,6 +464,12 @@ pub enum Event {
         session: Option<String>,
         result: Result<DiffOutput, String>,
     },
+    /// Progress of a shell command the user ran in the TUI.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Shell {
+        id: u64,
+        update: ShellUpdate,
+    },
     Sessions {
         request_id: u64,
         result: Result<SessionPage, String>,
@@ -764,3 +770,20 @@ impl SessionConnection {
 
 pub type Events = mpsc::UnboundedSender<Event>;
 pub type Actions = mpsc::UnboundedReceiver<Action>;
+
+/// The latest output of a user's shell command, and how it ended once it has.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub struct ShellUpdate {
+    pub output: String,
+    /// Whether the start of the output was dropped to stay within the limit.
+    pub truncated: bool,
+    /// `None` while the command runs; an error when it could not be started or watched.
+    pub finished: Option<Result<ShellExit, String>>,
+}
+
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellExit {
+    Code(i32),
+    Signal(String),
+}

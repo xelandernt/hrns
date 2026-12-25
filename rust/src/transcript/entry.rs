@@ -414,7 +414,10 @@ impl Entry {
                     palette.muted
                 };
                 // The first row opens with the tool name; the rest is its arguments.
-                let name_end = if row == 0 {
+                let name_end = if row == 0 && text.starts_with('!') {
+                    // A command the user ran: only its marker stands out.
+                    1
+                } else if row == 0 {
                     text.find('(').unwrap_or(text.len())
                 } else {
                     0

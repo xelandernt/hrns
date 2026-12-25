@@ -15,6 +15,7 @@ mod providers;
 mod queue;
 mod render;
 mod sessions;
+mod shell;
 mod status_words;
 mod subagent_sessions;
 #[cfg(not(target_family = "wasm"))]
@@ -35,7 +36,7 @@ use crate::acp::{
     Action, AgentCommand, AuthChoice, Browse, ClientIoMode, ConnectTarget, ExecutionState,
     PermissionRequest, PlanUpdateEvent, ProfileId, SessionTarget, TerminalAuthRequest,
 };
-use crate::attachments::Attachment;
+use crate::attachments::{Attachment, ShellResult};
 use crate::composer::Composer;
 use crate::elicitation::{ElicitationReply, ElicitationState};
 #[cfg(not(target_family = "wasm"))]
@@ -86,6 +87,15 @@ pub enum LocalEffect {
         session: Option<String>,
         workspace: PathBuf,
     },
+    /// Run a user's shell command in `workspace`; progress arrives as `Event::Shell`.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    RunShell {
+        id: u64,
+        command: String,
+        workspace: PathBuf,
+    },
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    StopShell(u64),
     Reconnect,
     Switch(SessionTarget),
     /// `request` identifies the change; see `App::connection_resolved`.
@@ -164,6 +174,8 @@ pub enum Key {
     BackTab,
     ToggleTools,
     ToggleSidebar,
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    ClearLine,
     Agents,
     NewSession,
     RenameSession,
@@ -303,6 +315,7 @@ struct SessionInput {
     draft: Composer,
     queue: VecDeque<QueuedEntry>,
     attachments: Vec<Attachment>,
+    shell_context: Vec<ShellResult>,
 }
 
 pub struct PendingMcpConsent {
@@ -352,6 +365,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/copy", "Copy the latest reply"),
     ("/export", "Export the conversation as Markdown"),
     ("/diff", "Show working tree changes"),
+    ("/shells", "List background shell commands"),
     ("/connect", "Connect to an ACP endpoint"),
     ("/reconnect", "Reconnect the transport"),
     ("/queue", "Queue a follow-up message or command"),
@@ -479,6 +493,9 @@ pub struct App {
     queue: VecDeque<QueuedEntry>,
     attachments: Vec<Attachment>,
     attachment_reads: usize,
+    shell: shell::ShellState,
+    /// Shell results the agent has not seen yet; they go out with the next message.
+    shell_context: Vec<ShellResult>,
     features: AgentFeatures,
     session_inputs: HashMap<String, SessionInput>,
     session_details: HashMap<String, DetailsMode>,
@@ -598,6 +615,8 @@ impl App {
             queue: VecDeque::new(),
             attachments: Vec::new(),
             attachment_reads: 0,
+            shell: shell::ShellState::default(),
+            shell_context: Vec::new(),
             features: AgentFeatures::default(),
             session_inputs: HashMap::new(),
             session_details: HashMap::new(),

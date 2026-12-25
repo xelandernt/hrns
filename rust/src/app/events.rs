@@ -340,6 +340,7 @@ impl App {
                     }
                 }
             }
+            Event::Shell { id, update } => self.shell_update(id, update),
             Event::SessionClosed(id) => {
                 self.command_status =
                     Some(format!("Closed session {id}; the agent keeps its history"));
@@ -485,6 +486,9 @@ impl App {
                 let replaying = self.transcript.replaying();
                 if !replaying && self.turns == 0 && !self.remote_busy() {
                     self.committed_entries = self.transcript.entry_count();
+                }
+                if self.show_shell_chunk(&text, message_id.as_deref()) {
+                    return;
                 }
                 let started =
                     self.transcript
@@ -640,6 +644,7 @@ impl App {
                 self.ending_current_session = false;
                 self.approval_scope = None;
                 self.session_inputs.clear();
+                self.clear_shell_for_connection();
                 self.session_details.clear();
                 self.session_code_mode_override.clear();
                 self.auth_methods.clear();

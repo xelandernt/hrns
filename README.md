@@ -108,6 +108,7 @@ Headless runs never silently approve tool calls — pass `--allow-all`, `--deny-
 | Change approval mode or transcript detail | `/permissions ask\|reads\|all`, `/yolo`, `/details` |
 | Queue follow-ups while a turn is running | `/queue <msg>`, `Shift+Left` / `/edit-queue`, `/clear-queue` |
 | Review local working-tree changes | `/diff` |
+| Run a shell command (local connections) | `!<command>`, `Ctrl+B` to background it, `/shells` |
 | Manage local daemon and config | `hrns config show`, `hrns stop`, `hrns clean` |
 
 See the full **[TUI & Client Overview](docs/tui/index.md)**, **[Getting Started](docs/tui/getting-started.md)**, **[Configuration](docs/tui/configuration.md)**, **[MCP over ACP](docs/tui/mcp.md)**, and **[Browser & Release Artifacts](docs/tui/browser-and-releases.md)**.

@@ -12,6 +12,10 @@ use crate::transcript::Role;
 
 impl App {
     pub(super) fn submit(&mut self) {
+        if self.draft.is_shell() {
+            self.submit_shell();
+            return;
+        }
         let draft = self.draft.text().to_owned();
         if self.connection_changing() && slash_command(&draft).is_none() {
             // The prompt waits for the connection the chat is moving to.
@@ -73,6 +77,7 @@ impl App {
                     "Composer  /attach · /detach · /queue · /edit-queue · /clear-queue".to_owned(),
                     "Settings  /settings · /permissions · /code-mode · /yolo · /theme · /sidebar"
                         .to_owned(),
+                    "Shell  !<command> · /shells".to_owned(),
                     "Agent  /skills · /subagents · /subagent [name] · /agent <command>".to_owned(),
                     String::new(),
                     "Tab  Complete a command or argument".to_owned(),
@@ -81,7 +86,8 @@ impl App {
                     "Ctrl+O  Toggle all tool output".to_owned(),
                     "Wheel / Shift+↑ / Shift+↓  Scroll the transcript".to_owned(),
                     "PgUp / PgDn  Scroll the plan (or transcript when closed)".to_owned(),
-                    "Esc  Close a picker or cancel the turn".to_owned(),
+                    "Ctrl+B  Move a running shell command to the background".to_owned(),
+                    "Esc  Close a picker, stop a shell command or cancel the turn".to_owned(),
                 ];
                 if !self.commands.is_empty() {
                     commands.push(String::new());
@@ -377,8 +383,15 @@ impl App {
             }
             text if text.starts_with("/connect ") => {
                 finish_draft(self);
-                if self.turns > 0 || self.remote_busy() || self.preparing_switch || self.forking {
-                    let message = if self.forking {
+                if self.turns > 0
+                    || self.remote_busy()
+                    || self.shell.in_foreground()
+                    || self.preparing_switch
+                    || self.forking
+                {
+                    let message = if self.shell.in_foreground() {
+                        super::shell::SWITCH_BLOCKED
+                    } else if self.forking {
                         "Wait for the session fork to finish before changing the connection"
                     } else {
                         "Stop the running turn before changing the connection"
@@ -457,6 +470,10 @@ impl App {
                 finish_draft(self);
                 self.transcript
                     .push(Role::Warning, "Use /diff with no arguments".into());
+            }
+            "/shells" => {
+                finish_draft(self);
+                self.show_shells();
             }
             text if text.starts_with("/find ") => {
                 finish_draft(self);
@@ -619,6 +636,12 @@ impl App {
                 Role::Warning,
                 "Not connected · use /reconnect, /new or /load <id>".into(),
             );
+        } else if self.shell.in_foreground() {
+            // The agent sees the command's result first.
+            if let Some(prompt) = self.prepare_prompt(input) {
+                self.draft.submit();
+                self.queue.push_back(super::QueuedEntry::Prompt(prompt));
+            }
         } else if self.status != "Cancelling" {
             self.send_draft(input);
         }

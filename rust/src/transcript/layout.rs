@@ -348,6 +348,20 @@ impl Transcript {
         true
     }
 
+    /// Expand a tool entry and scroll to it. Returns `false` when it is not in the transcript.
+    pub(crate) fn reveal_tool(&mut self, id: &str) -> bool {
+        let Some(index) = self.tool_index(id) else {
+            return false;
+        };
+        self.entries[index].expanded = true;
+        self.measured = self.measured.min(index);
+        self.measure();
+        self.top = self.entry_start(index);
+        self.following = false;
+        self.selected_prompt = None;
+        true
+    }
+
     pub fn visible(
         &mut self,
         width: u16,

@@ -182,17 +182,42 @@ pending tool together. Press ++tab++ to switch panes and ++page-up++ or
 - `/agent <command>` — invoke an agent-advertised slash command whose name collides with a local TUI command
 - `/help` — show all local and agent-advertised commands
 
+### Shell mode
+
+Type `!` in an empty composer to run a shell command in the session workspace instead of
+sending a message:
+
+```text
+!cargo test
+```
+
+The command runs without an approval prompt. When it finishes, the agent receives the
+command and its output and responds, which costs the same as a normal message. To add the
+output to your next message without a response, turn off **Shell responses** in `/settings`
+or set [`respond_to_shell_commands`](configuration.md#tui) to `false`.
+
+- ++esc++ or ++ctrl+c++ stops the command. The agent sees the partial output with your next message.
+- ++ctrl+b++ moves the command to the background so you can keep chatting. `/shells` lists background commands; press ++enter++ to view output or ++x++ to stop one. Quitting hrns stops them all. A process you start with `&` is not tracked and keeps running, so use ++ctrl+b++ instead.
+- ++tab++ completes paths that contain a slash and commands you ran earlier since starting hrns.
+- ++esc++, ++backspace++ or ++ctrl+u++ on an empty prompt leaves shell mode.
+- Commands and messages entered while something is running wait in the queue.
+
+Each command starts in the workspace, so `cd` does not carry over to the next one. Commands
+get no keyboard input, so interactive programs such as `vim` do not work. Shell mode is
+unavailable on remote connections and in the browser.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | ++tab++ | Complete command, file, skill, or subagent |
 | ++ctrl+g++ | Open Agents / sessions view |
-| ++ctrl+b++ | Toggle sidebar (MCP health, session info) |
+| ++exclam++ | Enter [shell mode](#shell-mode) from an empty composer |
+| ++ctrl+b++ | Toggle sidebar (MCP health, session info), or move a running shell command to the background |
 | ++ctrl+o++ | Toggle all tool output panels |
 | ++ctrl+r++ | Reconnect after a dropped connection |
 | ++shift+left++ | Pull the last locally queued follow-up back into an empty composer |
-| ++esc++ | Close a picker/overlay, return from a subagent view, or cancel the active turn |
+| ++esc++ | Close a picker/overlay, return from a subagent view, stop a shell command, or cancel the active turn |
 | ++shift+up++ / ++shift+down++ / Wheel | Scroll the transcript |
 | ++page-up++ / ++page-down++ | Scroll the plan panel (or the transcript when closed) |
 

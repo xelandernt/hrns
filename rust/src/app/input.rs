@@ -45,6 +45,13 @@ impl App {
         if self.btw.is_some() {
             return;
         }
+        let text = match text.strip_prefix('!') {
+            Some(command) if self.accepts_shell_marker() && !self.remote => {
+                self.draft.set_shell(true);
+                command
+            }
+            _ => text,
+        };
         self.draft.paste(text);
         self.refresh_completion();
     }
@@ -395,6 +402,14 @@ impl App {
         }
 
         match key {
+            Key::Text('!') if self.accepts_shell_marker() => self.enter_shell_mode(),
+            Key::Escape | Key::Backspace | Key::ClearLine
+                if self.draft.is_shell() && self.draft.text().is_empty() =>
+            {
+                self.draft.set_shell(false);
+            }
+            Key::ClearLine => {}
+            Key::Escape if self.shell.stoppable() => self.stop_foreground_shell(),
             Key::Text(ch) => self.draft.insert(ch.encode_utf8(&mut [0; 4])),
             Key::Newline => self.draft.insert("\n"),
             Key::Backspace => self.draft.backspace(),
@@ -407,8 +422,14 @@ impl App {
             Key::Right => self.draft.right(),
             Key::Home => self.draft.home(),
             Key::End => self.draft.end(),
-            Key::HistoryUp => self.draft.recall(true),
-            Key::HistoryDown => self.draft.recall(false),
+            Key::HistoryUp | Key::HistoryDown => {
+                self.draft.recall(matches!(key, Key::HistoryUp));
+                if self.draft.is_shell() {
+                    // Suggestions would take over the arrow keys in the middle of recalling.
+                    self.completion = None;
+                    return;
+                }
+            }
             Key::ScrollUp if self.plan_panel.open => {
                 self.plan_panel.scroll_by(-3);
             }
@@ -426,6 +447,7 @@ impl App {
             }
             Key::LatestOutput => self.transcript.follow(),
             Key::ToggleTools => self.transcript.toggle_tools(),
+            Key::ToggleSidebar if self.shell.stoppable() => self.background_shell(),
             Key::ToggleSidebar => self.toggle_sidebar(),
             Key::Agents | Key::NewSession | Key::RenameSession => {}
             Key::Reconnect => self.reconnect(),

@@ -375,6 +375,14 @@ impl App {
                 left_budget,
             );
         }
+        let background = self.shell.running_in_background();
+        if background > 0 {
+            append_status_field(
+                &mut left,
+                Line::from(format!("{background} in background · /shells")),
+                left_budget,
+            );
+        }
 
         let effort = self
             .options

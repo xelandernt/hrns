@@ -431,7 +431,10 @@ impl App {
             && self.providers.is_none()
             && self.picker.is_none()
             && self.btw.is_none();
-        let border = if prompt_active {
+        let shell_mode = self.draft.is_shell();
+        let border = if prompt_active && shell_mode {
+            palette.warning
+        } else if prompt_active {
             palette.accent
         } else {
             palette.border
@@ -450,11 +453,21 @@ impl App {
             let [prompt, input] =
                 Layout::horizontal([Constraint::Length(PROMPT_MARKER_WIDTH), Constraint::Min(1)])
                     .areas(input);
-            frame.render_widget(Paragraph::new("›").fg(border).bold(), prompt);
+            frame.render_widget(
+                Paragraph::new(if shell_mode { "!" } else { "›" })
+                    .fg(border)
+                    .bold(),
+                prompt,
+            );
             let (rows, (row, column)) = self.draft.display(input.width);
             let scroll = row.saturating_sub(input.height - 1);
             let text = if self.draft.text().is_empty() {
-                Text::from("Send a message…").fg(palette.muted)
+                Text::from(if shell_mode {
+                    "Run a shell command…"
+                } else {
+                    "Send a message…"
+                })
+                .fg(palette.muted)
             } else {
                 self.composer_text(rows, &palette)
             };
@@ -477,6 +490,16 @@ impl App {
             } else {
                 "↑/↓ select · Tab/Enter insert path · Esc close"
             }
+        } else if prompt_active && self.draft.is_shell() {
+            if self.completion.is_some() {
+                "Shell mode · Tab complete · Enter run"
+            } else if self.draft.text().is_empty() {
+                "Shell mode · Esc exit"
+            } else {
+                "Shell mode · Enter run"
+            }
+        } else if self.shell.stoppable() {
+            "Esc stop · Ctrl+B background"
         } else if self.transcript.output_pending() {
             "New output ↓ · Ctrl+End"
         } else if self.status == "Disconnected" {
@@ -566,6 +589,9 @@ impl App {
 
     fn composer_text(&self, rows: Vec<Range<usize>>, palette: &Palette) -> Text<'_> {
         let draft = self.draft.text();
+        if self.draft.is_shell() {
+            return rows.into_iter().map(|row| Line::raw(&draft[row])).collect();
+        }
         let mut highlights = Vec::new();
         for span in command_spans(draft) {
             let command = &draft[span.clone()];
@@ -690,7 +716,7 @@ impl App {
 
     /// A centred, clickable label that returns the transcript to the tail, hidden while it follows.
     fn draw_follow_control(&mut self, frame: &mut Frame, area: Rect, palette: &Palette) {
-        let busy = self.turns > 0 || self.remote_busy();
+        let busy = self.turns > 0 || self.remote_busy() || self.shell.stoppable();
         let pending = self.transcript.output_pending();
         let labels: &[&str] = match (pending, busy) {
             (true, false) => &[

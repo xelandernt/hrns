@@ -127,6 +127,26 @@ impl Transcript {
     }
 
     fn tool_view(&mut self, id: String, view: ToolView, live: bool) {
+        if let Some(index) = self.upsert_tool(id, view) {
+            self.register_action(index, live);
+        }
+    }
+
+    pub(crate) fn has_tool(&self, id: &str) -> bool {
+        self.tool_index(id).is_some()
+    }
+
+    /// Show a shell command the user ran. It is laid out like a tool call but stays outside the
+    /// agent's action blocks, so no details mode hides it.
+    pub(crate) fn user_shell(&mut self, id: String, view: ToolView) {
+        if !self.has_tool(&id) {
+            self.finish_actions();
+        }
+        self.upsert_tool(id, view);
+    }
+
+    /// Update a tool entry, or add one and return its index.
+    fn upsert_tool(&mut self, id: String, view: ToolView) -> Option<usize> {
         let ToolView {
             header,
             status,
@@ -163,9 +183,8 @@ impl Transcript {
             entry.detail = Some(detail);
             entry.detail_blocks = blocks;
             self.measured = self.measured.min(index);
-            return;
+            return None;
         }
-        self.register_action(self.entries.len(), live);
         self.entries.push(Entry {
             role: Role::Tool,
             text,
@@ -193,6 +212,7 @@ impl Transcript {
             action_preview: false,
             end: 0,
         });
+        Some(self.entries.len() - 1)
     }
 
     fn entry_index(&self, role: Role, id: &str) -> Option<usize> {
