@@ -1280,6 +1280,7 @@ fn translate(key: KeyEvent) -> Option<Key> {
         KeyCode::Char('b') if key.modifiers == KeyModifiers::CONTROL => Some(Key::ToggleSidebar),
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => Some(Key::ClearLine),
         KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => Some(Key::ToggleTools),
+        KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => Some(Key::CancelSubagent),
         KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => Some(Key::Reconnect),
         KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => Some(Key::Agents),
         KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => Some(Key::NewSession),

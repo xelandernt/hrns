@@ -45,6 +45,14 @@ impl App {
         if self.btw.is_some() {
             return;
         }
+        if self.child_sessions.active_view_id().is_some() {
+            if self.can_message_subagents()
+                && let Some(child) = self.child_sessions.active_view_mut()
+            {
+                child.draft.paste(text);
+            }
+            return;
+        }
         let text = match text.strip_prefix('!') {
             Some(command) if self.accepts_shell_marker() && !self.remote => {
                 self.draft.set_shell(true);
@@ -449,7 +457,7 @@ impl App {
             Key::ToggleTools => self.transcript.toggle_tools(),
             Key::ToggleSidebar if self.shell.stoppable() => self.background_shell(),
             Key::ToggleSidebar => self.toggle_sidebar(),
-            Key::Agents | Key::NewSession | Key::RenameSession => {}
+            Key::Agents | Key::NewSession | Key::RenameSession | Key::CancelSubagent => {}
             Key::Reconnect => self.reconnect(),
             Key::Escape
                 if self.status != "Cancelling" && (self.turns > 0 || self.remote_busy()) =>

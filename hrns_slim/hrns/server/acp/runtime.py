@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from decimal import Decimal
 from typing import Generic
@@ -15,7 +15,6 @@ import anyio
 from acp import schema
 from acp.interfaces import Client
 from pydantic_ai import (
-    Agent,
     DeferredToolRequests,
     DeferredToolResults,
     RunCancelled,
@@ -49,16 +48,7 @@ from pydantic_ai_harness.sub_agents import DelegationReports
 from hrns.server.capabilities import (
     CompactionLifecycleEvent,
     PlanStore,
-    SubAgentModelContext,
     SubAgents,
-    bind_invoked_skills,
-    bind_plan_store,
-    bind_session_title,
-    bind_subagent_deferred_handler,
-    bind_subagent_event_handler,
-    bind_subagent_lifecycle,
-    bind_subagent_model_context,
-    bind_subagent_tasks,
     find_skills,
     find_subagents,
 )
@@ -67,12 +57,11 @@ from hrns.shared.config import PermissionMode
 
 from ..code_mode import (
     RUN_WORKFLOW_TOOL_NAME,
-    bind_code_mode,
     code_mode_for_run,
     code_script_tracking,
     current_code_script,
 )
-from ..models import ModelResolver, merge_settings
+from ..models import ModelResolver
 from . import updates
 from .content import PromptContentBlock, prompt_blocks_to_user_content
 from .interactions import Interactions
@@ -85,6 +74,7 @@ from .permission import (
 from .presentation import ToolCallPresenter, default_coding_presenter
 from .runtime_approvals import SessionApprovalsController
 from .runtime_background import SessionSubagentsController
+from .runtime_bindings import bind_session_run
 from .runtime_commands import SessionCommandsController
 from .runtime_config import SessionConfigController
 from .runtime_delivery import SessionDelivery
@@ -251,6 +241,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             subagent_updates={
                 child_id: list(items) for child_id, items in stored.subagent_updates.items()
             },
+            subagents=dict(stored.subagents),
             cursors=list(stored.cursors),
             model=stored.model,
             setting_selections=dict(stored.setting_selections),
@@ -280,6 +271,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             subagent_updates={
                 child_id: list(items) for child_id, items in state.subagent_updates.items()
             },
+            subagents=dict(state.subagents),
             cursors=list(state.cursors),
             model=state.model,
             setting_selections=dict(state.setting_selections),
@@ -462,7 +454,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         target = session_id or self.state.session_id
         self.delivery.enqueue((target, update))
 
-    def _client_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
+    def client_toolset(self, ctx: RunContext[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         toolsets = self.delivery.attachment_toolsets
         return CombinedToolset(list(toolsets)) if toolsets else None
 
@@ -525,6 +517,20 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             self.live_subagent_updates = {}
             self.subagents.end_turn()
 
+    @property
+    def code_mode(self) -> bool:
+        return self.state.config.code_mode_default is not None and self.state.code_mode
+
+    def new_turn_state(self, *, committed: bool = False) -> _TurnState:
+        state = self.state
+        return _TurnState(
+            session_id=state.session_id,
+            cwd=state.cwd,
+            approval_names=self.approvals.approval_tool_names(state.config),
+            known_non_approval_names=self.approvals.known_non_approval_names(state.config),
+            committed=committed,
+        )
+
     async def _run_turn(
         self,
         state: SessionState[AgentDepsT],
@@ -534,20 +540,16 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         message_id: str | None = None,
     ) -> schema.PromptResponse:
         config = state.config
-        code_mode = config.code_mode_default is not None and state.code_mode
-        turn = _TurnState(
-            session_id=state.session_id,
-            cwd=state.cwd,
-            approval_names=self.approvals.approval_tool_names(config),
-            known_non_approval_names=self.approvals.known_non_approval_names(config),
-        )
+        turn = self.new_turn_state()
         self.live_updates = turn.updates
         self.live_subagent_updates = turn.subagent_updates
         self.live_cursors = turn.cursors
         subagent_registry, usage_limits = await self.subagents.begin_turn(
             turn, prompted=bool(prompt)
         )
-        show_subagents = self.subagents.client_shows_subagents()
+        if not prompt and not self.subagents.has_undelivered():
+            # A message continued the subagent whose result this turn was started for.
+            return schema.PromptResponse(stop_reason="end_turn")
 
         history = state.history
         usage = RunUsage()
@@ -570,6 +572,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             # cancellation before the next request leaves them available to resume.
             if not isinstance(node, ModelRequestNode):
                 return node
+            if not self.subagents.has_undelivered():
+                self.subagents.results_taken.set()
             # If the preceding tool-execution step finished cleanly, announce a forkable
             # cursor right after its last completed tool call so clients (and /btw) can
             # target the exact completed step boundary. ``node.request`` holds the
@@ -646,22 +650,6 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     ModelRequest(parts=[UserPromptPart(run_input)]),
                 ]
 
-            async def handle_subagent_stream(
-                call_id_path: tuple[str, ...],
-                _agent_path: tuple[str, ...],
-                _child_ctx: RunContext[object],
-                events: AsyncIterable[AgentStreamEvent],
-            ) -> None:
-                await subagent_registry.stream_events(call_id_path, events)
-
-            async def handle_subagent_deferred(
-                call_id_path: tuple[str, ...],
-                _agent_path: tuple[str, ...],
-                requests: DeferredToolRequests,
-            ) -> DeferredToolResults:
-                child = subagent_registry.by_tool_call(call_id_path[0]) if call_id_path else None
-                return await self.approvals.resolve_subagent_deferred(turn, state, child, requests)
-
             async def handle_code_approval(
                 _ctx: RunContext[AgentDepsT], /, *, requests: DeferredToolRequests
             ) -> DeferredToolResults | None:
@@ -675,43 +663,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 native_run_id = uuid4().hex
                 await self.config.ensure_model_ready(state.model)
                 resolved_model = self.config.resolve_run_model(state)
-                raw_agent_settings = (
-                    self._agent.model_settings if isinstance(self._agent, Agent) else None
-                )
-                agent_base_settings = (
-                    raw_agent_settings if not callable(raw_agent_settings) else None
-                )
-                resolved_base_settings = (
-                    resolved_model.settings if resolved_model is not None else None
-                )
-                resolver = self.config.resolver
-                subagent_models = (
-                    SubAgentModelContext(
-                        resolver=resolver,
-                        current_model_id=state.model,
-                        current_setting_selections=state.setting_selections,
-                        base_model_settings=agent_base_settings,
-                        resolved_model_settings=lambda: merge_settings(
-                            agent_base_settings,
-                            merge_settings(
-                                resolved_base_settings,
-                                self.config.resolver_settings(state),
-                            ),
-                        ),
-                    )
-                    if resolver is not None
-                    else None
-                )
                 with (
-                    bind_plan_store(state.plan),
-                    bind_session_title(self.rename),
-                    bind_invoked_skills(state.invoked_skills),
-                    bind_subagent_event_handler(handle_subagent_stream),
-                    bind_subagent_deferred_handler(handle_subagent_deferred),
-                    bind_subagent_lifecycle(subagent_registry),
-                    bind_subagent_tasks(self.subagents.tasks if show_subagents else None),
-                    bind_subagent_model_context(subagent_models),
-                    bind_code_mode(code_mode),
+                    bind_session_run(self, turn, subagent_registry, resolved_model),
                     capture_run_messages() as captured,
                 ):
                     self._live_history = captured
@@ -725,7 +678,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                         deps=config.deps,
                         capabilities=[
                             *(config.capabilities or ()),
-                            code_mode_for_run if code_mode else code_script_tracking,
+                            code_mode_for_run if self.code_mode else code_script_tracking,
                             code_approval,
                             steering,
                             DelegationReports(
@@ -736,7 +689,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                         ],
                         toolsets=[
                             *(config.toolsets or ()),
-                            DynamicToolset(self._client_toolset, per_run_step=True),
+                            DynamicToolset(self.client_toolset, per_run_step=True),
                         ],
                         workspace=config.workspace,
                         model=resolved_model.model if resolved_model is not None else None,
@@ -746,6 +699,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     ) as stream:
 
                         async def emit(event: AgentStreamEvent) -> None:
+                            # The first event comes once the request has the waiting results.
+                            self.subagents.results_taken.set()
                             if isinstance(event, CompactionLifecycleEvent):
                                 return
                             if (

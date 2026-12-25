@@ -56,6 +56,9 @@ When a [`ModelResolver`](models-and-providers.md) is registered:
   (unless overridden). `/btw` runs a one-shot, tool-free answer against the session's history
   (including completed in-flight steps when invoked via `session/fork`) without recording the
   question or reply in persisted history.
+- Sessions that can delegate also advertise `/tell <subagent> <message>`, which
+  [messages a background subagent](subagents.md#messages-to-subagents). It is accepted during a
+  running turn and does not wait for it.
 - Capabilities implementing [`SupportsSlashCommands`][hrns.server.capabilities.commands.SupportsSlashCommands]
   (or using [`SlashCommands`](capabilities.md#slashcommands) and [`Compaction`](capabilities.md#compaction))
   automatically advertise their commands via `available_commands_update`.

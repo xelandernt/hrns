@@ -179,7 +179,7 @@ When a tool inside `run_code` needs approval, the TUI shows the script and the
 pending tool together. Press ++tab++ to switch panes and ++page-up++ or
 ++page-down++ to scroll. The approval choices stay below the previews.
 - `/skills`, `/subagents`, `/subagents roles`, `/subagent [name]` — browse skills and drill into child subagent transcripts
-  (subagents run in the background by default: the status bar counts them, and ++x++ in a subagent's view cancels it)
+  (subagents run in the background by default: the status bar counts them, type in a subagent's view to message it, and press ++ctrl+x++ there to cancel it)
 - `/agent <command>` — invoke an agent-advertised slash command whose name collides with a local TUI command
 - `/help` — show all local and agent-advertised commands
 

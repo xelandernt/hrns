@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema::{
-    AuthMethodId, AuthenticateRequest, CancelNotification, CloseSessionRequest, CursorId,
-    ForkSessionRequest, ListProvidersRequest, ListSessionsRequest, SessionConfigId,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionId,
+    AuthMethodId, AuthenticateRequest, CancelNotification, CloseSessionRequest, ContentBlock,
+    CursorId, ForkSessionRequest, ListProvidersRequest, ListSessionsRequest, PromptRequest,
+    SessionConfigId, SessionConfigOptionCategory, SessionConfigOptionValue, SessionId,
     SetSessionConfigOptionRequest, SetSessionTitleRequest,
 };
 use futures::FutureExt;
@@ -64,6 +64,24 @@ impl SessionRunner<'_> {
                 self.session
                     .connection()
                     .send_notification(CancelNotification::new(SessionId::new(child_session_id)))?;
+            }
+            Action::TellSubagent { session_id, text } => {
+                let told_tx = self.told_tx.clone();
+                let prompt = ContentBlock::from(format!("/tell {session_id} {text}"));
+                self.session
+                    .connection()
+                    .send_request(PromptRequest::new(
+                        self.session.session_id().clone(),
+                        vec![prompt],
+                    ))
+                    .on_receiving_result(async move |result| {
+                        let _ = told_tx.unbounded_send(Event::SubagentTold {
+                            session_id,
+                            text,
+                            result: result.map(drop).map_err(|error| request_error(&error)),
+                        });
+                        Ok(())
+                    })?;
             }
             Action::SetOption {
                 id,

@@ -118,6 +118,11 @@ pub enum Action {
     },
     Cancel,
     CancelSubagent(String),
+    /// Send the user's words to a subagent. The main session takes them as a `/tell` prompt.
+    TellSubagent {
+        session_id: String,
+        text: String,
+    },
     SetOption {
         id: SessionConfigId,
         value: SessionConfigOptionValue,
@@ -524,6 +529,12 @@ pub enum Event {
         display: ToolDisplay,
     },
     SubagentUpdated(SubagentEvent),
+    /// The agent answered an `Action::TellSubagent`, after any update that it caused.
+    SubagentTold {
+        session_id: String,
+        text: String,
+        result: Result<(), String>,
+    },
     SubagentStream {
         session_id: String,
         event: SubagentStreamEvent,

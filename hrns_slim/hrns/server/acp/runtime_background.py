@@ -14,19 +14,30 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Generic
 
 from acp import schema
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    EnqueuedMessagesEvent,
+    ModelMessage,
+    ModelRequest,
+    UserPromptPart,
+)
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks, TaskOutputPart
+from pydantic_ai_harness.sub_agents import (
+    DelegationTask,
+    DelegationTaskEvent,
+    DelegationTasks,
+    TaskOutputPart,
+)
 
 from hrns.server.capabilities import report_background_delegation
 
 from ..usage_budget import SharedUsageLimits
 from . import updates
-from .runtime_subagents import SubagentSessionRegistry
+from .runtime_messages import SubagentMessages
+from .runtime_subagents import ActiveSubagentSession, ChildMessage, SubagentSessionRegistry
 from .runtime_types import _last_response, _TurnState
-from .session import SessionState
+from .session import SessionState, StoredSubagent
 
 if TYPE_CHECKING:
     from .runtime import SessionRuntime
@@ -53,9 +64,11 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
         self._usage_limits = usage_limits
         #: What the last prompt may use, including the turns that its background results start.
         self._budget = SharedUsageLimits.for_prompt(usage_limits)
-        self.tasks = DelegationTasks(observer=report_background_delegation)
+        self.tasks = DelegationTasks(observer=self._observe)
+        self.messages = SubagentMessages(runtime, self)
         self._scope = AsyncExitStack[bool | None]()
         self._open = False
+        self._closed = False
         self._turn: _TurnState | None = None
         #: One per turn that still has children: the running turn's, and those of earlier turns
         #: whose background subagents have not finished.
@@ -67,8 +80,109 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
         self._announced: set[str] = set()
         self._tasks_before_turn: set[str] = set()
         self._unread_before_turn: set[str] = set()
+        #: Unset while a turn begins that has not yet taken the waiting results.
+        self.results_taken = asyncio.Event()
+        self.results_taken.set()
         self._housekeeping: set[asyncio.Task[None]] = set()
         self.on_result: Callable[[], None] = lambda: None
+        #: Runs work for the user outside the context of the subagent that caused it.
+        self.run_detached: Callable[[Coroutine[object, object, None]], None] = self._keep_house
+
+    async def open(self) -> None:
+        """Take ownership of background subagents, including the finished ones of a stored session."""
+        if self._closed:
+            raise RuntimeError("session is closed")
+        if not self._open:
+            self._open = True
+            await self.messages.restore_tasks(self._runtime.state)
+            await self._scope.enter_async_context(self.tasks.opened())
+
+    async def _observe(self, event: DelegationTaskEvent) -> None:
+        task = event.task
+        if isinstance(event.event, EnqueuedMessagesEvent):
+            self.messages.read(task, event.event)
+        if event.event is not None:
+            return
+        if task.status == "running":
+            self.messages.started(task)
+            await report_background_delegation(event)
+            return
+        child = next(
+            (
+                child
+                for registry in self._registries
+                if (child := registry.background_child(task.id)) is not None
+            ),
+            None,
+        )
+        continues = self.messages.finished(task, child) and self._open
+        # The main agent gets one result, once the subagent has read everything.
+        task.delivered = task.delivered or continues
+        await report_background_delegation(event)
+        if continues and child is not None:
+            self.run_detached(self.messages.continue_unread(task, child.session_id))
+        else:
+            self.messages.annotate(task)
+
+    def running_children(self) -> list[ActiveSubagentSession]:
+        return [child for registry in self._registries for child in registry.active_sessions()]
+
+    def adopt(
+        self,
+        child_session_id: str,
+        stored: StoredSubagent,
+        messages: Sequence[ChildMessage],
+        *,
+        in_turn: bool,
+    ) -> tuple[_TurnState, SubagentSessionRegistry]:
+        """Prepare the child session of a finished subagent to run again.
+
+        Its updates belong to the running turn if that turn continues it (``in_turn``) or has
+        recorded updates of it already. Otherwise they are added to the committed transcript.
+        """
+        previous = self.registry(child_session_id)
+        if previous is not None:
+            in_turn = in_turn or previous.is_for(self._turn)
+            previous.release(child_session_id)
+        if in_turn and self._turn is not None:
+            turn = self._turn
+            registry = next(item for item in self._registries if item.is_for(turn))
+        else:
+            turn = self._runtime.new_turn_state(committed=True)
+            registry = self._new_registry(turn)
+        state = self._runtime.state
+        registry.adopt(
+            ActiveSubagentSession(
+                session_id=child_session_id,
+                parent_session_id=state.session_id,
+                parent_tool_call_id=stored.tool_call_id,
+                agent_name=stored.title,
+                title=stored.title,
+                description=stored.description,
+                cwd=state.cwd,
+                model_id=stored.model_id,
+                effort=stored.effort,
+                task_id=stored.task_id,
+                continues_with=tuple(messages),
+            )
+        )
+        return turn, registry
+
+    def expect_result(self, task: DelegationTask) -> None:
+        """Let the next result of a subagent that continues start a turn."""
+        self._announced.discard(task.id)
+
+    def report(self, task: DelegationTask) -> None:
+        """Give the main agent a result that was held back."""
+        task.delivered = False
+        self.on_result()
+
+    def renew_budget(self) -> None:
+        """Start the usage limits over, as for any message from the user."""
+        self._budget = SharedUsageLimits.for_prompt(self._usage_limits)
+
+    def run_limits(self) -> SharedUsageLimits:
+        return self._budget.for_new_run()
 
     def registry(self, child_session_id: str) -> SubagentSessionRegistry | None:
         """Return the registry that holds ``child_session_id``, if it is still live."""
@@ -140,18 +254,20 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
 
         A turn that a background result started shares the limits of the last prompt.
         """
-        state = self._runtime.state
-        if not self._open:
-            await self._scope.enter_async_context(self.tasks.opened())
-            self._open = True
+        await self.open()
         if prompted:
-            self._budget = SharedUsageLimits.for_prompt(self._usage_limits)
+            self.renew_budget()
+        self.results_taken.clear()
         self._turn = turn
         self._announced.update(task.id for task in self._undelivered())
         self._tasks_before_turn = set(self.tasks.records)
         self._unread_before_turn = {
             task.id for task in self.tasks.records.values() if not task.delivered
         }
+        return self._new_registry(turn), self.run_limits()
+
+    def _new_registry(self, turn: _TurnState) -> SubagentSessionRegistry:
+        state = self._runtime.state
         registry = SubagentSessionRegistry(
             turn=turn,
             parent_session_id=state.session_id,
@@ -165,10 +281,14 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
             on_background_finished=self._finished,
         )
         self._registries.append(registry)
-        return registry, self._budget.for_new_run()
+        return registry
+
+    def has_undelivered(self) -> bool:
+        return bool(self._undelivered())
 
     def end_turn(self) -> None:
         self._turn = None
+        self.results_taken.set()
         self._forget_settled_registries()
         self._keep_house(self._announce_held_results())
 
@@ -187,6 +307,13 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
             if task.id not in self._tasks_before_turn:
                 await self.tasks.cancel(task.id)
                 task.delivered = True
+                self.messages.forget(task)
+        # Earlier subagents that a message continued in this turn can continue again.
+        for registry in self._registries:
+            if registry.is_for(self._turn):
+                for task_id in registry.background_task_ids():
+                    await self.tasks.cancel(task_id, user=False)
+                    self.tasks.records[task_id].delivered = True
         self._deliver_again(self._unread_before_turn)
 
     def _deliver_again(self, task_ids: Iterable[str]) -> None:
@@ -233,6 +360,7 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
 
     async def close(self) -> None:
         """Stop background subagents and keep the results the agent has not read yet."""
+        self._closed = True
         if not self._open:
             return
         self._open = False
@@ -241,6 +369,7 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
         except Exception:
             _logger.exception("failed to stop the background subagents of a session")
         await asyncio.gather(*self._housekeeping, return_exceptions=True)
+        self.messages.give_back()
         undelivered = self._undelivered()
         if undelivered:
             state = self._runtime.state
@@ -257,11 +386,14 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
         They belonged to a process that ended, or to the session this one was forked from.
         """
         running: dict[str, str] = {}
+        titles: dict[str, str] = {}
         for update in state.transcript:
             if not isinstance(update, schema.SessionUpdateSubagentUpdate):
                 continue
+            if update.title:
+                titles[update.session_id] = update.title
             if isinstance(update.state, (schema.StateUpdate1, schema.StateUpdate3)):
-                running.setdefault(update.session_id, update.title or "subagent")
+                running[update.session_id] = titles.get(update.session_id, "subagent")
             elif update.state is not None:
                 running.pop(update.session_id, None)
         if not running:

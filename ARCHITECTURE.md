@@ -579,7 +579,7 @@ untyped message type because the stable schema does not expose them.
 
 The built-in server supplies session titles through `session_info_update`, accepts
 client-set titles through `session/set_title` (`sessionCapabilities.title: {}`), and
-advertises built-in (`/btw`) and capability-declared slash commands through
+advertises built-in (`/btw`, `/tell`) and capability-declared slash commands through
 `available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
@@ -1829,6 +1829,26 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   - Closing a session stops its background children and stores their undelivered results in
     the history. The TUI therefore refuses `/close` while subagents run. Children that a restored or forked transcript still shows as running are
     marked as cancelled, and the agent is told that they will not report.
+- The user and the main agent can both message a background child. The Subagent Sessions RFD has
+  clients reach a child only through its parent, so this needs no ACP extension either:
+  - The user's way is the advertised command `/tell <subagent> <message>`, a prompt to the
+    parent session that any client can send. `AcpHost` handles it outside the prompt queue, so
+    it works during a turn, and it makes no request to the main model. The main agent's way is
+    the `message_subagent` tool. `SubagentMessages` (`runtime_messages.py`) serves both.
+  - A running child reads the message before its next model request (Harness
+    `DelegationTasks.steer`). A finished child continues with its history as a new background
+    run in the same ACP child session, and its new result is reported like the first one.
+    Continuing for the user needs an agent run to delegate from, so `_ContinueInstead`
+    starts the child in place of that run's only model request.
+  - The child's transcript shows the message as a `session_message`. The user's messages have
+    no `senderSessionId`, and the child gets them as a user prompt instead of an agent's
+    message. The report to the main agent quotes what the user told the child.
+  - `StoredSession.subagents` keeps the compressed histories of the 20 background children that
+    finished last, so they continue after a restart. A shutdown stores running children too, but
+    a crash loses what they did since they were started or last continued. Forks do not get
+    them, because a child session belongs to one parent.
+  - Children that the parent waits for, and children the user cancelled, take no messages. The
+    user gets a notice instead.
 - Dynamic model and reasoning effort routing binds the session's `ModelResolver` and
   current selection via `bind_subagent_model_context`. `_DelegationController` exposes
   read-only `list_models`, extends `delegate_task` with optional `model` and `effort`,
@@ -1861,8 +1881,10 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   renders each child inline as an expandable card on its parent `delegate_task` tool call
   (with live state, structured steps, latest diff, and click-to-drill-in when expanded),
   provides a dedicated full-screen child transcript view (`/subagent [name]` or
-  `/subagents`, with `Esc` back to parent, `Tab` to cycle children, and `x` to cancel),
-  and labels child approval/question overlays with `[<child title>]`. The child transcript
+  `/subagents`, with `Esc` back to parent, `Tab` to cycle children, and `Ctrl+X` to cancel),
+  and labels child approval/question overlays with `[<child title>]`. The view has a message
+  input when the agent advertises `/tell`. Each child keeps its own draft, and a message whose
+  `session_message` has not arrived when the prompt ends goes back into it. The child transcript
   hides the completion `session_message` when it repeats the answer the child just
   streamed, since the server sends both; a reply that was never streamed, such as
   structured output, is shown. The wire format is unchanged. The status bar counts running

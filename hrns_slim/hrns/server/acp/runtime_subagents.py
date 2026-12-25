@@ -8,7 +8,8 @@ activity inline or in a dedicated child view and cancel individual subagents via
 ``session/cancel``.
 
 A background child outlives the turn that started it. Its turn's registry stays with it and
-keeps sending its updates, which ACP allows while no prompt is pending.
+keeps sending its updates, which ACP allows while no prompt is pending. A message can continue a
+finished background child, in the registry of whichever turn or command sent the message.
 """
 
 from __future__ import annotations
@@ -49,6 +50,15 @@ from .runtime_types import (
 from .serialize import bounded_jsonable, bounded_shell_output, chunk_text
 from .session import SessionUpdate
 
+
+@dataclass(frozen=True)
+class ChildMessage:
+    """A message to a child that its transcript shows."""
+
+    text: str
+    from_user: bool
+
+
 SendScopedUpdate = Callable[[_TurnState, str, SessionUpdate], Awaitable[None]]
 SendParentUpdate = Callable[[_TurnState, SessionUpdate], Awaitable[None]]
 ToolFieldsBuilder = Callable[[ToolCallPart, str], _ToolCallFields]
@@ -67,7 +77,8 @@ class ActiveSubagentSession:
     cwd: str
     model_id: str | None
     effort: str | None
-    cancel_task: asyncio.Task[object]
+    #: What runs a child that the parent's turn waits for.
+    cancel_task: asyncio.Task[object] | None = None
     started: set[str] = field(default_factory=set[str])
     denied: set[str] = field(default_factory=set[str])
     resulted: set[str] = field(default_factory=set[str])
@@ -79,6 +90,8 @@ class ActiveSubagentSession:
     finished: bool = False
     #: The background task running this child, which the parent's turn does not wait for.
     task_id: str | None = None
+    #: What a child that ran before continues with.
+    continues_with: tuple[ChildMessage, ...] = ()
 
 
 class SubagentSessionRegistry:
@@ -116,6 +129,22 @@ class SubagentSessionRegistry:
     def by_session_id(self, session_id: str) -> ActiveSubagentSession | None:
         return self._by_session_id.get(session_id)
 
+    def background_child(self, task_id: str) -> ActiveSubagentSession | None:
+        return next(
+            (child for child in self._by_session_id.values() if child.task_id == task_id), None
+        )
+
+    def adopt(self, child: ActiveSubagentSession) -> None:
+        """Let ``child``, which ran before, continue in this registry."""
+        self._by_tool_call[child.parent_tool_call_id] = child
+        self._by_session_id[child.session_id] = child
+
+    def release(self, child_session_id: str) -> None:
+        """Forget a finished child that continues in another registry."""
+        child = self._by_session_id.pop(child_session_id, None)
+        if child is not None:
+            self._by_tool_call.pop(child.parent_tool_call_id, None)
+
     def active_sessions(self) -> tuple[ActiveSubagentSession, ...]:
         return tuple(session for session in self._by_session_id.values() if not session.finished)
 
@@ -138,6 +167,11 @@ class SubagentSessionRegistry:
         cancel_task: asyncio.Task[object],
     ) -> None:
         tool_call_id = call.tool_call_id
+        known = self._by_tool_call.get(tool_call_id)
+        if known is not None:
+            known.cancel_task = cancel_task
+            await self._continue(known)
+            return
         script = current_code_script()
         if script is not None and tool_call_id not in self._turn.started:
             fields = self._build_tool_fields(call, self._cwd)
@@ -208,15 +242,42 @@ class SubagentSessionRegistry:
             ),
         )
         if task:
-            child_msg_id = f"msg-in-{uuid4().hex[:10]}"
+            await self.show_message(child, ChildMessage(task, from_user=False))
+
+    async def _continue(self, child: ActiveSubagentSession) -> None:
+        await self._send_parent(
+            self._turn,
+            updates.update_subagent(
+                child.session_id,
+                capabilities=schema.SubagentSessionCapabilities(
+                    cancel=schema.SessionCancelCapabilities()
+                ),
+                state=updates.subagent_state_running(),
+            ),
+        )
+        for message in child.continues_with:
+            await self.show_message(child, message)
+
+    async def show_message(self, child: ActiveSubagentSession, message: ChildMessage) -> None:
+        """Add a message to ``child``'s transcript. ACP leaves the sender out unless it is a session."""
+        message_id = f"msg-in-{uuid4().hex[:10]}"
+        chunks = chunk_text(message.text)
+        await self._send_child(
+            self._turn,
+            child.session_id,
+            updates.update_session_message(
+                message_id,
+                sender_session_id=None if message.from_user else self._parent_session_id,
+                recipient_session_id=child.session_id,
+                content=[updates.text_block(next(chunks))],
+            ),
+        )
+        for chunk in chunks:
             await self._send_child(
                 self._turn,
-                child_session_id,
-                updates.update_session_message(
-                    child_msg_id,
-                    sender_session_id=self._parent_session_id,
-                    recipient_session_id=child_session_id,
-                    content=[updates.text_block(task)],
+                child.session_id,
+                schema.SessionUpdateSessionMessageChunk(
+                    message_id=message_id, content=updates.text_block(chunk)
                 ),
             )
 
@@ -326,14 +387,14 @@ class SubagentSessionRegistry:
             return False
         if child.task_id is not None:
             self._cancel_background(child.task_id)
-        elif not child.cancel_task.done():
+        elif child.cancel_task is not None:
             child.cancel_task.cancel()
         return True
 
     def cancel_all(self) -> None:
         """Cancel the children the parent turn waits for (used when it is cancelled)."""
         for child in self._foreground_sessions():
-            if not child.cancel_task.done():
+            if child.cancel_task is not None:
                 child.cancel_task.cancel()
 
     async def cancel_and_drain(self) -> None:
@@ -341,7 +402,7 @@ class SubagentSessionRegistry:
         tasks = [
             child.cancel_task
             for child in self._foreground_sessions()
-            if not child.cancel_task.done()
+            if child.cancel_task is not None and not child.cancel_task.done()
         ]
         for task in tasks:
             task.cancel()

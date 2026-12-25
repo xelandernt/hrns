@@ -66,6 +66,22 @@ class StoredCursor:
 
 
 @dataclass(frozen=True, kw_only=True)
+class StoredSubagent:
+    """A finished background subagent that a message can continue."""
+
+    task_id: str
+    agent_name: str
+    title: str
+    description: str | None
+    #: The ``delegate_task`` call that first started it.
+    tool_call_id: str
+    model_id: str | None
+    effort: str | None
+    #: Its message history as compressed JSON. Sessions are saved as a whole and rarely need it.
+    history: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class AcpSession:
     """Connection-owned resources for one ACP attachment."""
 
@@ -134,6 +150,8 @@ class SessionState(Generic[AgentDepsT]):
     subagent_updates: dict[str, list[SessionUpdate]] = field(
         default_factory=dict[str, list[SessionUpdate]]
     )
+    # Finished background subagents that can continue, keyed by child session id.
+    subagents: dict[str, StoredSubagent] = field(default_factory=dict[str, StoredSubagent])
     cursors: list[StoredCursor] = field(default_factory=list[StoredCursor])
     # The model the client selected via the ``model`` config option, or ``None`` to use the
     # agent's own model. Applied as a per-run override so the shared agent is never mutated.

@@ -369,6 +369,9 @@ struct SessionRunner<'a> {
     tools: HashMap<String, ToolState>,
     prompt_result_tx: mpsc::UnboundedSender<PromptResult>,
     prompt_result_rx: mpsc::UnboundedReceiver<PromptResult>,
+    /// Answers to messages for subagents.
+    told_tx: mpsc::UnboundedSender<Event>,
+    told_rx: mpsc::UnboundedReceiver<Event>,
     non_child_sessions: NonChildSessions,
     child_tools: HashMap<String, HashMap<String, ToolState>>,
     child_rx: mpsc::UnboundedReceiver<(String, agent_client_protocol::v1::Dispatch)>,
@@ -719,6 +722,7 @@ async fn run_connection(
     );
 
     let (prompt_result_tx, prompt_result_rx) = mpsc::unbounded();
+    let (told_tx, told_rx) = mpsc::unbounded();
     let mut runner = SessionRunner {
         session: SessionHandle::Active(session),
         cwd,
@@ -743,6 +747,8 @@ async fn run_connection(
         tools: HashMap::new(),
         prompt_result_tx,
         prompt_result_rx,
+        told_tx,
+        told_rx,
         non_child_sessions,
         child_tools: HashMap::new(),
         child_rx,
@@ -1156,6 +1162,12 @@ impl SessionRunner<'_> {
                 child = self.child_rx.next().fuse() => {
                     if let Some((child_session_id, dispatch)) = child {
                         self.handle_child_dispatch(child_session_id, dispatch.into_raw()).await?;
+                    }
+                }
+                // After the child's updates, which show whether the message arrived.
+                told = self.told_rx.next().fuse() => {
+                    if let Some(event) = told {
+                        self.send_event(event);
                     }
                 }
                 _ = connection.incoming_closed().fuse() => {

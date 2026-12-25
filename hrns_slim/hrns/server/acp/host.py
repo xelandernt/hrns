@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from inspect import isawaitable
@@ -114,8 +114,11 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         #: Where turns run. A background result arrives in the context of the subagent, which a
         #: turn of the main agent must not inherit.
         self._context = copy_context()
+        #: Work beside the turns, such as messages to subagents.
+        self._detached: set[asyncio.Task[None]] = set()
         runtime.on_state = self._publish
         runtime.subagents.on_result = self._wake
+        runtime.subagents.run_detached = self._run_detached
         runtime.take_steering = self._take_steering
 
     def status(self) -> dict[str, object]:
@@ -275,6 +278,13 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             (schema.TextContentBlock(text=prompt),) if isinstance(prompt, str) else tuple(prompt)
         )
         handle = self._new_handle(blocks, principal)
+        tell = self._runtime.commands.match_tell(blocks)
+        if tell is not None:
+            # A subagent gets its message at once, whatever the main agent is doing.
+            self._principal = principal
+            self._context = copy_context()
+            self._run_detached(self._tell(handle, tell))
+            return handle
         if (
             steer
             and self._active is not None
@@ -287,6 +297,29 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._context = copy_context()
         self._start_worker()
         return handle
+
+    async def _tell(self, handle: TurnHandle[OutputDataT], arguments: str) -> None:
+        try:
+            response = await self._runtime.commands.tell_subagent(arguments)
+        except asyncio.CancelledError:
+            handle._future.set_result(TurnResult("cancelled"))
+            raise
+        except Exception as exc:
+            handle._future.set_exception(exc)
+        else:
+            handle._future.set_result(TurnResult(response.stop_reason))
+
+    def _run_detached(self, work: Coroutine[object, object, None]) -> None:
+        """Run ``work`` for the last prompt's sender, outside the context of any turn."""
+        principal = self._principal
+
+        async def run() -> None:
+            with bind_workflow_principal(principal):
+                await work
+
+        task = asyncio.create_task(run(), context=self._context.copy())
+        self._detached.add(task)
+        task.add_done_callback(self._detached.discard)
 
     @staticmethod
     def _new_handle(
@@ -405,6 +438,12 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         await self.clear_queue()
         if self._worker is not None:
             await asyncio.shield(self._worker)
+        if self._detached:
+            # A task that has not started yet would not answer the prompt it belongs to.
+            await asyncio.sleep(0)
+            for task in self._detached:
+                task.cancel()
+            await asyncio.gather(*self._detached, return_exceptions=True)
         await self._runtime.subagents.close()
         await self._runtime.flush_persistence()
         await self._runtime.close_delivery()
@@ -651,7 +690,9 @@ class RegisteredAgent(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             await self.store.create(new_id, cwd=cwd, principal=principal)
             try:
                 runtime, config = await self._make_runtime(new_id, cwd)
-                await runtime.restore(new_id, replace(snapshot, cwd=cwd), config, persist=True)
+                # A child session belongs to one session, so subagents continue only in the original.
+                snapshot = replace(snapshot, cwd=cwd, subagents={})
+                await runtime.restore(new_id, snapshot, config, persist=True)
             except BaseException:
                 await self._discard_failed_session(new_id, principal)
                 raise

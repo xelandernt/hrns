@@ -472,6 +472,11 @@ impl App {
                 }
             }
             Event::SubagentUpdated(event) => self.handle_subagent_updated(event),
+            Event::SubagentTold {
+                session_id,
+                text,
+                result,
+            } => self.handle_subagent_told(&session_id, text, result),
             Event::SubagentStream { session_id, event } => {
                 if !self.transcript.replaying() || !matches!(event, SubagentStreamEvent::Notice(_))
                 {
@@ -504,6 +509,7 @@ impl App {
             Event::CommandStatus(text) => self.command_status = Some(text),
             Event::Notice(notice) => {
                 if !self.transcript.replaying() {
+                    self.child_sessions.show_notice_to_senders(&notice);
                     self.transcript.push_notice(notice);
                 }
             }

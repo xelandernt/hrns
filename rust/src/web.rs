@@ -729,6 +729,7 @@ fn translate(event: &KeyboardEvent) -> Option<Key> {
             "r" => Some(Key::Reconnect),
             "o" => Some(Key::ToggleTools),
             "b" => Some(Key::ToggleSidebar),
+            "x" => Some(Key::CancelSubagent),
             "g" => Some(Key::Agents),
             "n" => Some(Key::NewSession),
             "End" => Some(Key::LatestOutput),

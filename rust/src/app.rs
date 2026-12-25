@@ -174,6 +174,7 @@ pub enum Key {
     BackTab,
     ToggleTools,
     ToggleSidebar,
+    CancelSubagent,
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     ClearLine,
     Agents,

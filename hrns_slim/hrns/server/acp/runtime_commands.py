@@ -48,6 +48,7 @@ from hrns.server.capabilities.commands import run_command_handler
 from ..models import merge_settings
 from . import updates
 from .content import PromptContentBlock
+from .runtime_messages import SubagentMessageError
 from .runtime_types import (
     _accumulate_captured_usage,
     _finish_reason_to_stop_reason,
@@ -70,18 +71,30 @@ _BTW_PROMPT_PREFIX = (
 )
 
 
+#: The built-in command that messages a subagent.
+TELL_COMMAND = "tell"
+
+
 class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
-    """Matches and executes built-in (``/btw``) and capability slash commands."""
+    """Matches and executes built-in (``/btw``, ``/tell``) and capability slash commands."""
 
     def __init__(self, runtime: SessionRuntime[AgentDepsT, OutputDataT]) -> None:
         self._runtime = runtime
 
     def _builtin_slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
+        btw = SlashCommand[AgentDepsT](
+            name="btw",
+            description="Ask a quick, tool-free side question using session context",
+            input_hint="question",
+        )
+        if self._runtime.active_subagents_capability() is None:
+            return (btw,)
         return (
+            btw,
             SlashCommand[AgentDepsT](
-                name="btw",
-                description="Ask a quick, tool-free side question using session context",
-                input_hint="question",
+                name=TELL_COMMAND,
+                description="Send a message to a background subagent, running or finished",
+                input_hint="subagent message",
             ),
         )
 
@@ -151,7 +164,27 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
         handled = self.match_handled_command(prompt)
         if handled is not None:
             return handled[0].requires_model
-        return True
+        # A running subagent reads a message on its own model.
+        return self.match_tell(prompt) is None
+
+    def match_tell(self, prompt: Sequence[PromptContentBlock]) -> str | None:
+        """Return the arguments if ``prompt`` messages a subagent."""
+        matched = self.match_builtin_command(prompt)
+        return matched[1] if matched is not None and matched[0] == TELL_COMMAND else None
+
+    async def tell_subagent(self, arguments: str) -> schema.PromptResponse:
+        """Send the user's message to a subagent, or tell the user why it cannot be sent."""
+        words = arguments.split(maxsplit=1)
+        try:
+            if len(words) < 2:
+                raise SubagentMessageError("Use /tell <subagent> <message>.")
+            await self._runtime.subagents.messages.send_from_user(words[0], words[1])
+        except SubagentMessageError as exc:
+            await self._deliver_notice(
+                "The message was not sent", severity="warning", description=str(exc)
+            )
+        await self._runtime.delivery.flush()
+        return schema.PromptResponse(stop_reason="end_turn")
 
     async def _deliver_text(self, text: str) -> None:
         """Deliver a live-only agent message without recording it in the transcript."""

@@ -1,6 +1,7 @@
 mod busy;
 mod overlays;
 mod panels;
+mod prompt;
 
 use std::ops::Range;
 
@@ -8,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
@@ -24,8 +25,9 @@ pub(crate) use overlays::draw_modal_frame;
 use overlays::{
     draw_approval, draw_mcp_consent, draw_modal_elicitation, elicitation_body, question_hint,
 };
+use prompt::MARKER_WIDTH as PROMPT_MARKER_WIDTH;
+pub(super) use prompt::PromptBox;
 
-const PROMPT_MARKER_WIDTH: u16 = 2;
 const TRANSCRIPT_AND_STATUS_ROWS: u16 = 2;
 
 impl App {
@@ -215,6 +217,13 @@ impl App {
         let framed_composer =
             composer.width >= 6 && (composer.height >= 3 || (approval_active && area.height >= 6));
 
+        let unobstructed = self.mcp_consent.is_empty()
+            && self.approvals.is_empty()
+            && self.elicitations.is_empty()
+            && self.providers.is_none()
+            && self.picker.is_none()
+            && self.btw.is_none();
+        let mut subagent_cursor = None;
         if in_subagent_view {
             self.plan_panel.clear_geometry();
             if matches!(
@@ -223,7 +232,8 @@ impl App {
             ) {
                 self.viewport.scroll_drag = None;
             }
-            self.draw_subagent_view(frame, transcript, &palette, animation_tick);
+            subagent_cursor =
+                self.draw_subagent_view(frame, transcript, &palette, animation_tick, unobstructed);
         } else {
             let mut transcript = transcript.inner(gutter);
             if composer.width > PROMPT_MARKER_WIDTH {
@@ -424,13 +434,7 @@ impl App {
             self.draw_follow_control(frame, follow.inner(gutter), &palette);
         }
 
-        let prompt_active = !in_subagent_view
-            && self.mcp_consent.is_empty()
-            && self.approvals.is_empty()
-            && self.elicitations.is_empty()
-            && self.providers.is_none()
-            && self.picker.is_none()
-            && self.btw.is_none();
+        let prompt_active = !in_subagent_view && unobstructed;
         let shell_mode = self.draft.is_shell();
         let border = if prompt_active && shell_mode {
             palette.warning
@@ -439,43 +443,24 @@ impl App {
         } else {
             palette.border
         };
-        let mut block = Block::default().style(Style::default().bg(palette.surface));
-        if framed_composer {
-            block = block
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border));
-        }
-        let input = block.inner(composer);
-        frame.render_widget(block, composer);
-        let mut cursor = None;
-        if input.width > PROMPT_MARKER_WIDTH && input.height > 0 {
-            let [prompt, input] =
-                Layout::horizontal([Constraint::Length(PROMPT_MARKER_WIDTH), Constraint::Min(1)])
-                    .areas(input);
-            frame.render_widget(
-                Paragraph::new(if shell_mode { "!" } else { "›" })
-                    .fg(border)
-                    .bold(),
-                prompt,
-            );
-            let (rows, (row, column)) = self.draft.display(input.width);
-            let scroll = row.saturating_sub(input.height - 1);
-            let text = if self.draft.text().is_empty() {
-                Text::from(if shell_mode {
-                    "Run a shell command…"
-                } else {
-                    "Send a message…"
-                })
-                .fg(palette.muted)
+        let prompt_cursor = PromptBox {
+            marker: if shell_mode { "!" } else { "›" },
+            placeholder: if shell_mode {
+                "Run a shell command…"
             } else {
-                self.composer_text(rows, &palette)
-            };
-            frame.render_widget(Paragraph::new(text).scroll((scroll, 0)), input);
-            if prompt_active {
-                cursor = Some(Position::new(input.x + column, input.y + row - scroll));
-            }
+                "Send a message…"
+            },
+            border,
+            framed: framed_composer,
         }
+        .draw(
+            frame,
+            composer,
+            &self.draft,
+            |rows| self.composer_text(rows, &palette),
+            &palette,
+        );
+        let cursor = prompt_cursor.filter(|_| prompt_active).or(subagent_cursor);
         let status_hint = if self.mcp_consent.front().is_some() {
             "↑/↓ move · Enter choose · Esc deny"
         } else if docked_elicitation && let Some(pending) = self.elicitations.front() {

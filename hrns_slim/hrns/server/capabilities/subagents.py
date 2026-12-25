@@ -23,6 +23,8 @@ the local ``hrns`` runtime and ACP adapter need on top of it:
 * **Background delegation.** When a host binds a task owner with
   :func:`bind_subagent_tasks`, ``delegate_task`` returns a receipt by default and the child
   keeps running after the parent's turn. The owner reports its result to the parent.
+* **Messages to subagents.** When a host also binds a :class:`SubAgentMessenger`, the parent gets
+  ``message_subagent``. :meth:`SubAgents.resume` continues a finished child with its history.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mappi
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -82,15 +85,20 @@ from .subagent_roles import CONVENTION_DIRS, _build_role_agent, _discover_roles,
 __all__ = [
     "CONVENTION_DIRS",
     "LIST_MODELS_TOOL_NAME",
+    "MESSAGE_SUBAGENT_TOOL_NAME",
+    "ResumeSubAgent",
+    "SubAgentContinuation",
     "SubAgentDeferredHandler",
     "SubAgentEventHandler",
     "SubAgentInfo",
     "SubAgentLifecycle",
+    "SubAgentMessenger",
     "SubAgentModelContext",
     "SubAgents",
     "bind_subagent_deferred_handler",
     "bind_subagent_event_handler",
     "bind_subagent_lifecycle",
+    "bind_subagent_messenger",
     "bind_subagent_model_context",
     "bind_subagent_tasks",
     "find_subagents",
@@ -99,6 +107,7 @@ __all__ = [
 
 # Top-level run = 1, its direct delegates = 2. Subagents never delegate further.
 _SINGLE_LEVEL_MAX_DEPTH = 2
+MESSAGE_SUBAGENT_TOOL_NAME = "message_subagent"
 _DELEGATE_EXTRA_ARGS = frozenset({"model", "effort", "output_schema", "background"})
 
 _SELF_DESCRIPTION = (
@@ -146,6 +155,30 @@ class SubAgentLifecycle(Protocol):
 
 
 @dataclass(frozen=True, kw_only=True)
+class SubAgentContinuation:
+    """A finished background child and what it continues with."""
+
+    task_id: str
+    agent_name: str
+    #: The ``delegate_task`` call that first started the child.
+    tool_call_id: str
+    prompt: str
+    model_id: str | None
+    effort: str | None
+
+
+ResumeSubAgent = Callable[[SubAgentContinuation], Awaitable[None]]
+
+
+class SubAgentMessenger(Protocol):
+    """Send the parent's message to one of its background children."""
+
+    async def __call__(self, task_id: str, message: str, resume: ResumeSubAgent) -> str:
+        """Return what to tell the parent. ``resume`` continues a child that has finished."""
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
 class _ActiveDelegation:
     call_id_path: tuple[str, ...]
     agent_path: tuple[str, ...]
@@ -167,6 +200,20 @@ _active_delegation: ContextVar[_ActiveDelegation | None] = ContextVar(
 _background_tasks: ContextVar[DelegationTasks | None] = ContextVar(
     "hrns_subagent_background_tasks", default=None
 )
+
+_messenger: ContextVar[SubAgentMessenger | None] = ContextVar(
+    "hrns_subagent_messenger", default=None
+)
+
+
+@contextmanager
+def bind_subagent_messenger(messenger: SubAgentMessenger | None) -> Generator[None, None, None]:
+    """Let the agent message its background children in the current async context."""
+    token = _messenger.set(messenger)
+    try:
+        yield
+    finally:
+        _messenger.reset(token)
 
 
 @contextmanager
@@ -202,8 +249,6 @@ async def report_background_delegation(event: DelegationTaskEvent) -> None:
         error=task.output if status == "error" else None,
         usage=background_usage.get(),
     )
-    # A background child is never resumed, so its history would only take up memory.
-    task.messages = []
 
 
 def _outlives_run(workspace: Workspace) -> bool:
@@ -374,9 +419,9 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
         self.owner = owner
         self._roles_by_name = dict(roles_by_name)
         self._tool_name = tool_name
-        self._lookup_toolset = self._build_lookup_toolset()
+        self._toolset = self._build_toolset()
 
-    def _build_lookup_toolset(self) -> FunctionToolset[AgentDepsT]:
+    def _build_toolset(self) -> FunctionToolset[AgentDepsT]:
         toolset = FunctionToolset[AgentDepsT](id="hrns.subagents.models")
 
         def list_models(
@@ -404,11 +449,28 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                 )
             return _format_available_models(context, provider=provider, query=query)
 
+        async def message_subagent(ctx: RunContext[AgentDepsT], task_id: str, message: str) -> str:
+            """Send a message to a background sub-agent you started.
+
+            A running sub-agent reads it before its next step. A finished one continues in the
+            background with everything it already knows, and its new result reaches you as a
+            `<task_output>` message.
+
+            Args:
+                task_id: The task id from the sub-agent's receipt or `<task_output>` message.
+                message: What to tell the sub-agent. It does not see your conversation.
+            """
+            messenger = _messenger.get()
+            if messenger is None:
+                raise ModelRetry("Sub-agents cannot be messaged in this session.")
+            return await messenger(task_id, message, partial(self.resume, ctx))
+
         toolset.add_function(list_models, name=LIST_MODELS_TOOL_NAME)
+        toolset.add_function(message_subagent, name=MESSAGE_SUBAGENT_TOOL_NAME)
         return toolset
 
     def get_toolset(self) -> AbstractToolset[AgentDepsT]:
-        return self._lookup_toolset
+        return self._toolset
 
     def get_instructions(self) -> Callable[[RunContext[AgentDepsT]], str | None]:
         def instructions(ctx: RunContext[AgentDepsT]) -> str | None:
@@ -430,6 +492,13 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                     "when your next step needs the result. Sub-agents share your working tree: "
                     "do not edit files that a running sub-agent was asked to change."
                 )
+                if _messenger.get() is not None:
+                    parts.append(
+                        f"Use `{MESSAGE_SUBAGENT_TOOL_NAME}` to correct a running background "
+                        "sub-agent or to continue a finished one; it keeps its context, so prefer "
+                        "this over a new sub-agent for follow-up work. The user can message "
+                        "sub-agents too, and their messages are quoted with the result."
+                    )
             if _model_context.get() is not None:
                 parts.append(
                     f"When delegating on a different model or reasoning effort, pass optional "
@@ -454,6 +523,10 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
         for tool_def in tool_defs:
             if tool_def.name == LIST_MODELS_TOOL_NAME:
                 if has_model_context:
+                    updated.append(tool_def)
+                continue
+            if tool_def.name == MESSAGE_SUBAGENT_TOOL_NAME:
+                if can_background and not in_child and _messenger.get() is not None:
                     updated.append(tool_def)
                 continue
             if tool_def.name == self._tool_name:
@@ -533,7 +606,40 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
     ) -> object:
         if call.tool_name != self._tool_name:
             return await handler(args)
+        return await self._delegate(ctx, call=call, args=args, handler=handler)
 
+    async def resume(self, ctx: RunContext[AgentDepsT], continuation: SubAgentContinuation) -> None:
+        """Continue a finished background child of the session that ``ctx`` runs for."""
+        args: dict[str, object] = {
+            "agent_name": continuation.agent_name,
+            "task": continuation.prompt,
+        }
+        call = ToolCallPart(
+            self._tool_name,
+            {**args, "model": continuation.model_id, "effort": continuation.effort},
+            tool_call_id=continuation.tool_call_id,
+        )
+        # No tool name: with one, Harness would record its telemetry as the capability of `ctx`,
+        # which is not the one that owns the delegation tool.
+        call_ctx = replace(ctx, tool_name=None, tool_call_id=call.tool_call_id)
+
+        async def delegate(args: dict[str, object]) -> object:
+            return await self.owner.call_delegate(call_ctx, args)
+
+        await self._delegate(
+            call_ctx, call=call, args=args, handler=delegate, resume=continuation.task_id
+        )
+
+    async def _delegate(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        args: dict[str, object],
+        handler: Callable[[dict[str, object]], Awaitable[object]],
+        resume: str | None = None,
+    ) -> object:
+        """Run a delegation, or continue the background task ``resume``."""
         raw_agent = args.get("agent_name")
         agent_name = raw_agent if isinstance(raw_agent, str) and raw_agent else ""
         raw_task = args.get("task")
@@ -597,6 +703,8 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             and _outlives_run(ctx.workspace)
             else None
         )
+        if resume is not None and tasks is None:
+            raise ModelRetry("Sub-agents cannot run in the background in this session.")
         if current is None:
             next_state = _ActiveDelegation(
                 call_id_path=(call.tool_call_id,),
@@ -652,7 +760,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                 if tasks is None:
                     return await handler(args)
                 with tasks.bind():
-                    return await handler({**args, "background": True, "resume": None})
+                    return await handler({**args, "background": True, "resume": resume})
 
             child_task: asyncio.Task[object] = asyncio.create_task(run_child())
             try:
@@ -778,14 +886,10 @@ class SubAgents(CombinedCapability[AgentDepsT]):
                 DynamicCapability[AgentDepsT](code_mode_for_run, id="hrns.child_code_mode"),
             ],
         )
-        super().__init__(
-            [
-                _DelegationController[AgentDepsT](
-                    owner=self, roles_by_name=roles_by_name, tool_name=tool_name
-                ),
-                self._inner,
-            ]
+        self._controller = _DelegationController[AgentDepsT](
+            owner=self, roles_by_name=roles_by_name, tool_name=tool_name
         )
+        super().__init__([self._controller, self._inner])
 
     @staticmethod
     def _build_catalog(
@@ -817,6 +921,18 @@ class SubAgents(CombinedCapability[AgentDepsT]):
     def tool_name(self) -> str:
         """The tool name used to delegate tasks."""
         return self._tool_name
+
+    async def resume(self, ctx: RunContext[AgentDepsT], continuation: SubAgentContinuation) -> None:
+        """Continue a finished background child, which keeps its history, with a new prompt.
+
+        ``ctx`` belongs to a run of the main agent. Raises ``ModelRetry`` if the child cannot
+        continue.
+        """
+        await self._controller.resume(ctx, continuation)
+
+    async def call_delegate(self, ctx: RunContext[AgentDepsT], args: dict[str, object]) -> object:
+        """Call the Harness delegation tool, also when Code Mode hides it from the model."""
+        return await self._inner.call_delegate(ctx, args)
 
     def metadata(self) -> tuple[SubAgentInfo, ...]:
         """Available subagents for host pickers and ``#agent`` mentions.

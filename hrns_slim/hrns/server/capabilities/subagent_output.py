@@ -166,6 +166,14 @@ class _StructuredSubAgentToolset(SubAgentToolset[AgentDepsT]):
 class StructuredSubAgents(SubAgents[AgentDepsT]):
     """Use the Harness delegation lifecycle with a per-call child agent wrapper."""
 
+    async def call_delegate(self, ctx: RunContext[AgentDepsT], args: dict[str, object]) -> object:
+        """Call the delegation tool outside a model's tool call."""
+        toolset = self._make_toolset()
+        tool = (await toolset.get_tools(ctx)).get(self.tool_name) if toolset is not None else None
+        if toolset is None or tool is None:
+            raise ModelRetry("Delegation is not available.")
+        return await toolset.call_tool(self.tool_name, args, ctx, tool)
+
     def _make_toolset(self) -> SubAgentToolset[AgentDepsT] | None:
         # Match the Harness factory so workspace, budgets, deferred state, and usage
         # still flow through its delegation implementation for text and structured calls.

@@ -47,6 +47,29 @@ children and the turns their results start. Once they are used up, a finished ch
 turn. The user gets a notice, and the next message delivers the result with fresh limits. Without
 `usage_limits` there is no limit on how often results can continue the conversation.
 
+## Messages to subagents
+
+You and the parent agent can both message a background subagent:
+
+- **You** type in the subagent's view in the TUI (`/subagent`). Any other ACP client can send
+  `/tell <subagent> <message>` as a prompt to the parent session. `<subagent>` is the
+  subagent's name or session ID. If several subagents share the name, the running one gets the
+  message, or a notice lists the IDs to choose from.
+- **The parent agent** calls `message_subagent(task_id, message)`.
+
+A running subagent reads the message before its next model request. A finished one continues in
+the background with everything it already knows, also after a restart. Its new result goes to the
+parent, together with what you told the subagent. Your message goes to the subagent unchanged and
+without a request to the parent's model, even while the parent is busy.
+
+These subagents take no messages:
+
+- one that the parent is waiting for
+- one that you cancelled
+- one that is not among the 20 that finished last
+- one that was running for the first time when hrns crashed
+- one from the session that the current session was forked from
+
 ## Structured results
 
 Pass an object-shaped JSON Schema as `output_schema` on a direct `delegate_task` call
@@ -201,7 +224,7 @@ When a session has a registered [`ModelResolver`][hrns.server.models.ModelResolv
   starting the child, including when the call comes from a Code Mode script.
 - Each delegation creates a restricted ACP child session advertised via `subagent_update` and
   linked from the parent `delegate_task` tool call (`ToolCallContent(type="session")`).
-- Cancelling a child `session_id` (`session/cancel`, or ++x++ in the TUI) cancels only that child;
+- Cancelling a child `session_id` (`session/cancel`, or ++ctrl+x++ in the TUI) cancels only that child;
   cancelling the parent cancels the children it waits for. Background children continue.
 - Child approvals and `ask_user_question` calls route directly on the child's `session_id` without
   blocking sibling subagents.

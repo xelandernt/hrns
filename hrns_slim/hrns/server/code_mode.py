@@ -16,7 +16,9 @@ _enabled: ContextVar[bool] = ContextVar("hrns_code_mode_enabled", default=False)
 _script: ContextVar[tuple[str | None, ToolCallPart] | None] = ContextVar(
     "hrns_code_script", default=None
 )
-_DIRECT_TOOLS = frozenset({"ask_user_question", "load_capability", "search_tools"})
+_DIRECT_TOOLS = frozenset(
+    {"ask_user_question", "load_capability", "message_subagent", "search_tools"}
+)
 RUN_CODE_KIND = "code_mode.run_code"
 RUN_WORKFLOW_TOOL_NAME = "run_workflow"
 

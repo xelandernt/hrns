@@ -2,21 +2,24 @@ use std::collections::HashMap;
 
 use agent_client_protocol::v1::schema::ToolCallStatus;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Margin, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-use crate::acp::{Action, SubagentEvent, SubagentPhase, SubagentStreamEvent};
+use crate::acp::{Action, NoticeEvent, SubagentEvent, SubagentPhase, SubagentStreamEvent};
+use crate::composer::Composer;
 use crate::highlight::diff::DetailBlock;
 use crate::theme::Palette;
 use crate::transcript::{ManualApproval, Role, Transcript};
 
 use super::completion::is_local_command;
-use super::render::draw_scrollbar;
+use super::render::{PromptBox, draw_scrollbar};
 use super::{App, Key, ScrollDrag, picker};
 
 const MAX_INLINE_STEPS: usize = 12;
+/// The most rows a message to a subagent takes before its input scrolls.
+const MAX_MESSAGE_ROWS: u16 = 4;
 
 pub(super) struct SubagentStep {
     pub(super) id: String,
@@ -42,6 +45,12 @@ pub(super) struct ChildSession {
     streamed: String,
     /// A completion message that so far repeats `streamed`, kept out of the transcript.
     held_reply: Option<String>,
+    /// The last message was sent to the subagent, so its next chunk is not the subagent's.
+    incoming: bool,
+    /// The message the user is writing to the subagent.
+    pub(super) draft: Composer,
+    /// Messages sent to the subagent that its transcript does not show yet.
+    unconfirmed: Vec<String>,
 }
 
 impl ChildSession {
@@ -64,6 +73,20 @@ impl ChildSession {
             latest_diff: None,
             streamed: String::new(),
             held_reply: None,
+            incoming: false,
+            draft: Composer::default(),
+            unconfirmed: Vec::new(),
+        }
+    }
+
+    /// The transcript shows `text` as received, possibly only the start of a long message.
+    fn confirm_message(&mut self, text: &str) {
+        if let Some(index) = self
+            .unconfirmed
+            .iter()
+            .position(|sent| sent.starts_with(text))
+        {
+            self.unconfirmed.remove(index);
         }
     }
 
@@ -270,6 +293,16 @@ impl SubagentSessions {
         self.tool_to_child.get(tool_call_id).map(String::as_str)
     }
 
+    /// Repeat a notice of the main session in the view of a subagent that has not confirmed a
+    /// message, because the notice most likely says why.
+    pub(super) fn show_notice_to_senders(&mut self, notice: &NoticeEvent) {
+        for child in self.by_id.values_mut() {
+            if !child.unconfirmed.is_empty() {
+                child.transcript.push_notice(notice.clone());
+            }
+        }
+    }
+
     fn ensure(&mut self, session_id: &str) -> &mut ChildSession {
         if !self.by_id.contains_key(session_id) {
             self.order.push(session_id.to_owned());
@@ -297,6 +330,10 @@ impl SubagentSessions {
                 state,
                 SubagentPhase::Idle | SubagentPhase::Cancelled | SubagentPhase::Failed(_)
             );
+            if !finished && !child.is_active() {
+                // A message continues a finished subagent, whose card shows its latest answer.
+                child.latest_text.clear();
+            }
             child.state = state;
             if finished {
                 child.cancelling = false;
@@ -338,15 +375,21 @@ impl SubagentSessions {
                 incoming: true,
                 text,
             } => {
+                child.incoming = true;
                 child.streamed.clear();
+                child.confirm_message(&text);
                 child.transcript.push(Role::User, text);
             }
             SubagentStreamEvent::SessionMessage {
                 incoming: false,
                 text,
             } => {
+                child.incoming = false;
                 child.latest_text.clone_from(&text);
                 child.show_reply(text);
+            }
+            SubagentStreamEvent::SessionMessageChunk(text) if child.incoming => {
+                child.transcript.append(Role::User, text);
             }
             SubagentStreamEvent::SessionMessageChunk(text) => {
                 child.latest_text.push_str(&text);
@@ -552,6 +595,58 @@ impl App {
         self.cancel_subagent_by_id(&child_id)
     }
 
+    /// Whether the agent takes messages for its subagents.
+    pub(super) fn can_message_subagents(&self) -> bool {
+        self.ready && self.agent_command("/tell").is_some()
+    }
+
+    fn message_active_subagent(&mut self) {
+        let Some(child) = self.child_sessions.active_view_mut() else {
+            return;
+        };
+        let text = child.draft.expanded_text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let action = Action::TellSubagent {
+            session_id: child.session_id.clone(),
+            text: text.clone(),
+        };
+        if self.actions.unbounded_send(action).is_ok() {
+            child.draft.submit();
+            child.transcript.follow();
+            child.unconfirmed.push(text);
+        }
+    }
+
+    /// Give back a message that did not reach its subagent.
+    pub(super) fn handle_subagent_told(
+        &mut self,
+        session_id: &str,
+        text: String,
+        result: Result<(), String>,
+    ) {
+        let Some(child) = self.child_sessions.get_mut(session_id) else {
+            return;
+        };
+        if let Err(error) = result {
+            child
+                .transcript
+                .push(Role::Error, format!("The message was not sent: {error}"));
+        }
+        if let Some(index) = child.unconfirmed.iter().position(|sent| *sent == text) {
+            child.unconfirmed.remove(index);
+            let started = child.draft.expanded_text();
+            let restored = if started.is_empty() {
+                text
+            } else {
+                // The user has begun another message meanwhile.
+                format!("{text}\n{started}")
+            };
+            child.draft.set_text(&restored);
+        }
+    }
+
     pub(super) fn subagent_view_key(&mut self, key: Key) -> bool {
         if self.child_sessions.active_view_id().is_none() {
             return false;
@@ -596,15 +691,34 @@ impl App {
                     child.transcript.toggle_tools();
                 }
             }
-            Key::Text('x') | Key::Text('X') | Key::Text('c') | Key::Text('C') => {
+            Key::CancelSubagent => {
                 self.cancel_active_subagent_view();
             }
-            Key::Text('q') | Key::Text('Q') => {
-                self.child_sessions.close_view();
-            }
+            _ if self.can_message_subagents() => self.subagent_draft_key(key),
             _ => {}
         }
         true
+    }
+
+    fn subagent_draft_key(&mut self, key: Key) {
+        if matches!(key, Key::Enter) {
+            self.message_active_subagent();
+            return;
+        }
+        let Some(child) = self.child_sessions.active_view_mut() else {
+            return;
+        };
+        match key {
+            Key::Text(ch) => child.draft.insert(ch.encode_utf8(&mut [0; 4])),
+            Key::Newline => child.draft.insert("\n"),
+            Key::Backspace => child.draft.backspace(),
+            Key::Delete => child.draft.delete(),
+            Key::Left | Key::EditQueuedPrompt => child.draft.left(),
+            Key::Right => child.draft.right(),
+            Key::Home => child.draft.home(),
+            Key::End => child.draft.end(),
+            _ => {}
+        }
     }
 
     pub(super) fn draw_subagent_view(
@@ -613,14 +727,12 @@ impl App {
         area: Rect,
         palette: &Palette,
         animation_tick: u128,
-    ) {
-        let Some(active_id) = self.child_sessions.active_view_id().map(str::to_owned) else {
-            return;
-        };
+        focused: bool,
+    ) -> Option<Position> {
+        let active_id = self.child_sessions.active_view_id()?.to_owned();
+        let can_message = self.can_message_subagents();
         let (title, state_label, is_active, can_cancel, cancelling, model_label, count_label) = {
-            let Some(child) = self.child_sessions.get(&active_id) else {
-                return;
-            };
+            let child = self.child_sessions.get(&active_id)?;
             let total = self.child_sessions.order.len();
             let pos = self
                 .child_sessions
@@ -647,9 +759,26 @@ impl App {
         };
 
         let gutter = Margin::new(if area.width >= 80 { 2 } else { 1 }, 0);
-        let [header_area, body_area, footer_area] = Layout::vertical([
+        let message_height = if can_message {
+            let width = area
+                .inner(gutter)
+                .width
+                .saturating_sub(PromptBox::FRAME_WIDTH);
+            let rows = self
+                .child_sessions
+                .get(&active_id)
+                .map_or(1, |child| child.draft.display(width.max(1)).0.len());
+            let rows = u16::try_from(rows)
+                .map_or(MAX_MESSAGE_ROWS, |rows| rows.clamp(1, MAX_MESSAGE_ROWS));
+            // Header, footer, and one row of the transcript stay visible.
+            (rows + 2).min(area.height.saturating_sub(4))
+        } else {
+            0
+        };
+        let [header_area, body_area, message_area, footer_area] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(1),
+            Constraint::Length(message_height),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -663,7 +792,10 @@ impl App {
         };
         let mut header_spans = vec![
             "Subagent · ".fg(palette.subagent_reference).bold(),
-            Span::styled(title, Style::default().fg(palette.foreground).bold()),
+            Span::styled(
+                title.as_str(),
+                Style::default().fg(palette.foreground).bold(),
+            ),
             "  ·  ".fg(palette.muted),
             Span::styled(state_label, Style::default().fg(state_color).bold()),
         ];
@@ -740,18 +872,46 @@ impl App {
             }
         }
 
-        let mut footer =
-            String::from("Esc back to parent  ·  Tab switch subagent  ·  Ctrl+O expand tools");
+        let mut footer = String::from("Esc back  ·  Tab switch subagent  ·  Ctrl+O expand tools");
+        if can_message {
+            footer.insert_str(0, "Enter send  ·  ");
+        }
         if !child_following {
             footer.push_str("  ·  Ctrl+End latest");
         }
         if is_active && can_cancel && !cancelling {
-            footer.push_str("  ·  x cancel subagent");
+            footer.push_str("  ·  Ctrl+X cancel");
         }
         frame.render_widget(
             Paragraph::new(footer).fg(palette.muted),
             footer_area.inner(gutter),
         );
+        if !can_message {
+            return None;
+        }
+        let draft = &self.child_sessions.get(&active_id)?.draft;
+        PromptBox {
+            marker: "›",
+            placeholder: &format!("Message {title}…"),
+            border: if focused {
+                palette.accent
+            } else {
+                palette.border
+            },
+            framed: message_height >= 3,
+        }
+        .draw(
+            frame,
+            message_area.inner(gutter),
+            draft,
+            |rows| {
+                rows.into_iter()
+                    .map(|row| Line::raw(&draft.text()[row]))
+                    .collect()
+            },
+            palette,
+        )
+        .filter(|_| focused)
     }
 
     pub(super) fn show_pending_approval_in_target(
