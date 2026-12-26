@@ -198,7 +198,7 @@ output to your next message without a response, turn off **Shell responses** in 
 or set [`respond_to_shell_commands`](configuration.md#tui) to `false`.
 
 - ++esc++ or ++ctrl+c++ stops the command. The agent sees the partial output with your next message.
-- ++ctrl+b++ moves the command to the background so you can keep chatting. `/shells` lists background commands; press ++enter++ to view output or ++x++ to stop one. Quitting hrns stops them all. A process you start with `&` is not tracked and keeps running, so use ++ctrl+b++ instead.
+- ++ctrl+b++ moves the command to the background so you can keep chatting. `/shells` lists background commands; press ++enter++ to view output or ++x++ to stop one. Quitting hrns stops the ones you started. A process you start with `&` is not tracked and keeps running, so use ++ctrl+b++ instead.
 - ++tab++ completes paths that contain a slash and commands you ran earlier since starting hrns.
 - ++esc++, ++backspace++ or ++ctrl+u++ on an empty prompt leaves shell mode.
 - Commands and messages entered while something is running wait in the queue.
@@ -206,6 +206,20 @@ or set [`respond_to_shell_commands`](configuration.md#tui) to `false`.
 Each command starts in the workspace, so `cd` does not carry over to the next one. Commands
 get no keyboard input, so interactive programs such as `vim` do not work. Shell mode is
 unavailable on remote connections and in the browser.
+
+### Background commands of the agent
+
+The agent can leave a command such as a dev server running and go on with its work. The command's
+entry in the transcript shows its latest output until it ends, and the status bar counts it.
+`/shells` lists the agent's commands next to your own: press ++enter++ to view the output or
+++x++ to stop one.
+
+The agent continues by itself when a command finishes. If you stop one, it finds out with your
+next message. Pressing ++esc++ stops the agent but not its background commands.
+
+Commands keep running when you quit the TUI, and keep the local server running with them. `/close`
+and `hrns stop` stop them. After `hrns stop --force` or a crash they are left running, and hrns no
+longer follows them.
 
 ## Keyboard shortcuts
 
@@ -224,7 +238,7 @@ unavailable on remote connections and in the browser.
 
 ## Local daemon lifecycle
 
-The built-in local server exits automatically five seconds after the last client disconnects and all runs finish. Manage it manually when needed:
+The built-in local server exits automatically five seconds after the last client disconnects and all runs, background subagents and [background commands of the agent](#background-commands-of-the-agent) finish. Manage it manually when needed:
 
 ```sh
 hrns stop            # graceful shutdown (disconnects clients, cancels active runs)

@@ -5,7 +5,7 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 use web_time::Instant;
 
-use super::entry::{Entry, ManualApproval, Role};
+use super::entry::{Entry, ManualApproval, Role, ToolMeta};
 use crate::preferences::DetailsMode;
 use crate::theme::Palette;
 use crate::tool_input::count_label;
@@ -132,20 +132,31 @@ fn activity_summary(entries: &[Entry], active: bool) -> String {
         .map(|(&(_, singular, plural), count)| count_label(count, singular, plural))
         .collect();
     if !active {
-        // The turn is over, but it may have left subagents running in the background.
-        let running = entries
-            .iter()
-            .filter(|entry| {
-                matches!(entry.tool_status, Some(ToolCallStatus::InProgress))
-                    && entry.tool.as_ref().is_some_and(|tool| tool.subagent)
-            })
-            .count();
-        if running > 0 {
-            labels.push(count_label(
-                running,
+        // The turn is over, but it may have left work running in the background.
+        let running = |of_type: fn(&ToolMeta) -> bool| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    matches!(entry.tool_status, Some(ToolCallStatus::InProgress))
+                        && entry.tool.as_ref().is_some_and(of_type)
+                })
+                .count()
+        };
+        for (count, singular, plural) in [
+            (
+                running(|tool| tool.subagent),
                 "subagent running",
                 "subagents running",
-            ));
+            ),
+            (
+                running(|tool| tool.background),
+                "command running",
+                "commands running",
+            ),
+        ] {
+            if count > 0 {
+                labels.push(count_label(count, singular, plural));
+            }
         }
     }
     if labels.is_empty() {

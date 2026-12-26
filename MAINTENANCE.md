@@ -132,6 +132,13 @@ ACP v1 and v2 still emit the object in the parent tool's `rawOutput` and readabl
 JSON in the child transcript. Preserve the structured result through HRNS's tool
 output limits when switching to the upstream API.
 
+## Background shell jobs
+
+When upgrading `pydantic-ai-harness`, check `acp/runtime_shells.py`, which imports the private
+`shell._jobs.Job` (to read output and stop a job) and `shell._toolset.NO_JOB_NOTIFICATION_HINT` (to
+replace a sentence of the `shell` tool's description). Use public APIs once Harness has them.
+`tests/acp/test_v1_background_shells.py` covers the behavior.
+
 ## Compaction event delivery
 
 When upgrading Pydantic AI or `pydantic-ai-harness`, check that compaction is still

@@ -24,6 +24,8 @@ CHILD_ENDED_FILE = "child-ended"
 HOLD_SETUP_FILE = "hold-setup"
 #: While a file with this name exists in the workspace, runs of the main agent fail to start.
 FAIL_SETUP_FILE = "fail-setup"
+#: The background command of the fixture agent runs until this file holds its exit code.
+FINISH_SHELL_FILE = "finish-shell"
 #: A message after which the fixture subagent tells who sent it and whether it knows its first task.
 RECALL_MESSAGE = "Recall your task"
 

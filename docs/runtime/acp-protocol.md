@@ -59,10 +59,22 @@ When a [`ModelResolver`](models-and-providers.md) is registered:
 - Sessions that can delegate also advertise `/tell <subagent> <message>`, which
   [messages a background subagent](subagents.md#messages-to-subagents). It is accepted during a
   running turn and does not wait for it.
+- Sessions with a `shell` tool also advertise `/stop-shell <tool call ID>`, which stops a
+  [background command](#background-commands) and runs at once as well.
 - Capabilities implementing [`SupportsSlashCommands`][hrns.server.capabilities.commands.SupportsSlashCommands]
   (or using [`SlashCommands`](capabilities.md#slashcommands) and [`Compaction`](capabilities.md#compaction))
   automatically advertise their commands via `available_commands_update`.
 - Slash commands queue behind an active turn rather than steering mid-turn.
+
+## Background commands
+
+A `shell` command can outlive the tool call that started it. Its tool call then stays
+`in_progress` after the call has returned a result, and `tool_call_update`s carry its latest output
+and final status, also after the turn has ended. When a command of the main agent finishes in an
+idle session, the server starts a turn to tell the agent. Closing the session stops the commands.
+
+This needs a local workspace or one that can be reached after the run. Elsewhere the call
+completes with the PID and log path of the command.
 
 ## `_meta` extensions & standard ACP interop
 

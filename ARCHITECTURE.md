@@ -163,7 +163,8 @@ commands on a remote server would need a server opt-in and an ACP extension.
   messages share the FIFO queue. It must be stopped or moved to the background before
   the session or connection changes. `Ctrl+B` moves it to the background while it runs
   and toggles the sidebar otherwise. `/shells` lists, shows and stops background
-  commands, which outlive a session switch but not the TUI.
+  commands, which outlive a session switch but not the TUI. It also lists the
+  [agent's background commands](#background-commands-of-the-agent).
 - Commands run through `$SHELL -c` (PowerShell on Windows) without approval, stdin or
   a controlling terminal, so interactive programs fail instead of drawing over the TUI.
   Each command starts in the workspace; a `cd` does not carry over. Stopping sends
@@ -420,6 +421,37 @@ error. A one-line result is shown in place of a count. Expanding shows the
 whole result. A finished edit shows its diff and leaves out the text the tool
 printed, which stays visible when the edit fails. Any other tool that reports a
 diff keeps its text.
+
+#### Background commands of the agent
+
+A `shell` command that outlives its tool call, because the model asked for that or the call
+timed out, is shown with plain ACP tool-call updates and no extension
+(`acp/runtime_shells.py`):
+
+- The call's result has `rawOutput` but stays `in_progress`. Further `tool_call_update`s replace
+  its content with the last 16 kB of output, and a final one sets `completed` or `failed`, also
+  after the turn has ended. The transcript records only the result and the final update; a client
+  that attaches gets the current output again. A subagent's command updates its child session.
+- `SessionShells` polls the Harness job of each command (`shell._jobs.Job`, which is private) at
+  growing intervals up to two seconds, and checks every ten seconds and before each model request
+  whether the process still exists. Values of `Shell.secret_env` are masked.
+- The end of a main agent's command is reported with the next model request (`ShellEndedPart`).
+  When the session is idle it starts a turn, under the same rules as a background subagent's
+  result: once per result, within the usage limits of the last prompt, and reported again if that
+  turn's history is dropped. HRNS does this itself instead of using Harness's `ShellJobWatcher`,
+  which would poll every job a second time and could not follow these rules. The end of a
+  subagent's command is only shown.
+- `/stop-shell <tool call or job ID>` is advertised like `/tell` and runs at once. The agent
+  learns about a stopped command with its next turn, because the user did not ask it to react.
+- Cancelling a turn leaves its background commands running. Closing the session or stopping the
+  server stops them (SIGTERM, then SIGKILL after two seconds). They keep the local daemon alive.
+  `hrns stop --force` and a crash leave them running: loading the session marks them as failed and
+  tells the agent that they are no longer followed. A fork does the same for its copy.
+- Workspaces that end with the run keep the old behavior: the call completes with the PID and log
+  path. So do commands of the `start_command` tool, which has its own tools to check and stop.
+- The TUI treats a `shell` call with a result that is still `in_progress` as a background command.
+  It counts them in the status bar and derives the `/shells` rows from the transcripts, so a replay
+  restores both.
 The transcript tracks
 the visible entry and byte offset through streaming, resize and expansion.
 The wheel scrolls by rows, Page Up and Page Down move by the viewport height,
@@ -579,7 +611,7 @@ untyped message type because the stable schema does not expose them.
 
 The built-in server supplies session titles through `session_info_update`, accepts
 client-set titles through `session/set_title` (`sessionCapabilities.title: {}`), and
-advertises built-in (`/btw`, `/tell`) and capability-declared slash commands through
+advertises built-in (`/btw`, `/tell`, `/stop-shell`) and capability-declared slash commands through
 `available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
@@ -771,7 +803,7 @@ The launcher reads the normal configuration, checks the authenticated endpoint
 before reuse, and starts the runtime in a separate process on a cold launch.
 Endpoint discovery uses only the base Python package. The server owns
 the runs independently of terminal connections. The local daemon shuts down
-after five seconds without ACP clients or active or queued runs. `hrns stop`
+after five seconds without ACP clients, active or queued runs, or background work. `hrns stop`
 requests shutdown over authenticated loopback HTTP. Shutdown disconnects
 clients, cancels unfinished runs through the ACP server lifecycle, and releases
 the store lock. The daemon publishes its PID and creation time while holding

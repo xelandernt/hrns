@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterable, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 from uuid import uuid4
 
@@ -35,11 +35,12 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.shell import CommandFinishedEvent
+from pydantic_ai_harness.shell import CommandBackgroundedEvent, CommandFinishedEvent
 
 from ..code_mode import NestedToolCompleted, current_code_script
 from . import updates
 from .code_display import nested_tool_updates, script_call_details, settle_nested_tool, tool_input
+from .runtime_shells import BackgroundShell
 from .runtime_types import (
     _shell_tool_result,
     _ShellOutcome,
@@ -61,6 +62,9 @@ class ChildMessage:
 
 SendScopedUpdate = Callable[[_TurnState, str, SessionUpdate], Awaitable[None]]
 SendParentUpdate = Callable[[_TurnState, SessionUpdate], Awaitable[None]]
+FollowShell = Callable[
+    [CommandBackgroundedEvent, _TurnState, str], Awaitable[BackgroundShell | None]
+]
 ToolFieldsBuilder = Callable[[ToolCallPart, str], _ToolCallFields]
 
 
@@ -424,6 +428,7 @@ class SubagentSessionRegistry:
         self,
         call_id_path: tuple[str, ...],
         events: AsyncIterable[AgentStreamEvent],
+        follow_shell: FollowShell,
     ) -> None:
         """Stream structured child events onto the child's own ACP ``session_id``."""
         root_call_id = call_id_path[0] if call_id_path else None
@@ -435,6 +440,7 @@ class SubagentSessionRegistry:
 
         async for event in events:
             if isinstance(event, NestedToolCompleted):
+                shell_outcome = child.shell_outcomes.pop(event.call.tool_call_id, None)
                 for update in settle_nested_tool(
                     event.call,
                     event.script_id,
@@ -443,13 +449,21 @@ class SubagentSessionRegistry:
                     lambda call: self._build_tool_fields(call, child.cwd),
                     started=child.started,
                     resulted=child.resulted,
-                    shell_outcome=child.shell_outcomes.pop(event.call.tool_call_id, None),
+                    shell_outcome=shell_outcome,
                 ):
                     await self._send_child(self._turn, child.session_id, update)
+                if shell_outcome is not None:
+                    shell_outcome.mark_shown()
             elif isinstance(event, CommandFinishedEvent):
                 if event.tool_call_id is not None:
                     child.shell_outcomes[event.tool_call_id] = _ShellOutcome(
                         pid=event.pid, exit_code=event.exit_code
+                    )
+            elif isinstance(event, CommandBackgroundedEvent):
+                shell = await follow_shell(event, self._turn, child.session_id)
+                if shell is not None and shell.tool_call_id in child.shell_outcomes:
+                    child.shell_outcomes[shell.tool_call_id] = replace(
+                        child.shell_outcomes[shell.tool_call_id], followed=shell.shown
                     )
             elif isinstance(event, PartStartEvent):
                 part = event.part
@@ -523,6 +537,8 @@ class SubagentSessionRegistry:
                         meta=meta,
                     ),
                 )
+                if shell_outcome is not None:
+                    shell_outcome.mark_shown()
 
     async def _emit_child_text(
         self, child: ActiveSubagentSession, text: str, *, thought: bool

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from decimal import Decimal
+from functools import partial
 from typing import TYPE_CHECKING, Generic
 from uuid import uuid4
 
@@ -49,6 +50,7 @@ from ..models import merge_settings
 from . import updates
 from .content import PromptContentBlock
 from .runtime_messages import SubagentMessageError
+from .runtime_shells import ShellStopError
 from .runtime_types import (
     _accumulate_captured_usage,
     _finish_reason_to_stop_reason,
@@ -73,10 +75,12 @@ _BTW_PROMPT_PREFIX = (
 
 #: The built-in command that messages a subagent.
 TELL_COMMAND = "tell"
+#: The built-in command that stops a background command of the agent.
+STOP_SHELL_COMMAND = "stop-shell"
 
 
 class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
-    """Matches and executes built-in (``/btw``, ``/tell``) and capability slash commands."""
+    """Matches and executes built-in (``/btw``, ``/tell``, ``/stop-shell``) and capability slash commands."""
 
     def __init__(self, runtime: SessionRuntime[AgentDepsT, OutputDataT]) -> None:
         self._runtime = runtime
@@ -87,16 +91,26 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
             description="Ask a quick, tool-free side question using session context",
             input_hint="question",
         )
-        if self._runtime.active_subagents_capability() is None:
-            return (btw,)
-        return (
-            btw,
-            SlashCommand[AgentDepsT](
-                name=TELL_COMMAND,
-                description="Send a message to a background subagent, running or finished",
-                input_hint="subagent message",
-            ),
-        )
+        commands = [btw]
+        has_subagents = self._runtime.active_subagents_capability() is not None
+        if has_subagents:
+            commands.append(
+                SlashCommand[AgentDepsT](
+                    name=TELL_COMMAND,
+                    description="Send a message to a background subagent, running or finished",
+                    input_hint="subagent message",
+                )
+            )
+        # A subagent can have a shell when the main agent has none.
+        if has_subagents or self._runtime.has_shell():
+            commands.append(
+                SlashCommand[AgentDepsT](
+                    name=STOP_SHELL_COMMAND,
+                    description="Stop a command the agent runs in the background",
+                    input_hint="tool call ID",
+                )
+            )
+        return tuple(commands)
 
     def slash_commands(self) -> tuple[SlashCommand[AgentDepsT], ...]:
         state = self._runtime.maybe_state
@@ -165,14 +179,34 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
         if handled is not None:
             return handled[0].requires_model
         # A running subagent reads a message on its own model.
-        return self.match_tell(prompt) is None
+        return self.match_immediate(prompt) is None
 
-    def match_tell(self, prompt: Sequence[PromptContentBlock]) -> str | None:
-        """Return the arguments if ``prompt`` messages a subagent."""
+    def match_immediate(
+        self, prompt: Sequence[PromptContentBlock]
+    ) -> Callable[[], Awaitable[schema.PromptResponse]] | None:
+        """Return the work of a command that runs at once, whatever the main agent is doing."""
         matched = self.match_builtin_command(prompt)
-        return matched[1] if matched is not None and matched[0] == TELL_COMMAND else None
+        if matched is None:
+            return None
+        name, arguments = matched
+        if name == TELL_COMMAND:
+            return partial(self._tell_subagent, arguments)
+        if name == STOP_SHELL_COMMAND:
+            return partial(self._stop_shell, arguments)
+        return None
 
-    async def tell_subagent(self, arguments: str) -> schema.PromptResponse:
+    async def _stop_shell(self, arguments: str) -> schema.PromptResponse:
+        """Stop a background command, or tell the user why it cannot be stopped."""
+        try:
+            await self._runtime.shells.stop(arguments.strip())
+        except ShellStopError as exc:
+            await self._deliver_notice(
+                "No command was stopped", severity="warning", description=str(exc)
+            )
+        await self._runtime.delivery.flush()
+        return schema.PromptResponse(stop_reason="end_turn")
+
+    async def _tell_subagent(self, arguments: str) -> schema.PromptResponse:
         """Send the user's message to a subagent, or tell the user why it cannot be sent."""
         words = arguments.split(maxsplit=1)
         try:
@@ -194,15 +228,15 @@ class SessionCommandsController(Generic[AgentDepsT, OutputDataT]):
     async def report_failed_wake(self, error: Exception) -> None:
         """Tell the user that the agent could not continue with a background result."""
         await self._deliver_notice(
-            "Could not continue with a background subagent's result",
+            "Could not continue with a background result",
             severity="error",
             description=f"{str(error).rstrip('.')}. Send a message to try again.",
         )
 
-    async def report_held_results(self) -> None:
+    async def report_held_results(self, source: str) -> None:
         """Tell the user that background results wait because the usage limits are reached."""
         await self._deliver_notice(
-            "A background subagent finished after the usage limit was reached",
+            f"{source} finished after the usage limit was reached",
             severity="warning",
             description="Send a message to continue with its result.",
         )

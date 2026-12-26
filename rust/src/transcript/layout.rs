@@ -354,7 +354,8 @@ impl Transcript {
             return false;
         };
         self.entries[index].expanded = true;
-        self.measured = self.measured.min(index);
+        let first = self.actions.reveal(index).unwrap_or(index);
+        self.measured = self.measured.min(first);
         self.measure();
         self.top = self.entry_start(index);
         self.following = false;

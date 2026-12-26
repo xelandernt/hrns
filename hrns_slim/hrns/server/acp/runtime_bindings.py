@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, Generator
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults
@@ -71,10 +72,10 @@ def bind_session_run(
     async def handle_stream(
         call_id_path: tuple[str, ...],
         _agent_path: tuple[str, ...],
-        _child_ctx: RunContext[object],
+        child_ctx: RunContext[object],
         events: AsyncIterable[AgentStreamEvent],
     ) -> None:
-        await registry.stream_events(call_id_path, events)
+        await registry.stream_events(call_id_path, events, partial(runtime.shells.track, child_ctx))
 
     async def handle_deferred(
         call_id_path: tuple[str, ...],

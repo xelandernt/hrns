@@ -48,7 +48,7 @@ from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage
-from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
+from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend, Workspace
 from pydantic_ai_harness.sub_agents import (
     SELF_AGENT_NAME,
     DelegationTaskEvent,
@@ -251,9 +251,11 @@ async def report_background_delegation(event: DelegationTaskEvent) -> None:
     )
 
 
-def _outlives_run(workspace: Workspace) -> bool:
-    """Whether a child may keep using ``workspace`` after the parent's run has ended."""
-    return not workspace.attached or isinstance(workspace.backend, LocalWorkspaceBackend)
+def outlives_run(workspace: Workspace) -> bool:
+    """Whether work may keep using ``workspace`` after the run that started it has ended."""
+    return not workspace.attached or isinstance(
+        workspace.backend, (LocalWorkspaceBackend, WindowsWorkspaceBackend)
+    )
 
 
 @contextmanager
@@ -482,7 +484,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
                 "parallel investigation; a sub-agent starts from a fresh context and re-explores "
                 "the repository, multiplying latency and cost."
             ]
-            if _background_tasks.get() is not None and _outlives_run(ctx.workspace):
+            if _background_tasks.get() is not None and outlives_run(ctx.workspace):
                 parts.append(
                     f"`{self._tool_name}` runs the sub-agent in the background by default: it "
                     "returns a receipt at once and you can continue with other work. The result "
@@ -518,7 +520,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
     ) -> list[ToolDefinition]:
         in_child = _active_delegation.get() is not None
         has_model_context = not in_child and _model_context.get() is not None
-        can_background = _background_tasks.get() is not None and _outlives_run(ctx.workspace)
+        can_background = _background_tasks.get() is not None and outlives_run(ctx.workspace)
         updated: list[ToolDefinition] = []
         for tool_def in tool_defs:
             if tool_def.name == LIST_MODELS_TOOL_NAME:
@@ -700,7 +702,7 @@ class _DelegationController(AbstractCapability[AgentDepsT]):
             and current is None
             and output is None
             and current_code_script() is None
-            and _outlives_run(ctx.workspace)
+            and outlives_run(ctx.workspace)
             else None
         )
         if resume is not None and tasks is None:

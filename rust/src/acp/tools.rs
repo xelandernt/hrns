@@ -210,6 +210,7 @@ pub(super) fn text_update(
                 raw_input: call.raw_input,
                 raw_output: call.raw_output,
                 exit_code,
+                background: false,
             };
             let event = state.event(&id);
             tools.insert(id, state);
@@ -383,6 +384,7 @@ pub(super) fn subagent_stream_update(
                 raw_input: call.raw_input,
                 raw_output: call.raw_output,
                 exit_code,
+                background: false,
             };
             let display = state.display();
             tools.insert(id.clone(), state);
@@ -444,6 +446,7 @@ pub(super) struct ToolState {
     raw_input: Option<serde_json::Value>,
     raw_output: Option<serde_json::Value>,
     exit_code: Option<i64>,
+    background: bool,
 }
 
 impl ToolState {
@@ -496,6 +499,10 @@ impl ToolState {
         if let Some(exit_code) = shell_exit_code(update.meta.as_ref()) {
             self.exit_code = Some(exit_code);
         }
+        // The `shell` tool returned while its command keeps running.
+        self.background |= self.status == ToolCallStatus::InProgress
+            && self.raw_output.is_some()
+            && self.tool_name() == "shell";
     }
 
     fn tool_name(&self) -> &str {
@@ -541,6 +548,7 @@ impl ToolState {
             status: self.status,
             kind: self.kind,
             shell: false,
+            background: false,
             edit: self.is_edit(),
             input: input_blocks,
             changes: if diffs.is_empty() {
@@ -635,6 +643,7 @@ impl ToolState {
             status: self.status,
             kind: Some(ToolKind::Execute),
             shell: true,
+            background: self.background,
             edit: false,
             input: Vec::new(),
             changes: Vec::new(),

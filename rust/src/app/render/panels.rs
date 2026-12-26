@@ -375,7 +375,7 @@ impl App {
                 left_budget,
             );
         }
-        let background = self.shell.running_in_background();
+        let background = self.background_shells();
         if background > 0 {
             append_status_field(
                 &mut left,

@@ -118,6 +118,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._detached: set[asyncio.Task[None]] = set()
         runtime.on_state = self._publish
         runtime.subagents.on_result = self._wake
+        runtime.shells.on_result = self._wake
         runtime.subagents.run_detached = self._run_detached
         runtime.take_steering = self._take_steering
 
@@ -143,14 +144,18 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         return "waiting" if self._runtime.interactions.waiting else "running"
 
     def has_background_work(self) -> bool:
-        """Return whether subagents run that no turn waits for."""
-        return self._runtime.subagents.has_running()
+        """Return whether subagents or shell commands run that no turn waits for."""
+        return self._runtime.subagents.has_running() or self._runtime.shells.has_running()
 
     def _has_work(self) -> bool:
-        return bool(self._queue) or self._runtime.subagents.has_result()
+        return (
+            bool(self._queue)
+            or self._runtime.subagents.has_result()
+            or self._runtime.shells.has_result()
+        )
 
     def _wake(self) -> None:
-        """Start a turn for a finished background subagent, unless one is running."""
+        """Start a turn for a background result, unless one is running."""
         if self._closed or self._worker is not None or not self._has_work():
             return
         self._publish()
@@ -278,12 +283,11 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
             (schema.TextContentBlock(text=prompt),) if isinstance(prompt, str) else tuple(prompt)
         )
         handle = self._new_handle(blocks, principal)
-        tell = self._runtime.commands.match_tell(blocks)
-        if tell is not None:
-            # A subagent gets its message at once, whatever the main agent is doing.
+        immediate = self._runtime.commands.match_immediate(blocks)
+        if immediate is not None:
             self._principal = principal
             self._context = copy_context()
-            self._run_detached(self._tell(handle, tell))
+            self._run_detached(self._answer(handle, immediate))
             return handle
         if (
             steer
@@ -298,9 +302,13 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
         self._start_worker()
         return handle
 
-    async def _tell(self, handle: TurnHandle[OutputDataT], arguments: str) -> None:
+    async def _answer(
+        self,
+        handle: TurnHandle[OutputDataT],
+        command: Callable[[], Awaitable[schema.PromptResponse]],
+    ) -> None:
         try:
-            response = await self._runtime.commands.tell_subagent(arguments)
+            response = await command()
         except asyncio.CancelledError:
             handle._future.set_result(TurnResult("cancelled"))
             raise
@@ -445,6 +453,7 @@ class Session(Generic[PrincipalT, AgentDepsT, OutputDataT]):
                 task.cancel()
             await asyncio.gather(*self._detached, return_exceptions=True)
         await self._runtime.subagents.close()
+        await self._runtime.shells.close()
         await self._runtime.flush_persistence()
         await self._runtime.close_delivery()
         if self._runtime.observer is not None:

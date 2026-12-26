@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Generic
 from uuid import uuid4
@@ -24,7 +25,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness.compaction import resolve_context_window
-from pydantic_ai_harness.shell import CommandFinishedEvent
+from pydantic_ai_harness.shell import CommandBackgroundedEvent, CommandFinishedEvent
 
 from hrns.server.capabilities import (
     CompactionCancelled,
@@ -340,6 +341,7 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
             )
             await self._runtime.send_update(turn, plan_update)
         elif isinstance(event, NestedToolCompleted):
+            shell_outcome = turn.shell_outcomes.pop(event.call.tool_call_id, None)
             for update in settle_nested_tool(
                 event.call,
                 event.script_id,
@@ -348,13 +350,21 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                 lambda call: self.tool_call_fields(call, turn.cwd, default_kind=None),
                 started=turn.started,
                 resulted=turn.resulted,
-                shell_outcome=turn.shell_outcomes.pop(event.call.tool_call_id, None),
+                shell_outcome=shell_outcome,
             ):
                 await self._runtime.send_update(turn, update)
+            if shell_outcome is not None:
+                shell_outcome.mark_shown()
         elif isinstance(event, CommandFinishedEvent):
             if event.tool_call_id is not None:
                 turn.shell_outcomes[event.tool_call_id] = _ShellOutcome(
                     pid=event.pid, exit_code=event.exit_code
+                )
+        elif isinstance(event, CommandBackgroundedEvent):
+            shell = self._runtime.shells.find(event.tool_call_id)
+            if shell is not None and shell.tool_call_id in turn.shell_outcomes:
+                turn.shell_outcomes[shell.tool_call_id] = replace(
+                    turn.shell_outcomes[shell.tool_call_id], followed=shell.shown
                 )
         elif isinstance(event, PartStartEvent):
             part = event.part
@@ -433,3 +443,5 @@ class SessionEventEmitter(Generic[AgentDepsT, OutputDataT]):
                     meta=meta,
                 ),
             )
+            if shell_outcome is not None:
+                shell_outcome.mark_shown()

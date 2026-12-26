@@ -24,6 +24,19 @@ pub(crate) use entry::{inline as inline_markdown, markdown_heading};
 pub(crate) use layout::{CopyRow, VisibleTranscript};
 pub(crate) use layout::{wrap, wrap_up_to, wrap_words};
 
+/// A shell command of the agent that outlived the tool call that started it.
+pub(crate) struct BackgroundCommand<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) header: &'a str,
+    pub(crate) status: ToolCallStatus,
+}
+
+impl BackgroundCommand<'_> {
+    pub(crate) fn running(&self) -> bool {
+        self.status == ToolCallStatus::InProgress
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
     entries: Vec<Entry>,
@@ -136,6 +149,22 @@ impl Transcript {
         self.tool_index(id).is_some()
     }
 
+    /// The shell commands of the agent that outlived their tool calls, oldest first.
+    pub(crate) fn background_commands(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = BackgroundCommand<'_>> {
+        self.entries[self.replay_from.unwrap_or(0)..]
+            .iter()
+            .filter_map(|entry| {
+                let tool = entry.tool.as_ref().filter(|tool| tool.background)?;
+                Some(BackgroundCommand {
+                    id: entry.id.as_deref()?,
+                    header: tool.short.as_deref().unwrap_or(&entry.text),
+                    status: entry.tool_status?,
+                })
+            })
+    }
+
     /// Show a shell command the user ran. It is laid out like a tool call but stays outside the
     /// agent's action blocks, so no details mode hides it.
     pub(crate) fn user_shell(&mut self, id: String, view: ToolView) {
@@ -152,6 +181,7 @@ impl Transcript {
             status,
             kind,
             shell,
+            background,
             subagent,
             blocks,
             preview,
@@ -164,6 +194,7 @@ impl Transcript {
         let detail = plain_text_for_blocks(&blocks);
         let mut tool = ToolMeta {
             kind,
+            background,
             subagent,
             short: crate::acp::short_header(&text),
             preview,
@@ -359,6 +390,7 @@ impl Transcript {
                     status: ToolCallStatus::Pending,
                     kind: request.kind,
                     shell: request.shell,
+                    background: false,
                     subagent: false,
                     blocks: request.detail_blocks.clone(),
                     preview: Vec::new(),

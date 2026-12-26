@@ -83,6 +83,24 @@ impl SessionRunner<'_> {
                         Ok(())
                     })?;
             }
+            Action::StopAgentShell { prompt } => {
+                let told_tx = self.told_tx.clone();
+                self.session
+                    .connection()
+                    .send_request(PromptRequest::new(
+                        self.session.session_id().clone(),
+                        vec![ContentBlock::from(prompt)],
+                    ))
+                    .on_receiving_result(async move |result| {
+                        if let Err(error) = result {
+                            let _ = told_tx.unbounded_send(Event::Warning(format!(
+                                "The command was not stopped: {}",
+                                request_error(&error)
+                            )));
+                        }
+                        Ok(())
+                    })?;
+            }
             Action::SetOption {
                 id,
                 value,

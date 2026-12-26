@@ -11,7 +11,7 @@ from pathlib import Path
 from acp import schema
 from acp.interfaces import Client
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai.capabilities import Hooks, LocalWorkspace
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import (
     CompactionPart,
@@ -25,6 +25,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import DelegationTasks
 
 from hrns.server.acp import (
@@ -49,6 +50,7 @@ from .peer import (
     FAIL_RESULT_FILE,
     FAIL_SETUP_FILE,
     FAIL_SUMMARY_FILE,
+    FINISH_SHELL_FILE,
     HOLD_CHILD_END_FILE,
     HOLD_CHILD_FILE,
     HOLD_MODEL_FILE,
@@ -58,6 +60,11 @@ from .peer import (
 
 #: A prompt that makes the agent compact its context before answering, as a threshold would.
 AUTO_COMPACT_PROMPT = "Compact automatically"
+
+BACKGROUND_COMMAND = (
+    f"echo started; while [ ! -s {FINISH_SHELL_FILE} ]; do sleep 0.05; done; "
+    f"echo finished; exit $(cat {FINISH_SHELL_FILE})"
+)
 
 TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
     "Run permission tool": ("permission_tool", {}),
@@ -75,6 +82,15 @@ TOOL_CALLS: dict[str, tuple[str, dict[str, object]]] = {
     "Delegate and wait": (
         "delegate_task",
         {"agent_name": "self", "task": "Do fixture work", "background": False},
+    ),
+    "Run a background command": (
+        "shell",
+        {"command": BACKGROUND_COMMAND, "mode": "background"},
+    ),
+    "Run a slow command": ("shell", {"command": BACKGROUND_COMMAND, "timeout": 0.5}),
+    "Delegate a background command": (
+        "delegate_task",
+        {"agent_name": "self", "task": "Run a background command", "background": False},
     ),
     "Ask a question": (
         "ask_user_question",
@@ -163,6 +179,12 @@ async def stream(
                 + (" and an earlier result" if earlier else "")
             )
             return
+        ended = re.findall(r"background command with PID \d+ (.+?)\. Its output", str(last.parts))
+        if ended:
+            if (Path(sys.argv[1]) / FAIL_RESULT_FILE).exists():
+                raise ModelHTTPError(500, "fixture")
+            yield f"Told that it {' and '.join(ended)}"
+            return
         for part in last.parts:
             if isinstance(part, UserPromptPart):
                 text = prompt_text(part)
@@ -192,8 +214,8 @@ async def stream(
                     args = {"task_id": task_id, "message": RECALL_MESSAGE}
                     yield {0: DeltaToolCall(name="message_subagent", json_args=json.dumps(args))}
                     return
-                if text in TOOL_CALLS:
-                    name, args = TOOL_CALLS[text]
+                if plain in TOOL_CALLS:
+                    name, args = TOOL_CALLS[plain]
                     if name == "echo":
                         name = echo_name
                     if any(tool.name == name for tool in info.function_tools):
@@ -229,6 +251,8 @@ def factory(session: SessionContext) -> Agent[None, str]:
             Compaction(keep_messages=2),
             Hooks(before_model_request=compact_on_request, after_run=hold_ended_child),
             SubAgents(cwd=session.cwd),
+            LocalWorkspace(session.cwd),
+            Shell(tools=["shell"]),
         ],
     )
 

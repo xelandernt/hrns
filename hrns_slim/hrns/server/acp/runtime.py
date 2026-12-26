@@ -22,7 +22,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import AbstractAgent, ModelRequestNode
-from pydantic_ai.capabilities import AgentNode, Hooks
+from pydantic_ai.capabilities import AbstractCapability, AgentNode, Hooks
 from pydantic_ai.exceptions import ModelConnectionError
 from pydantic_ai.messages import (
     INTERRUPTED_TOOL_RETURN_CONTENT,
@@ -79,6 +79,7 @@ from .runtime_commands import SessionCommandsController
 from .runtime_config import SessionConfigController
 from .runtime_delivery import SessionDelivery
 from .runtime_events import SessionEventEmitter
+from .runtime_shells import SessionShells, ShellReports, has_shell
 from .runtime_types import (
     _MODEL_CONFIG_ID,
     SKILLS_META_KEY,
@@ -189,6 +190,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             ),
         )
 
+        self.shells = SessionShells(self)
+
     @property
     def agent(self) -> AbstractAgent[AgentDepsT, OutputDataT]:
         return self._agent
@@ -205,13 +208,14 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
     def maybe_state(self) -> SessionState[AgentDepsT] | None:
         return self._state
 
+    def _session_capabilities(self) -> Sequence[AbstractCapability[AgentDepsT]]:
+        return (self._state.config.capabilities or ()) if self._state is not None else ()
+
     def active_subagents_capability(self) -> SubAgents[AgentDepsT] | None:
-        extra = (
-            self._state.config.capabilities
-            if self._state is not None and self._state.config.capabilities
-            else ()
-        )
-        return find_subagents(self._agent, extra)
+        return find_subagents(self._agent, self._session_capabilities())
+
+    def has_shell(self) -> bool:
+        return has_shell(self._agent, self._session_capabilities())
 
     async def create(self, session_id: str, cwd: str, config: AcpSessionConfig[AgentDepsT]) -> None:
         choices = self.config.model_choices()
@@ -257,9 +261,16 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         settings_changed = self.config.reconcile_setting_selections(self.state)
         permissions_changed = self.config.reconcile_permission_mode(self.state)
         subagents_lost = self.subagents.finish_lost(self.state)
+        shells_lost = self.shells.finish_lost(self.state)
         if persist:
             await self._save(self.state)
-        elif model_changed or settings_changed or permissions_changed or subagents_lost:
+        elif (
+            model_changed
+            or settings_changed
+            or permissions_changed
+            or subagents_lost
+            or shells_lost
+        ):
             await self.persist(self.state)
 
     @staticmethod
@@ -435,6 +446,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             replay=replay,
             on_reconnect=self.events.reset_usage_cache,
         )
+        await self.shells.resend()
 
     def detach(self) -> None:
         self.delivery.detach()
@@ -516,6 +528,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
             self.live_updates = []
             self.live_subagent_updates = {}
             self.subagents.end_turn()
+            await self.shells.end_turn()
 
     @property
     def code_mode(self) -> bool:
@@ -547,7 +560,8 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
         subagent_registry, usage_limits = await self.subagents.begin_turn(
             turn, prompted=bool(prompt)
         )
-        if not prompt and not self.subagents.has_undelivered():
+        self.shells.begin_turn(turn)
+        if not (prompt or self.subagents.has_undelivered() or self.shells.has_unreported()):
             # A message continued the subagent whose result this turn was started for.
             return schema.PromptResponse(stop_reason="end_turn")
 
@@ -686,6 +700,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                                 conversation_id=state.session_id,
                                 priority="asap",
                             ),
+                            ShellReports(shells=self.shells, turn=turn),
                         ],
                         toolsets=[
                             *(config.toolsets or ()),
@@ -764,6 +779,7 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                 if tail.state == "interrupted" and not tail.parts:
                     partial_history = partial_history[:-1]
             history = repair_messages(partial_history)
+            self.shells.keep_dropped_reports(history)
             last_response = _last_response(history)
             # Providers don't receive the lifecycle state of a partial response.
             history.append(
@@ -830,12 +846,14 @@ class SessionRuntime(Generic[AgentDepsT, OutputDataT]):
                     history = _committable_history(captured, turn.started)
                     self.subagents.keep_dropped_results(captured, history)
                 stop_reason = _usage_limit_stop_reason(exc)
+            self.shells.keep_dropped_reports(history)
         except Exception as exc:
             self._clear_live_history()
             if self.observer is not None:
                 self.observer.interrupted(captured)
             await subagent_registry.cancel_and_drain()
             await self.subagents.abandon_turn()
+            await self.shells.abandon_turn()
             await self.events.fail_outstanding_tool_calls(turn)
             await subagent_registry.finish_active(
                 status="error", error=str(exc) or type(exc).__name__

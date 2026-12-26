@@ -3,15 +3,18 @@
 //! The frontend runs the process; this module owns what the user and the agent see of it. The
 //! agent learns about a command only through ordinary prompt text, so any ACP agent works.
 
+use std::collections::HashSet;
+
 use agent_client_protocol::v1::schema::{ToolCallStatus, ToolKind};
 
 use super::picker::Row;
+use super::subagent_sessions::ChildSession;
 use super::{App, Completion, LocalEffect, QueuedEntry};
-use crate::acp::{ShellExit, ShellUpdate, ToolView, short_header};
+use crate::acp::{Action, ShellExit, ShellUpdate, ToolView, short_header};
 use crate::attachments::ShellResult;
 use crate::highlight::diff::{DetailBlock, sanitize_blocks};
 use crate::tool_input::count_label;
-use crate::transcript::Role;
+use crate::transcript::{BackgroundCommand, Role};
 
 pub(super) const SWITCH_BLOCKED: &str =
     "Stop the shell command or move it to the background (Ctrl+B) first";
@@ -21,8 +24,13 @@ const PREVIEW_LINES: usize = 10;
 /// Bytes of output the agent receives from the start and the end of a long result.
 const AGENT_HEAD_BYTES: usize = 10_000;
 const AGENT_TAIL_BYTES: usize = 20_000;
-/// Finished background commands kept for `/shells`.
+/// Finished background commands kept for `/shells`, of the user and of the agent each.
 const MAX_FINISHED_JOBS: usize = 20;
+
+/// The agent's command that stops one of its background commands.
+const STOP_COMMAND: &str = "/stop-shell";
+/// Marks a `/shells` row as a command of the agent, before the ID of its tool call.
+const AGENT_ROW: &str = "agent:";
 
 const RESULT_PREFIX: &str = "Shell command run by the user: ";
 const RESULT_OPEN: &str = "\n<shell-result status=\"";
@@ -40,6 +48,8 @@ pub(super) struct ShellState {
     next_id: u64,
     foreground: Option<u64>,
     jobs: Vec<Job>,
+    /// Tool calls of the agent's commands that the user asked to stop.
+    stopping_agent: HashSet<String>,
     /// Commands run since launch, oldest first, for completion.
     history: Vec<String>,
 }
@@ -198,6 +208,7 @@ fn shell_view(
         status,
         kind: Some(ToolKind::Execute),
         shell: true,
+        background: false,
         subagent: false,
         blocks,
         preview,
@@ -510,31 +521,120 @@ impl App {
         }
     }
 
-    pub(super) fn shell_picker_rows(&self) -> Vec<Row> {
-        self.shell
-            .background()
+    /// The agent's background commands, with the subagent that ran each, if any. Newest first.
+    fn agent_shells(&self) -> impl Iterator<Item = (Option<&ChildSession>, BackgroundCommand<'_>)> {
+        let children = self.child_sessions.iter().rev().flat_map(|child| {
+            child
+                .transcript
+                .background_commands()
+                .rev()
+                .map(move |command| (Some(child), command))
+        });
+        self.transcript
+            .background_commands()
             .rev()
-            .map(|job| Row {
-                value: job.id.to_string(),
-                label: short_header(&job.command).unwrap_or_else(|| job.command.clone()),
-                detail: if job.running() && !job.stopping {
-                    "Running".into()
-                } else {
-                    capitalize(&job.status(true))
-                },
+            .map(|command| (None, command))
+            .chain(children)
+    }
+
+    /// Commands of the user and the agent that run in the background.
+    pub(super) fn background_shells(&self) -> usize {
+        let agent = self
+            .agent_shells()
+            .filter(|(_, command)| command.running())
+            .count();
+        self.shell.running_in_background() + agent
+    }
+
+    pub(super) fn shell_picker_rows(&self) -> Vec<Row> {
+        let mut finished = 0;
+        // Rows keep their order when a command ends, so the selection stays on the same one.
+        let agent = self
+            .agent_shells()
+            .filter(|(_, command)| {
+                finished += usize::from(!command.running());
+                command.running() || finished <= MAX_FINISHED_JOBS
+            })
+            .map(|(child, command)| Row {
+                value: format!("{AGENT_ROW}{}", command.id),
+                label: command.header.to_owned(),
+                detail: format!(
+                    "{} · {}",
+                    if command.running() && self.shell.stopping_agent.contains(command.id) {
+                        "Stopping".into()
+                    } else {
+                        capitalize(crate::acp::status_label(command.status))
+                    },
+                    child.map_or("agent", |child| child.title.as_str()),
+                ),
                 active: false,
                 session: None,
-            })
-            .collect()
+            });
+        let user = self.shell.background().rev().map(|job| Row {
+            value: job.id.to_string(),
+            label: short_header(&job.command).unwrap_or_else(|| job.command.clone()),
+            detail: if job.running() && !job.stopping {
+                "Running".into()
+            } else {
+                capitalize(&job.status(true))
+            },
+            active: false,
+            session: None,
+        });
+        user.chain(agent).collect()
     }
 
     pub(super) fn view_shell(&mut self, value: &str) {
+        if let Some(id) = value.strip_prefix(AGENT_ROW) {
+            self.view_agent_shell(id);
+            return;
+        }
         let Ok(id) = value.parse() else { return };
         self.show_shell_entry(id);
         self.transcript.reveal_tool(&entry_id(id));
     }
 
+    fn view_agent_shell(&mut self, id: &str) {
+        if self.transcript.reveal_tool(id) {
+            return;
+        }
+        let child = self
+            .agent_shells()
+            .find(|(_, command)| command.id == id)
+            .and_then(|(child, _)| child)
+            .map(|child| child.session_id.clone());
+        if let Some(child) = child
+            && self.child_sessions.open(&child)
+            && let Some(child) = self.child_sessions.active_view_mut()
+        {
+            child.transcript.reveal_tool(id);
+        }
+    }
+
+    fn stop_agent_shell(&mut self, id: &str) {
+        let running = self
+            .agent_shells()
+            .any(|(_, command)| command.id == id && command.running());
+        if !running {
+            return;
+        }
+        if !self.ready || self.agent_command(STOP_COMMAND).is_none() {
+            self.command_status = Some("The agent does not let you stop this command".into());
+            return;
+        }
+        let action = Action::StopAgentShell {
+            prompt: format!("{STOP_COMMAND} {id}"),
+        };
+        if self.actions.unbounded_send(action).is_ok() {
+            self.shell.stopping_agent.insert(id.to_owned());
+        }
+    }
+
     pub(super) fn stop_background_shell(&mut self, value: &str) {
+        if let Some(id) = value.strip_prefix(AGENT_ROW) {
+            self.stop_agent_shell(id);
+            return;
+        }
         if let Ok(id) = value.parse() {
             self.stop_shell(id);
         }

@@ -123,6 +123,10 @@ pub enum Action {
         session_id: String,
         text: String,
     },
+    /// Send the agent's own command that stops one of its background shell commands.
+    StopAgentShell {
+        prompt: String,
+    },
     SetOption {
         id: SessionConfigId,
         value: SessionConfigOptionValue,

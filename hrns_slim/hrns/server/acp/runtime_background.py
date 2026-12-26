@@ -231,6 +231,10 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
         """Return whether subagents are running that no turn waits for."""
         return any(registry.background_task_ids() for registry in self._registries)
 
+    def budget_exhausted(self) -> bool:
+        """Return whether the last prompt's usage limits allow no further turn."""
+        return self._budget.exhausted()
+
     def has_result(self) -> bool:
         """Return whether a background result waits that should start a turn by itself."""
         return bool(self._unannounced_results()) and not self._budget.exhausted()
@@ -349,7 +353,7 @@ class SessionSubagentsController(Generic[AgentDepsT, OutputDataT]):
             return
         if held := self._unannounced_results():
             self._announced.update(task.id for task in held)
-            await self._runtime.commands.report_held_results()
+            await self._runtime.commands.report_held_results("A background subagent")
 
     def _forget_settled_registries(self) -> None:
         self._registries = [

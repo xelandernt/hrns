@@ -496,6 +496,7 @@ impl App {
             status,
             kind: None,
             shell: false,
+            background: false,
             edit: false,
             input,
             changes: Vec::new(),
