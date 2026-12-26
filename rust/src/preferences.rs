@@ -136,6 +136,8 @@ pub struct Preferences {
     pub details: DetailsMode,
     /// Mirror the session title into the terminal window/tab title (native TUI only).
     pub terminal_title: bool,
+    /// Let the agent respond to a `!` shell command without a further message.
+    pub respond_to_shell_commands: bool,
     pub theme: Option<String>,
 }
 
@@ -147,6 +149,7 @@ impl Default for Preferences {
             show_thoughts: true,
             details: DetailsMode::default(),
             terminal_title: true,
+            respond_to_shell_commands: true,
             theme: None,
         }
     }

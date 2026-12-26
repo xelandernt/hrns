@@ -115,7 +115,7 @@ Each [`add_agent()`][hrns.server.acp.host.AcpServer.add_agent] call returns a ty
 | `attachment_config` | `None` | Per-attachment `(`[`AcpSession`][hrns.server.acp.session.AcpSession]`) -> `[`AcpAttachmentConfig`][hrns.server.acp.session.AcpAttachmentConfig] hook for client toolsets |
 | `permission_policy` | `None` | [`PermissionPolicy`][hrns.server.acp.permission.PermissionPolicy] scoping remembered "always" approvals |
 | `permission_modes` | `("ask", "reads", "all")` | Allowed `permissions` config option values (`()` disables the option) |
-| `usage_limits` | `None` | Pydantic AI `UsageLimits` applied to every run |
+| `usage_limits` | `None` | Pydantic AI `UsageLimits` applied to every run. [Background subagents](subagents.md#background-and-foreground) and the turns their results start share the limits of the prompt |
 | `tool_presenter` | `None` | [`ToolCallPresenter`][hrns.server.acp.presentation.ToolCallPresenter] customizing ACP tool-call UI |
 | `mcp_capabilities` | `None` | Advertised client MCP transports (requires `attachment_config`) |
 

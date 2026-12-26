@@ -117,7 +117,7 @@ Press ++ctrl+g++ or run `/agents` to open the Agents view.
 - Turns keep running in the background when you switch sessions or exit the terminal.
 - The Agents view shows which sessions are running, waiting for approval/input, or open in another terminal.
 - `/new` starts a fresh session in the current workspace; `/new /path/to/workspace` opens one in another directory.
-- `/fork` branches cleanly from the last completed turn (even while a turn is running in the background, via ACP session cursors), `/rename <title>` sets a persistent title, `/close` stops and detaches the live session, and `/delete [id]` deletes a stored session.
+- `/fork` branches cleanly from the last completed turn (even while a turn is running in the background, via ACP session cursors), `/rename <title>` sets a persistent title, `/close` stops and detaches the live session (cancel its running subagents first), and `/delete [id]` deletes a stored session.
 
 ## Mentions & completions
 
@@ -179,8 +179,47 @@ When a tool inside `run_code` needs approval, the TUI shows the script and the
 pending tool together. Press ++tab++ to switch panes and ++page-up++ or
 ++page-down++ to scroll. The approval choices stay below the previews.
 - `/skills`, `/subagents`, `/subagents roles`, `/subagent [name]` — browse skills and drill into child subagent transcripts
+  (subagents run in the background by default: the status bar counts them, type in a subagent's view to message it, and press ++ctrl+x++ there to cancel it)
 - `/agent <command>` — invoke an agent-advertised slash command whose name collides with a local TUI command
 - `/help` — show all local and agent-advertised commands
+
+### Shell mode
+
+Type `!` in an empty composer to run a shell command in the session workspace instead of
+sending a message:
+
+```text
+!cargo test
+```
+
+The command runs without an approval prompt. When it finishes, the agent receives the
+command and its output and responds, which costs the same as a normal message. To add the
+output to your next message without a response, turn off **Shell responses** in `/settings`
+or set [`respond_to_shell_commands`](configuration.md#tui) to `false`.
+
+- ++esc++ or ++ctrl+c++ stops the command. The agent sees the partial output with your next message.
+- ++ctrl+b++ moves the command to the background so you can keep chatting. `/shells` lists background commands; press ++enter++ to view output or ++x++ to stop one. Quitting hrns stops the ones you started. A process you start with `&` is not tracked and keeps running, so use ++ctrl+b++ instead.
+- ++tab++ completes paths that contain a slash and commands you ran earlier since starting hrns.
+- ++esc++, ++backspace++ or ++ctrl+u++ on an empty prompt leaves shell mode.
+- Commands and messages entered while something is running wait in the queue.
+
+Each command starts in the workspace, so `cd` does not carry over to the next one. Commands
+get no keyboard input, so interactive programs such as `vim` do not work. Shell mode is
+unavailable on remote connections and in the browser.
+
+### Background commands of the agent
+
+The agent can leave a command such as a dev server running and go on with its work. The command's
+entry in the transcript shows its latest output until it ends, and the status bar counts it.
+`/shells` lists the agent's commands next to your own: press ++enter++ to view the output or
+++x++ to stop one.
+
+The agent continues by itself when a command finishes. If you stop one, it finds out with your
+next message. Pressing ++esc++ stops the agent but not its background commands.
+
+Commands keep running when you quit the TUI, and keep the local server running with them. `/close`
+and `hrns stop` stop them. After `hrns stop --force` or a crash they are left running, and hrns no
+longer follows them.
 
 ## Keyboard shortcuts
 
@@ -188,17 +227,18 @@ pending tool together. Press ++tab++ to switch panes and ++page-up++ or
 | --- | --- |
 | ++tab++ | Complete command, file, skill, or subagent |
 | ++ctrl+g++ | Open Agents / sessions view |
-| ++ctrl+b++ | Toggle sidebar (MCP health, session info) |
+| ++exclam++ | Enter [shell mode](#shell-mode) from an empty composer |
+| ++ctrl+b++ | Toggle sidebar (MCP health, session info), or move a running shell command to the background |
 | ++ctrl+o++ | Toggle all tool output panels |
 | ++ctrl+r++ | Reconnect after a dropped connection |
 | ++shift+left++ | Pull the last locally queued follow-up back into an empty composer |
-| ++esc++ | Close a picker/overlay, return from a subagent view, or cancel the active turn |
+| ++esc++ | Close a picker/overlay, return from a subagent view, stop a shell command, or cancel the active turn |
 | ++shift+up++ / ++shift+down++ / Wheel | Scroll the transcript |
 | ++page-up++ / ++page-down++ | Scroll the plan panel (or the transcript when closed) |
 
 ## Local daemon lifecycle
 
-The built-in local server exits automatically five seconds after the last client disconnects and all runs finish. Manage it manually when needed:
+The built-in local server exits automatically five seconds after the last client disconnects and all runs, background subagents and [background commands of the agent](#background-commands-of-the-agent) finish. Manage it manually when needed:
 
 ```sh
 hrns stop            # graceful shutdown (disconnects clients, cancels active runs)

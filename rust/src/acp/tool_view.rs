@@ -16,6 +16,8 @@ pub struct ToolDisplay {
     pub status: ToolCallStatus,
     pub kind: Option<ToolKind>,
     pub shell: bool,
+    /// Whether the command outlived its call and runs, or ran, in the background.
+    pub background: bool,
     /// Whether the call's result is its file changes, so that once it has finished the
     /// text it printed is left out.
     pub edit: bool,
@@ -38,6 +40,10 @@ pub struct ToolView {
     pub status: ToolCallStatus,
     pub kind: Option<ToolKind>,
     pub shell: bool,
+    /// Whether the command outlived its call and runs, or ran, in the background.
+    pub background: bool,
+    /// Whether the call runs a subagent, which may outlive the turn.
+    pub subagent: bool,
     /// Everything an expanded row and the approval prompt show.
     pub blocks: Vec<DetailBlock>,
     /// The few result lines a collapsed row shows.
@@ -257,6 +263,16 @@ impl ToolDisplay {
                 // The opening brackets of pretty-printed JSON say nothing, so a long
                 // value previews as the start of its one-line form.
                 Some(compact) => (vec![DetailBlock::Json(compact.clone())], total, 1),
+                None if self.background && total > shown => {
+                    // A command that keeps writing is best judged by its latest output.
+                    let hidden = total - shown;
+                    let mut lines = vec![format!(
+                        "… +{}",
+                        count_label(hidden, "earlier line", "earlier lines")
+                    )];
+                    lines.extend(output.lines().skip(hidden).map(str::to_owned));
+                    (vec![output_block(lines.join("\n"))], total, total)
+                }
                 None => {
                     let lines: Vec<&str> = output.lines().take(shown).collect();
                     (vec![output_block(lines.join("\n"))], total, shown)
@@ -286,7 +302,9 @@ impl ToolDisplay {
             header,
             status: self.status,
             kind: self.kind,
+            subagent: self.subagent_session_id.is_some(),
             shell: self.shell,
+            background: self.background,
             blocks,
             preview,
             summary: self.summary,

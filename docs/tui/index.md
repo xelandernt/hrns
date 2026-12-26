@@ -23,6 +23,7 @@ Choose the client surface that fits where the user or automation runs:
 | Client-hosted MCP over ACP | Supported (Rust: stdio, Streamable HTTP) | Supported (Python: stdio, HTTP, SSE) | Not supported |
 | Form elicitation (`ask_user_question`) | Supported | Supported (`--answer` / policy) | Supported |
 | Local working-tree `/diff` | Supported (local connections) | Not supported | Not supported |
+| Shell mode (`!<command>`) | Supported (local connections) | Not supported | Not supported |
 | Published platforms | Linux x64 glibc, macOS arm64/x64, Windows x64 | Any Python 3.11+ | Any modern browser (WASM) |
 
 ## Get started

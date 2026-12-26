@@ -95,6 +95,8 @@ class TurnService:
         if revision <= self._revisions.get(session_id, -1):
             return
         self._revisions[session_id] = revision
+        outcome = state.get("lastOutcome")
+        last_outcome = outcome if isinstance(outcome, str) else None
         previous = self._active.get(session_id)
         self._active[session_id] = turn_id
         if turn_id is not None and turn_id != previous:
@@ -103,15 +105,16 @@ class TurnService:
         elif turn_id is None and previous is not None:
             completed_turn = self._prompt_completed.pop(session_id, None)
             if not self._pending.get(session_id) and completed_turn != previous:
-                outcome = state.get("lastOutcome")
                 self.client.bus.publish(
-                    TurnCompleted(
-                        session_id=session_id,
-                        stop_reason=outcome if isinstance(outcome, str) else "end_turn",
-                    )
+                    TurnCompleted(session_id=session_id, stop_reason=last_outcome or "end_turn")
                 )
         self.client.bus.publish(
-            SessionExecutionState(session_id=session_id, status=str(status), turn_id=turn_id)
+            SessionExecutionState(
+                session_id=session_id,
+                status=str(status),
+                turn_id=turn_id,
+                last_outcome=last_outcome,
+            )
         )
 
     def check_prompt_capabilities(self, blocks: Sequence[PromptBlock]) -> None:
@@ -210,9 +213,7 @@ class TurnService:
             )
             raise ConnectionLost(detail) from exc
         await client.drain_events()
-        if client._pending_interaction_error is not None:
-            interaction = client._pending_interaction_error
-            client._pending_interaction_error = None
+        if (interaction := client.take_interaction_error()) is not None:
             client.bus.publish(
                 TurnCompleted(
                     session_id=session_id,

@@ -15,7 +15,7 @@ from hrns.server._types import PrincipalT
 from hrns.server.capabilities import PlanItem
 from hrns.shared.config import PermissionMode
 
-from .session import SessionUpdate, StoredCursor
+from .session import SessionUpdate, StoredCursor, StoredSubagent
 
 PrincipalT_contra = TypeVar("PrincipalT_contra", contravariant=True)
 
@@ -44,6 +44,8 @@ class StoredSession:
     subagent_updates: dict[str, list[SessionUpdate]] = field(
         default_factory=dict[str, list[SessionUpdate]]
     )
+    #: Finished background subagents that a message can continue, keyed by child session id.
+    subagents: dict[str, StoredSubagent] = field(default_factory=dict[str, StoredSubagent])
     #: Persisted ACP session cursors enabling ``session/fork(cursor_id=...)`` and replay.
     cursors: list[StoredCursor] = field(default_factory=list[StoredCursor])
     model: str | None = None

@@ -283,7 +283,7 @@ impl App {
         } else {
             "saved default"
         };
-        vec![
+        let mut rows = vec![
             Row {
                 value: "theme".into(),
                 label: format!("Theme · {}", self.theme),
@@ -326,7 +326,20 @@ impl App {
                 active: false,
                 session: None,
             },
-        ]
+        ];
+        if cfg!(not(target_family = "wasm")) {
+            rows.push(Row {
+                value: "shell-responses".into(),
+                label: format!(
+                    "Shell responses · {}",
+                    on_off(self.preferences.respond_to_shell_commands)
+                ),
+                detail: "Let the agent respond when a ! command finishes".into(),
+                active: false,
+                session: None,
+            });
+        }
+        rows
     }
 
     pub(super) fn cycle_setting(&mut self, setting: &str) {
@@ -369,6 +382,10 @@ impl App {
                 self.apply_details(next);
             }
             "tools" => self.transcript.toggle_tools(),
+            "shell-responses" => {
+                self.preferences.respond_to_shell_commands ^= true;
+                self.save_preferences();
+            }
             _ => {}
         }
     }

@@ -76,7 +76,7 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
         *,
         child: ActiveSubagentSession | None = None,
     ) -> _InteractionT:
-        registry = self._runtime.active_subagents if child is not None else None
+        registry = self._runtime.subagents.registry(child.session_id) if child is not None else None
         if self._runtime.interactions.begin_wait():
             self._runtime.on_state()
         if registry is not None and child is not None:
@@ -106,17 +106,10 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
         self,
         turn: _TurnState,
         state: SessionState[AgentDepsT],
-        call_id_path: tuple[str, ...],
+        child: ActiveSubagentSession | None,
         requests: DeferredToolRequests,
     ) -> DeferredToolResults:
         """Resolve one child subagent's deferred tool calls on its own ACP child session."""
-        root_call_id = call_id_path[0] if call_id_path else None
-        registry = self._runtime.active_subagents
-        child = (
-            registry.by_tool_call(root_call_id)
-            if registry is not None and root_call_id is not None
-            else None
-        )
         return await self._resolve_deferred_for_session(turn, state, requests, child=child)
 
     async def _resolve_deferred_for_session(
@@ -133,7 +126,7 @@ class SessionApprovalsController(Generic[AgentDepsT, OutputDataT]):
         denied = child.denied if child is not None else turn.denied
         announced_status = child.announced_status if child is not None else turn.announced_status
         target_cwd = child.cwd if child is not None else turn.cwd
-        can_prompt_child = child is None or self._runtime.delivery.supports_subagent_sessions()
+        can_prompt_child = child is None or self._runtime.subagents.client_shows_subagents()
 
         if requests.calls:
             results.calls.update(

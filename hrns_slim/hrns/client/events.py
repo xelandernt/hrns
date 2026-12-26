@@ -149,6 +149,8 @@ class SessionExecutionState:
     session_id: str
     status: str
     turn_id: str | None
+    #: How the last turn ended, as the server reports it.
+    last_outcome: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

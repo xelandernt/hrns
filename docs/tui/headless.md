@@ -76,6 +76,12 @@ hrns run --attach diagram.png --answer env=staging --timeout 120 "review this ch
 hrns run --resume <session-id> "apply the second recommendation"
 ```
 
+A run ends once its background [subagents](../runtime/subagents.md#background-and-foreground) have
+finished and the agent has used their results. `--timeout` covers the whole time and cancels them.
+If the agent fails while it continues with a result, the run exits with code `1`.
+A run does not wait for shell commands that the agent left running in the background. They stop
+when it ends, except on a remote server, where the session stays open.
+
 !!! warning "Headless runs never silently approve interactions"
     Without `--allow-all` or `--deny-all`, a tool permission request or elicitation exits with code `3` (`interaction-required`) while retaining the session so you can inspect or resume it.
 

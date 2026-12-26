@@ -48,14 +48,31 @@ struct Terminal {
     status: Option<Exit>,
 }
 
-struct TerminalOutput {
+/// The most recent output of a process, up to a byte limit.
+pub(crate) struct TerminalOutput {
     bytes: VecDeque<u8>,
     truncated: bool,
     limit: usize,
+    received: u64,
 }
 
 impl TerminalOutput {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            truncated: false,
+            limit,
+            received: 0,
+        }
+    }
+
+    /// How many bytes the process has written in total.
+    pub(crate) fn received(&self) -> u64 {
+        self.received
+    }
+
     fn append(&mut self, chunk: &[u8]) {
+        self.received += chunk.len() as u64;
         let overflow = (self.bytes.len() + chunk.len()).saturating_sub(self.limit);
         let discard = overflow.min(self.bytes.len());
         self.bytes.drain(..discard);
@@ -63,7 +80,7 @@ impl TerminalOutput {
         self.truncated |= overflow > 0;
     }
 
-    fn snapshot(&mut self) -> (String, bool) {
+    pub(crate) fn snapshot(&mut self) -> (String, bool) {
         let bytes = self.bytes.make_contiguous();
         let start = if self.truncated {
             // A byte limit can bisect the first retained UTF-8 character.
@@ -219,11 +236,7 @@ impl ClientIo {
             .spawn()
             .map_err(|error| format!("{command}: {error}"))?;
         let pid = child.id();
-        let output = Arc::new(Mutex::new(TerminalOutput {
-            bytes: VecDeque::new(),
-            truncated: false,
-            limit,
-        }));
+        let output = Arc::new(Mutex::new(TerminalOutput::new(limit)));
         capture_output(child.stdout.take(), &output);
         capture_output(child.stderr.take(), &output);
         self.next_terminal = self.next_terminal.wrapping_add(1);
@@ -407,10 +420,14 @@ impl Drop for ClientIo {
     }
 }
 
-fn capture_output(reader: Option<impl Read + Send + 'static>, output: &Arc<Mutex<TerminalOutput>>) {
-    let Some(mut reader) = reader else { return };
+/// Copy `reader` into `output` on a thread that ends when the stream closes.
+pub(crate) fn capture_output(
+    reader: Option<impl Read + Send + 'static>,
+    output: &Arc<Mutex<TerminalOutput>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let mut reader = reader?;
     let output = Arc::clone(output);
-    std::thread::spawn(move || {
+    Some(std::thread::spawn(move || {
         let mut chunk = [0u8; 64 * 1024];
         loop {
             let read = match reader.read(&mut chunk) {
@@ -422,7 +439,7 @@ fn capture_output(reader: Option<impl Read + Send + 'static>, output: &Arc<Mutex
             let Ok(mut output) = output.lock() else { break };
             output.append(&chunk[..read]);
         }
-    });
+    }))
 }
 
 fn refresh_status(terminal: &mut Terminal) -> Option<Exit> {
@@ -460,7 +477,7 @@ fn terminate(terminal: &mut Terminal) {
     });
 }
 
-fn exit_of(status: std::process::ExitStatus) -> Exit {
+pub(crate) fn exit_of(status: std::process::ExitStatus) -> Exit {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;

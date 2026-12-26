@@ -375,6 +375,27 @@ impl App {
                 left_budget,
             );
         }
+        let background = self.background_shells();
+        if background > 0 {
+            append_status_field(
+                &mut left,
+                Line::from(format!("{background} in background · /shells")),
+                left_budget,
+            );
+        }
+        let subagents = self.child_sessions.running();
+        if subagents > 0 {
+            let noun = if subagents == 1 {
+                "subagent"
+            } else {
+                "subagents"
+            };
+            append_status_field(
+                &mut left,
+                Line::from(format!("{subagents} {noun} running · /subagents")),
+                left_budget,
+            );
+        }
 
         let effort = self
             .options

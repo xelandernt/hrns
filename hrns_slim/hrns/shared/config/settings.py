@@ -176,6 +176,7 @@ class TuiSettings(BaseModel):
     show_thoughts: bool = True
     details: Literal["on", "less", "off"] = "off"
     terminal_title: bool = True
+    respond_to_shell_commands: bool = True
 
 
 class ThinkingSettings(BaseModel):

@@ -11,6 +11,10 @@ use super::{
 
 impl App {
     pub(super) fn refresh_completion(&mut self) {
+        if self.draft.is_shell() {
+            self.completion = self.shell_completion();
+            return;
+        }
         #[cfg(not(target_family = "wasm"))]
         if let Some(completion) = self.file_completion() {
             self.completion = Some(completion);
@@ -194,7 +198,7 @@ impl App {
             self.insert_file_reference(file.range, &suggestion.insert);
             return;
         }
-        if completion.replace_from == 0 {
+        if completion.replace_from == 0 && !self.draft.is_shell() {
             self.draft.set_text(&suggestion.insert);
         } else {
             self.draft

@@ -116,6 +116,7 @@ Terminal preferences owned by the native client and updated in `config.toml` as 
 | `show_thoughts` | bool | `true` | Whether reasoning blocks are expanded |
 | `details` | `"on"`, `"less"`, or `"off"` | `"off"` | Default agent action visibility (`/details always-on`, `always-less`, or `always-off`) |
 | `terminal_title` | bool | `true` | Set the terminal window/tab title to `hrns \| <session title>` (reset on exit) |
+| `respond_to_shell_commands` | bool | `true` | Whether the agent responds when a `!` [shell command](getting-started.md#shell-mode) finishes. `false` adds the output to your next message instead |
 
 !!! note "How `client_io` interacts with agents"
     `client_io` advertises ACP client capabilities (`fs/read_text_file`, `fs/write_text_file`,

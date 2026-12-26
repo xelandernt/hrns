@@ -137,6 +137,11 @@ impl App {
             self.command_status = Some("There is no current session to fork".into());
             return;
         }
+        if self.shell.in_foreground() {
+            self.transcript
+                .push(Role::Warning, super::shell::SWITCH_BLOCKED.into());
+            return;
+        }
         let mid_turn = self.turns > 0 || self.remote_busy();
         let cursor_id = if mid_turn {
             let Some(cursor) = self
@@ -237,6 +242,8 @@ impl App {
     pub(super) fn session_switch_blocker(&self) -> Option<&'static str> {
         if self.preparing_switch || self.forking || (self.transcript.replaying() && !self.ready) {
             Some("Wait for the current session to connect")
+        } else if self.shell.in_foreground() {
+            Some(super::shell::SWITCH_BLOCKED)
         } else if self.pending_code_mode_blocks_switch() {
             Some("Wait for the Code Mode change to finish")
         } else if self.attachment_reads > 0 {
@@ -269,6 +276,7 @@ impl App {
                 draft: std::mem::replace(&mut self.draft, input.draft),
                 queue: std::mem::replace(&mut self.queue, input.queue),
                 attachments: std::mem::replace(&mut self.attachments, input.attachments),
+                shell_context: std::mem::replace(&mut self.shell_context, input.shell_context),
             },
         );
         self.completion = None;
@@ -402,6 +410,18 @@ impl App {
             );
             return;
         }
+        if closing_current && self.child_sessions.running() > 0 {
+            self.transcript.push(
+                Role::Warning,
+                "Cancel the running subagents before closing their session · /subagents".into(),
+            );
+            return;
+        }
+        if closing_current && self.shell.in_foreground() {
+            self.transcript
+                .push(Role::Warning, super::shell::SWITCH_BLOCKED.into());
+            return;
+        }
         if self
             .actions
             .unbounded_send(Action::CloseSession(id))
@@ -428,6 +448,8 @@ impl App {
             Some("Connect before deleting a session")
         } else if !self.features.delete {
             Some("The agent does not advertise session/delete")
+        } else if self.session.as_deref() == Some(id) && self.shell.in_foreground() {
+            Some(super::shell::SWITCH_BLOCKED)
         } else if self.session.as_deref() == Some(id) && !self.can_switch() {
             Some("Stop the running turn before deleting its session")
         } else {
@@ -852,6 +874,7 @@ impl App {
         Prompt {
             meta: (!meta.is_empty()).then(|| Box::new(meta)),
             text,
+            context: Vec::new(),
             attachments: Vec::new(),
         }
     }
@@ -868,9 +891,13 @@ impl App {
         }
     }
 
-    pub(super) fn send_prompt(&mut self, prompt: Prompt) -> Result<(), Prompt> {
+    pub(super) fn send_prompt(&mut self, mut prompt: Prompt) -> Result<(), Prompt> {
         if self.preparing_switch || self.forking {
             return Err(prompt);
+        }
+        // Agents recognize a slash command by how the prompt starts, so results wait past it.
+        if !prompt.text.starts_with('/') {
+            prompt.context = std::mem::take(&mut self.shell_context);
         }
         let prompt_id = self.next_prompt_id;
         self.next_prompt_id = self.next_prompt_id.wrapping_add(1);
@@ -878,8 +905,10 @@ impl App {
             id: prompt_id,
             text: prompt.text.clone(),
             attachments: prompt.attachments.clone(),
+            context: prompt.context.clone(),
             echoed_message_id: None,
         });
+        let results = prompt.context.clone();
         let displayed = (!self.features.prompt_echo).then(|| {
             let mut displayed = prompt.text.clone();
             for attachment in &prompt.attachments {
@@ -891,18 +920,24 @@ impl App {
             id: prompt_id,
             prompt,
         }) {
-            let Action::Prompt { prompt, .. } = error.into_inner() else {
+            let Action::Prompt { mut prompt, .. } = error.into_inner() else {
                 unreachable!()
             };
+            self.shell_context
+                .splice(..0, std::mem::take(&mut prompt.context));
             return Err(prompt);
         }
         if self.turns == 0 {
             self.committed_entries = self.transcript.entry_count();
         }
+        self.restore_shell_entries(&results);
         if let Some(pending) = pending_entry {
             self.pending_prompts.push_back(pending);
         } else if let Some(displayed) = displayed {
-            self.transcript.push(Role::User, displayed);
+            // Shell results are already in the transcript.
+            if !displayed.is_empty() {
+                self.transcript.push(Role::User, displayed);
+            }
             self.prompted = true;
         }
         self.turns += 1;

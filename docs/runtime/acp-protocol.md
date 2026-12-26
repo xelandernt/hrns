@@ -56,18 +56,34 @@ When a [`ModelResolver`](models-and-providers.md) is registered:
   (unless overridden). `/btw` runs a one-shot, tool-free answer against the session's history
   (including completed in-flight steps when invoked via `session/fork`) without recording the
   question or reply in persisted history.
+- Sessions that can delegate also advertise `/tell <subagent> <message>`, which
+  [messages a background subagent](subagents.md#messages-to-subagents). It is accepted during a
+  running turn and does not wait for it.
+- Sessions with a `shell` tool also advertise `/stop-shell <tool call ID>`, which stops a
+  [background command](#background-commands) and runs at once as well.
 - Capabilities implementing [`SupportsSlashCommands`][hrns.server.capabilities.commands.SupportsSlashCommands]
   (or using [`SlashCommands`](capabilities.md#slashcommands) and [`Compaction`](capabilities.md#compaction))
   automatically advertise their commands via `available_commands_update`.
 - Slash commands queue behind an active turn rather than steering mid-turn.
+
+## Background commands
+
+A `shell` command can outlive the tool call that started it. Its tool call then stays
+`in_progress` after the call has returned a result, and `tool_call_update`s carry its latest output
+and final status, also after the turn has ended. When a command of the main agent finishes in an
+idle session, the server starts a turn to tell the agent. Closing the session stops the commands.
+
+This needs a local workspace or one that can be reached after the run. Elsewhere the call
+completes with the PID and log path of the command.
 
 ## `_meta` extensions & standard ACP interop
 
 - **`_meta["hrns/skills"]`** — advertises the [`Skills`](skills.md) catalog on `session/new` /
   `session/load` and carries `$name` mentions on `session/prompt`.
 - **`_meta["hrns/subagents"]`** — advertises the [`SubAgents`](subagents.md) catalog and carries
-  `#name` mentions. Subagent execution itself uses standard ACP subagent child sessions and
-  tool-call updates.
+  `#name` mentions. Subagent execution itself, including
+  [background subagents](subagents.md#background-and-foreground), uses standard ACP subagent
+  child sessions and tool-call updates.
 - **`_hrns/session/state` / `hrns/session/state`** — synchronizes revisioned server-started turn
   state (`sessionId`, `revision`, `status`, `activeTurnId`, `lastOutcome`).
 

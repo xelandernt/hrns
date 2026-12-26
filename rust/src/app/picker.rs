@@ -48,6 +48,7 @@ pub(super) enum Source {
     Skills,
     SubAgents,
     SubagentSessions,
+    Shells,
     Mcp(Option<McpDetails>),
 }
 
@@ -116,6 +117,7 @@ impl Picker {
             Source::Skills => "Skills",
             Source::SubAgents => "Subagents",
             Source::SubagentSessions => "Subagent sessions",
+            Source::Shells => "Background shell commands",
             Source::Mcp(_) => "MCP servers",
         }
     }
@@ -136,6 +138,7 @@ impl Picker {
             Source::SubagentSessions if empty && self.query.is_empty() => {
                 "No subagent sessions yet"
             }
+            Source::Shells if empty && self.query.is_empty() => "No background shell commands",
             Source::AgentCommands if empty && self.query.is_empty() => {
                 "No advertised agent commands"
             }
@@ -171,6 +174,7 @@ impl Picker {
             Source::DeleteCurrentSession { .. } => "↑/↓ select · Enter confirm · Esc cancel",
             Source::Skills | Source::SubAgents => "↑/↓ move · Enter insert · Esc close",
             Source::SubagentSessions => "↑/↓ move · Enter inspect · x cancel · Esc close",
+            Source::Shells => "↑/↓ move · Enter view output · x stop · Esc close",
             Source::Mcp(_) => "↑/↓ move · Enter details · Esc close",
         }
     }
@@ -260,6 +264,10 @@ impl App {
 
     pub(super) fn show_details_picker(&mut self) {
         self.open_picker(Source::Details, true);
+    }
+
+    pub(super) fn show_shells(&mut self) {
+        self.open_picker(Source::Shells, false);
     }
 
     pub(super) fn show_mcp(&mut self) {
@@ -401,6 +409,7 @@ impl App {
                     }
                 })
                 .collect(),
+            Source::Shells => self.shell_picker_rows(),
             Source::Sessions { items, browse, .. } => {
                 self.session_picker_rows(items, browse.as_ref())
             }
@@ -586,18 +595,23 @@ impl App {
                 Source::SubagentSessions => {
                     self.child_sessions.open(&row.value);
                 }
+                Source::Shells => self.view_shell(&row.value),
                 Source::CodeMode => self.apply_code_mode(&row.value),
                 Source::Details => self.apply_details(&row.value),
                 _ => {}
             }
             return;
         }
-        if matches!(picker.source, Source::SubagentSessions)
+        if matches!(picker.source, Source::SubagentSessions | Source::Shells)
             && matches!(key, Key::Text('x') | Key::Text('X'))
             && picker.query.is_empty()
             && let Some(row) = rows.get(picker.selected)
         {
-            self.cancel_subagent_by_id(&row.value);
+            if matches!(picker.source, Source::Shells) {
+                self.stop_background_shell(&row.value);
+            } else {
+                self.cancel_subagent_by_id(&row.value);
+            }
             return;
         }
         if matches!(key, Key::Escape) {

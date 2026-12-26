@@ -270,6 +270,8 @@ fn apply_effect(
         LocalEffect::Diff { .. } => app.borrow_mut().event(Event::Warning(
             "Workspace diff is unavailable in the browser".into(),
         )),
+        // Shell mode cannot be entered in the browser.
+        LocalEffect::RunShell { .. } | LocalEffect::StopShell(_) => {}
     }
 }
 
@@ -727,6 +729,7 @@ fn translate(event: &KeyboardEvent) -> Option<Key> {
             "r" => Some(Key::Reconnect),
             "o" => Some(Key::ToggleTools),
             "b" => Some(Key::ToggleSidebar),
+            "x" => Some(Key::CancelSubagent),
             "g" => Some(Key::Agents),
             "n" => Some(Key::NewSession),
             "End" => Some(Key::LatestOutput),

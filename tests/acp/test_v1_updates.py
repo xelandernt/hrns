@@ -2,7 +2,16 @@
 
 import asyncio
 
-from .peer import FAIL_SUMMARY_FILE, HOLD_MODEL_FILE, TIMEOUT, as_object
+import pytest
+
+from .peer import (
+    FAIL_RESULT_FILE,
+    FAIL_SUMMARY_FILE,
+    HOLD_CHILD_FILE,
+    HOLD_MODEL_FILE,
+    TIMEOUT,
+    as_object,
+)
 from .v1 import V1Client, json_array, message_text
 
 
@@ -221,6 +230,76 @@ async def test_child_updates_are_gated_live_and_in_replay(acp: V1Client) -> None
             "session_message",
             "session_message_chunk",
         }
+
+
+async def finish_child_after_turn(acp: V1Client) -> tuple[str, int]:
+    """Let a subagent finish once its parent's prompt was answered."""
+    await acp.initialize(subagents={}, session={"notices": {}})
+    parent = await acp.new_session()
+    await acp.peer.call(
+        "session/set_config_option", sessionId=parent, configId="permissions", value="all"
+    )
+    hold = acp.workspace / HOLD_CHILD_FILE
+    hold.touch()
+    result = await acp.prompt(parent, "Delegate work")
+    assert result["stopReason"] == "end_turn"
+    updates = acp.peer.updates(parent)
+    assert message_text(updates, "agent_message_chunk") == "Fixture reply"
+    answered = len(acp.peer.messages)
+    hold.unlink()
+    return parent, answered
+
+
+async def test_child_continues_after_the_prompt_and_its_result_wakes_the_parent(
+    acp: V1Client,
+) -> None:
+    # https://agentclientprotocol.com/rfds/subagents#announcing-and-updating-an-association
+    parent, answered = await finish_child_after_turn(acp)
+    await acp.peer.wait_for_update(
+        parent,
+        since=answered,
+        sessionUpdate="agent_message_chunk",
+        content={"type": "text", "text": "Result received"},
+    )
+    child = check_child_order(acp, parent, 0)
+    updates = acp.peer.updates(child, since=answered)
+    assert message_text(updates, "agent_message_chunk") == "Child fixture reply"
+    ended = [
+        as_object(update["state"])
+        for update in acp.peer.updates(parent, since=answered)
+        if update["sessionUpdate"] == "subagent_update"
+    ]
+    assert [(state["state"], state["stopReason"]) for state in ended] == [("idle", "end_turn")]
+
+
+async def test_next_prompt_delivers_a_result_whose_own_turn_failed(acp: V1Client) -> None:
+    # https://agentclientprotocol.com/rfds/subagents#announcing-and-updating-an-association
+    fail = acp.workspace / FAIL_RESULT_FILE
+    fail.touch()
+    parent, answered = await finish_child_after_turn(acp)
+    await acp.peer.wait_for_update(parent, since=answered, sessionUpdate="notice", severity="error")
+    fail.unlink()
+    start = len(acp.peer.messages)
+    await acp.prompt(parent, "Continue")
+    updates = acp.peer.updates(parent, since=start)
+    assert message_text(updates, "agent_message_chunk") == "Result received"
+
+
+@pytest.mark.parametrize("agent_args", [("3",)])
+async def test_usage_limits_cover_subagents_and_the_turns_they_start(acp: V1Client) -> None:
+    # https://agentclientprotocol.com/rfds/subagents#announcing-and-updating-an-association
+    # The prompt uses two of the three requests, and the subagent the last one.
+    parent, answered = await finish_child_after_turn(acp)
+    await acp.peer.wait_for_update(
+        parent, since=answered, sessionUpdate="notice", severity="warning"
+    )
+    start = len(acp.peer.messages)
+    updates = acp.peer.updates(parent, since=answered)
+    assert message_text(updates, "agent_message_chunk") == ""
+    result = await acp.prompt(parent, "Continue")
+    assert result["stopReason"] == "end_turn"
+    updates = acp.peer.updates(parent, since=start)
+    assert message_text(updates, "agent_message_chunk") == "Result received"
 
 
 def check_child_order(acp: V1Client, parent: str, since: int) -> str:

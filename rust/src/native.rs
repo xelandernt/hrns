@@ -4,6 +4,7 @@ mod diff;
 mod profiles;
 mod quit;
 mod resume;
+mod shell;
 mod websocket;
 
 use std::collections::BTreeMap;
@@ -351,6 +352,7 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config_writer = ConfigWriter::spawn(config_path, local_events.clone());
     let mut terminal = init_terminal()?;
     let mut effects = LocalEffectContext {
+        shells: shell::Shells::new(local_events.clone()),
         events: local_events,
         requests: requests_tx,
         browse: Some(browse_tx),
@@ -361,6 +363,8 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
         title: TerminalTitle::new(),
     };
     let session = options.session.clone();
+    #[cfg(unix)]
+    let shells = effects.shells.clone();
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -368,6 +372,8 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| error.to_string())
             .map(|runtime| {
                 runtime.block_on(async {
+                    #[cfg(unix)]
+                    tokio::spawn(shells.finish_on_signal());
                     futures::join!(
                         supervise(
                             session,
@@ -467,6 +473,14 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if key.kind != KeyEventKind::Press {
                             continue;
                         }
+                        if app.shell_stoppable() {
+                            if cfg!(target_os = "macos") || !app.copy_transcript_selection() {
+                                app.stop_foreground_shell();
+                            }
+                            last_interrupt = None;
+                            dirty = true;
+                            continue;
+                        }
                         if last_interrupt
                             .take()
                             .is_some_and(|time| time.elapsed() <= Duration::from_secs(1))
@@ -550,6 +564,7 @@ pub unsafe fn run() -> Result<(), Box<dyn std::error::Error>> {
     let restore = ratatui::try_restore();
     let _ = shutdown.unbounded_send(());
     effects.browse.take();
+    effects.shells.finish();
     effects.config_writer.finish();
     let _ = worker.join();
     // Browsed agents' trees get their final signal before the process exits.
@@ -690,6 +705,7 @@ struct LocalEffectContext {
     ),
     config_writer: ConfigWriter,
     title: TerminalTitle,
+    shells: shell::Shells,
 }
 
 /// A prepared connection change: the endpoint, and the session to open there (a new one in
@@ -906,6 +922,12 @@ fn local_effect(
                 });
             });
         }
+        LocalEffect::RunShell {
+            id,
+            command,
+            workspace,
+        } => ctx.shells.run(id, command, workspace),
+        LocalEffect::StopShell(id) => ctx.shells.stop(id),
         LocalEffect::Attach(path) if path.is_empty() => {
             app.event(Event::Warning("Use /attach <path> to select a file".into()));
         }
@@ -1256,7 +1278,9 @@ fn translate(key: KeyEvent) -> Option<Key> {
         KeyCode::PageUp => Some(Key::ScrollUp),
         KeyCode::PageDown => Some(Key::ScrollDown),
         KeyCode::Char('b') if key.modifiers == KeyModifiers::CONTROL => Some(Key::ToggleSidebar),
+        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => Some(Key::ClearLine),
         KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => Some(Key::ToggleTools),
+        KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => Some(Key::CancelSubagent),
         KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => Some(Key::Reconnect),
         KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => Some(Key::Agents),
         KeyCode::Char('n') if key.modifiers == KeyModifiers::CONTROL => Some(Key::NewSession),

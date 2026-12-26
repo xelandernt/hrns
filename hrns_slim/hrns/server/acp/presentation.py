@@ -211,6 +211,13 @@ def _present_delegate(args: Mapping[str, object]) -> ToolCallPresentation | None
     return ToolCallPresentation(kind="other", title=title)
 
 
+def _present_message_subagent(args: Mapping[str, object]) -> ToolCallPresentation | None:
+    message = _nonempty_str(args, "message")
+    if message is None:
+        return None
+    return ToolCallPresentation(kind="other", title=f"Message subagent: {_preview(message)}")
+
+
 def _present_list_models(_args: Mapping[str, object]) -> ToolCallPresentation:
     return ToolCallPresentation(kind="read", title="List models")
 
@@ -322,6 +329,7 @@ _HANDLERS: dict[str, Callable[[Mapping[str, object]], ToolCallPresentation | Non
     "check_command": _present_command_ref,
     "stop_command": _present_command_ref,
     "delegate_task": _present_delegate,
+    "message_subagent": _present_message_subagent,
     "list_models": _present_list_models,
     "ask_user_question": _present_ask_user,
     "read_plan": _present_read_plan,

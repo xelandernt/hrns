@@ -17,7 +17,7 @@ impl App {
         if matches!(
             &event,
             Event::UserChunk { .. }
-                | Event::Chunk(_)
+                | Event::Chunk { .. }
                 | Event::Thought(_)
                 | Event::Tool { .. }
                 | Event::Plan(PlanUpdateEvent::Upsert { .. })
@@ -340,6 +340,7 @@ impl App {
                     }
                 }
             }
+            Event::Shell { id, update } => self.shell_update(id, update),
             Event::SessionClosed(id) => {
                 self.command_status =
                     Some(format!("Closed session {id}; the agent keeps its history"));
@@ -471,6 +472,11 @@ impl App {
                 }
             }
             Event::SubagentUpdated(event) => self.handle_subagent_updated(event),
+            Event::SubagentTold {
+                session_id,
+                text,
+                result,
+            } => self.handle_subagent_told(&session_id, text, result),
             Event::SubagentStream { session_id, event } => {
                 if !self.transcript.replaying() || !matches!(event, SubagentStreamEvent::Notice(_))
                 {
@@ -486,6 +492,9 @@ impl App {
                 if !replaying && self.turns == 0 && !self.remote_busy() {
                     self.committed_entries = self.transcript.entry_count();
                 }
+                if self.show_shell_chunk(&text, message_id.as_deref()) {
+                    return;
+                }
                 let started =
                     self.transcript
                         .append_user_chunk(text, message_id.clone(), separate_block);
@@ -493,11 +502,14 @@ impl App {
                     self.consume_pending_echo(message_id.as_deref());
                 }
             }
-            Event::Chunk(text) => self.transcript.append(Role::Agent, text),
+            Event::Chunk { text, message_id } => {
+                self.transcript.append_agent_chunk(text, message_id);
+            }
             Event::Thought(text) => self.transcript.append_thought(text, self.turns > 0),
             Event::CommandStatus(text) => self.command_status = Some(text),
             Event::Notice(notice) => {
                 if !self.transcript.replaying() {
+                    self.child_sessions.show_notice_to_senders(&notice);
                     self.transcript.push_notice(notice);
                 }
             }
@@ -640,6 +652,7 @@ impl App {
                 self.ending_current_session = false;
                 self.approval_scope = None;
                 self.session_inputs.clear();
+                self.clear_shell_for_connection();
                 self.session_details.clear();
                 self.session_code_mode_override.clear();
                 self.auth_methods.clear();

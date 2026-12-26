@@ -62,19 +62,36 @@ impl Attachment {
     }
 }
 
+/// The result of a shell command the user ran, as the agent reads it.
+#[derive(Clone)]
+pub struct ShellResult {
+    /// The command's id, which names its transcript entry.
+    pub id: u64,
+    pub text: String,
+}
+
 pub struct Prompt {
     pub text: String,
+    /// Results of shell commands the user ran, sent as text blocks before `text`.
+    pub context: Vec<ShellResult>,
     pub attachments: Vec<Attachment>,
     pub meta: Option<Box<Meta>>,
 }
 
 impl Prompt {
     pub fn into_blocks(self) -> Vec<ContentBlock> {
-        let mut text = TextContent::new(self.text);
-        if let Some(meta) = self.meta {
-            text = text.meta(*meta);
-        }
-        std::iter::once(ContentBlock::Text(text))
+        let text = (!self.text.is_empty() || self.context.is_empty()).then(|| {
+            let text = TextContent::new(self.text);
+            match self.meta {
+                Some(meta) => text.meta(*meta),
+                None => text,
+            }
+        });
+        self.context
+            .into_iter()
+            .map(|result| TextContent::new(result.text))
+            .chain(text)
+            .map(ContentBlock::Text)
             .chain(
                 self.attachments
                     .into_iter()

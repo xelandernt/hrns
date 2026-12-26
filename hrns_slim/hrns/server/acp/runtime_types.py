@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -351,6 +352,13 @@ class _ShellOutcome:
 
     pid: int
     exit_code: int | None
+    #: Set for a command that is followed in the background. Its own updates wait for this event.
+    followed: asyncio.Event | None = None
+
+    def mark_shown(self) -> None:
+        """Let the command's own updates follow the tool result, which the client now has."""
+        if self.followed is not None:
+            self.followed.set()
 
 
 def _shell_tool_result(
@@ -364,7 +372,9 @@ def _shell_tool_result(
             {"hrns/shell/exit_code": outcome.exit_code} if outcome.exit_code is not None else None
         )
         return status, None, meta
-    if outcome.exit_code is None:
+    if outcome.followed is not None:
+        status = "in_progress"
+    elif outcome.exit_code is None:
         # Background or timed-out command: keep the supervisor handles so PID/log paths stay visible.
         return status, [updates.tool_text_content(bounded_shell_output(raw_output))], None
     cleaned, marker, _ = raw_output.rpartition(f"PID: {outcome.pid} (")
@@ -375,6 +385,8 @@ def _shell_tool_result(
         )
     else:
         content = None
+    if outcome.exit_code is None:
+        return status, content, None
     return status, content, {"hrns/shell/exit_code": outcome.exit_code}
 
 
@@ -406,6 +418,8 @@ class _TurnState:
     current_thought_message_id: str | None = None
     last_completed_tool_call_id: str | None = None
     emitted_step_tool_cursors: set[str] = field(default_factory=set[str])
+    #: Set once the turn's updates are committed. Background subagents still send theirs after.
+    committed: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -10,9 +10,14 @@ from .v1 import V1Client
 
 
 @pytest.fixture
-async def acp(tmp_path: Path) -> AsyncIterator[V1Client]:
+def agent_args() -> tuple[str, ...]:
+    return ()
+
+
+@pytest.fixture
+async def acp(tmp_path: Path, agent_args: tuple[str, ...]) -> AsyncIterator[V1Client]:
     workspace = tmp_path.resolve()
-    peer = await Peer.start(workspace)
+    peer = await Peer.start(workspace, *agent_args)
     try:
         yield V1Client(workspace, peer)
     finally:

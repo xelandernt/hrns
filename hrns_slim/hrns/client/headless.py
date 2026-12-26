@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TextIO
 
-from ..shared.errors import HrnsClientError, InteractionRequired
+from ..shared.errors import ConnectionLost, HrnsClientError, InteractionRequired
 from ..shared.exit_codes import (
     EXIT_FAILURE,
     EXIT_INTERACTION_REQUIRED,
@@ -33,6 +33,7 @@ from .events import (
     ConfigOptionsUpdated,
     NoticeReceived,
     PlanChanged,
+    SessionExecutionState,
     SessionMessageChunkReceived,
     SessionMessageReceived,
     SubagentUpdated,
@@ -124,6 +125,11 @@ class HeadlessRun:
         self._notices: list[dict[str, object]] = []
         self._started = time.monotonic()
         self._subscribers: list[Callable[[], None]] = []
+        self._running_subagents: set[str] = set()
+        self._session_busy = False
+        self._last_outcome: str | None = None
+        self._new_answer = False
+        self._progress = asyncio.Event()
         self._interaction_detected = False
         self._interaction_details: dict[str, object] = {}
 
@@ -159,7 +165,43 @@ class HeadlessRun:
             },
         )
 
+    async def wait_for_background(self) -> None:
+        """Wait until background subagents finished and the agent has used their results."""
+        while self._subagents and (self._running_subagents or self._session_busy):
+            self._progress.clear()
+            try:
+                await asyncio.wait_for(self._progress.wait(), timeout=1.0)
+            except TimeoutError:
+                if not self.client.connected:
+                    raise ConnectionLost(
+                        "The connection was lost while subagents were running."
+                    ) from None
+                continue
+            await self.client.drain_events()
+            if (interaction := self.client.take_interaction_error()) is not None:
+                raise interaction
+        # The server's own report, because a turn for a result can overlap the prompt's response.
+        if self._last_outcome == "error":
+            self.outcome.stop_reason = "error"
+            raise HrnsClientError(
+                "The agent could not continue with the result of a background subagent."
+            )
+
+    async def stop(self, session: SessionProxy) -> None:
+        """Cancel the turn and the subagents that run beyond it."""
+        for session_id in (session.session_id, *self._running_subagents):
+            try:
+                await asyncio.shield(self.client.cancel(session_id))
+            except Exception:
+                pass
+
     def _on_event(self, event: object) -> None:
+        self._progress.set()
+        if isinstance(event, SessionExecutionState):
+            if not self._is_child_session(event.session_id):
+                self._session_busy = event.status != "idle"
+                self._last_outcome = event.last_outcome
+            return
         if isinstance(event, SubagentUpdated):
             is_new = event.child_session_id not in self._subagents
             entry = self._subagent_entry(event.child_session_id)
@@ -169,6 +211,10 @@ class HeadlessRun:
                 entry["description"] = event.description
             if event.state is not None:
                 entry["state"] = event.state
+                if event.state == "idle":
+                    self._running_subagents.discard(event.child_session_id)
+                else:
+                    self._running_subagents.add(event.child_session_id)
             if event.stop_reason is not None:
                 entry["stopReason"] = event.stop_reason
             if event.error is not None:
@@ -208,9 +254,13 @@ class HeadlessRun:
             if event.thought:
                 self._thought_parts.append(event.text)
                 return
-            self._text_parts.append(event.text)
+            text = event.text
+            if self._new_answer:
+                self._new_answer = False
+                text = f"\n\n{text}"
+            self._text_parts.append(text)
             if self.stream:
-                self._emit(event.text)
+                self._emit(text)
             return
         if isinstance(event, ToolEvent):
             if self._is_child_session(event.session_id):
@@ -268,7 +318,8 @@ class HeadlessRun:
             return
         if isinstance(event, TurnCompleted):
             self.outcome.stop_reason = event.stop_reason
-            self.outcome.usage = event.usage
+            self.outcome.usage = event.usage or self.outcome.usage
+            self._new_answer = bool(self._text_parts)
             return
         if isinstance(event, PlanChanged):
             if self.stream:
@@ -472,22 +523,15 @@ async def run_headless(
         runner.attach()
         attached = True
         skills = find_mentions(prompt, session.skills)
-        if timeout:
-            await asyncio.wait_for(
-                session.prompt_blocks(blocks, display_text=prompt, skills=skills),
-                timeout=timeout,
-            )
-        else:
+        async with asyncio.timeout(timeout or None):
             await session.prompt_blocks(blocks, display_text=prompt, skills=skills)
+            await runner.wait_for_background()
     except InteractionRequired as exc:
         runner.note_interaction(exc)
         error = exc
     except asyncio.TimeoutError:
         if session is not None:
-            try:
-                await asyncio.shield(session.cancel())
-            except Exception:
-                pass
+            await runner.stop(session)
         error = HrnsClientError(
             f"The turn did not finish within {timeout}s; cancellation was requested. "
             "Inspect the session before retrying."
@@ -496,10 +540,7 @@ async def run_headless(
         error = exc
     except (KeyboardInterrupt, asyncio.CancelledError):
         if session is not None:
-            try:
-                await asyncio.shield(session.cancel())
-            except Exception:
-                pass
+            await runner.stop(session)
         error = HrnsClientError("Cancelled by the user.")
     finally:
         if attached:

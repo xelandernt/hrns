@@ -15,7 +15,10 @@ from pydantic_ai.output import OutputSpec
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import ToolsetTool
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents, SubAgentToolset
+
+from ..usage_budget import SharedUsageLimits
 
 RunOutput = TypeVar("RunOutput")
 
@@ -30,6 +33,13 @@ class _RequestedOutput:
 
 requested_output: ContextVar[_RequestedOutput | None] = ContextVar(
     "hrns_subagent_requested_output", default=None
+)
+
+
+#: Counts one background child's usage. The run that started it may end first, so its own
+#: usage cannot include the child's.
+background_usage: ContextVar[RunUsage | None] = ContextVar(
+    "hrns_subagent_background_usage", default=None
 )
 
 
@@ -134,6 +144,13 @@ class _StructuredSubAgentToolset(SubAgentToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool: ToolsetTool[AgentDepsT],
     ) -> object:
+        usage = background_usage.get()
+        if usage is not None and name == self._tool_name:
+            limits = ctx.usage_limits
+            if isinstance(limits, SharedUsageLimits):
+                limits = limits.for_new_run()
+                limits.track(usage)
+            ctx = replace(ctx, usage=usage, usage_limits=limits)
         output = requested_output.get()
         if output is None or name != self._tool_name:
             return await super().call_tool(name, tool_args, ctx, tool)
@@ -148,6 +165,14 @@ class _StructuredSubAgentToolset(SubAgentToolset[AgentDepsT]):
 
 class StructuredSubAgents(SubAgents[AgentDepsT]):
     """Use the Harness delegation lifecycle with a per-call child agent wrapper."""
+
+    async def call_delegate(self, ctx: RunContext[AgentDepsT], args: dict[str, object]) -> object:
+        """Call the delegation tool outside a model's tool call."""
+        toolset = self._make_toolset()
+        tool = (await toolset.get_tools(ctx)).get(self.tool_name) if toolset is not None else None
+        if toolset is None or tool is None:
+            raise ModelRetry("Delegation is not available.")
+        return await toolset.call_tool(self.tool_name, args, ctx, tool)
 
     def _make_toolset(self) -> SubAgentToolset[AgentDepsT] | None:
         # Match the Harness factory so workspace, budgets, deferred state, and usage

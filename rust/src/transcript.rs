@@ -24,6 +24,19 @@ pub(crate) use entry::{inline as inline_markdown, markdown_heading};
 pub(crate) use layout::{CopyRow, VisibleTranscript};
 pub(crate) use layout::{wrap, wrap_up_to, wrap_words};
 
+/// A shell command of the agent that outlived the tool call that started it.
+pub(crate) struct BackgroundCommand<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) header: &'a str,
+    pub(crate) status: ToolCallStatus,
+}
+
+impl BackgroundCommand<'_> {
+    pub(crate) fn running(&self) -> bool {
+        self.status == ToolCallStatus::InProgress
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
     entries: Vec<Entry>,
@@ -127,11 +140,49 @@ impl Transcript {
     }
 
     fn tool_view(&mut self, id: String, view: ToolView, live: bool) {
+        if let Some(index) = self.upsert_tool(id, view) {
+            self.register_action(index, live);
+        }
+    }
+
+    pub(crate) fn has_tool(&self, id: &str) -> bool {
+        self.tool_index(id).is_some()
+    }
+
+    /// The shell commands of the agent that outlived their tool calls, oldest first.
+    pub(crate) fn background_commands(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = BackgroundCommand<'_>> {
+        self.entries[self.replay_from.unwrap_or(0)..]
+            .iter()
+            .filter_map(|entry| {
+                let tool = entry.tool.as_ref().filter(|tool| tool.background)?;
+                Some(BackgroundCommand {
+                    id: entry.id.as_deref()?,
+                    header: tool.short.as_deref().unwrap_or(&entry.text),
+                    status: entry.tool_status?,
+                })
+            })
+    }
+
+    /// Show a shell command the user ran. It is laid out like a tool call but stays outside the
+    /// agent's action blocks, so no details mode hides it.
+    pub(crate) fn user_shell(&mut self, id: String, view: ToolView) {
+        if !self.has_tool(&id) {
+            self.finish_actions();
+        }
+        self.upsert_tool(id, view);
+    }
+
+    /// Update a tool entry, or add one and return its index.
+    fn upsert_tool(&mut self, id: String, view: ToolView) -> Option<usize> {
         let ToolView {
             header,
             status,
             kind,
             shell,
+            background,
+            subagent,
             blocks,
             preview,
             summary,
@@ -143,6 +194,8 @@ impl Transcript {
         let detail = plain_text_for_blocks(&blocks);
         let mut tool = ToolMeta {
             kind,
+            background,
+            subagent,
             short: crate::acp::short_header(&text),
             preview,
             summary,
@@ -163,9 +216,8 @@ impl Transcript {
             entry.detail = Some(detail);
             entry.detail_blocks = blocks;
             self.measured = self.measured.min(index);
-            return;
+            return None;
         }
-        self.register_action(self.entries.len(), live);
         self.entries.push(Entry {
             role: Role::Tool,
             text,
@@ -193,6 +245,7 @@ impl Transcript {
             action_preview: false,
             end: 0,
         });
+        Some(self.entries.len() - 1)
     }
 
     fn entry_index(&self, role: Role, id: &str) -> Option<usize> {
@@ -337,6 +390,8 @@ impl Transcript {
                     status: ToolCallStatus::Pending,
                     kind: request.kind,
                     shell: request.shell,
+                    background: false,
+                    subagent: false,
                     blocks: request.detail_blocks.clone(),
                     preview: Vec::new(),
                     summary: None,
@@ -520,6 +575,11 @@ impl Transcript {
         separate_block: bool,
     ) -> bool {
         self.append_chunk(Role::User, text, message_id, separate_block, false, false)
+    }
+
+    /// Appends an agent-message chunk, starting a new entry whenever `message_id` changes.
+    pub fn append_agent_chunk(&mut self, text: String, message_id: Option<String>) {
+        self.append_chunk(Role::Agent, text, message_id, false, false, false);
     }
 
     pub fn append_thought(&mut self, text: String, live: bool) {

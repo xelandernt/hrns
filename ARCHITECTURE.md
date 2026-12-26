@@ -139,6 +139,44 @@ connections report that workspace diff is unavailable, and the browser and
 `hrns run` do not collect diffs. The result is client-local and does not enter
 the session history or require any server or ACP extension.
 
+Shell mode runs a command the user types after `!` in the session workspace
+(`rust/src/app/shell.rs` for state, `rust/src/native/shell.rs` for processes).
+Typing or pasting `!` into an empty composer enters it; the mode is part of the
+draft, so history, queued commands and per-session drafts keep it. Like `/diff` it
+needs a local native connection. It is not available in the browser, and running
+commands on a remote server would need a server opt-in and an ACP extension.
+
+- The agent learns about a command only through ordinary `session/prompt` text blocks,
+  so any ACP agent works. When a command exits, its result is sent as a prompt and the
+  agent responds. `[tui] respond_to_shell_commands = false` holds the result for the
+  next message instead, as do a user stop, a move to the background, and a background
+  command finishing. A message already queued carries the result itself. Held results
+  stay with the session the command ran in, like its draft and queue: a fork does not get
+  them, and connections without per-session input drop them with a note on a switch. They
+  are lost when the TUI exits, and wait past slash commands, which agents recognize by how
+  the prompt starts. A closing tag inside the output is escaped, so output cannot end its
+  block and pass for the user's words.
+- A result block is recognized when the server echoes or replays it, so it renders as
+  the command rather than as a user message. The client that ran it skips the echo,
+  and shows the command again when it sends a result whose entry a replay dropped.
+- Only one command runs in the foreground, and only between turns: `!` commands and
+  messages share the FIFO queue. It must be stopped or moved to the background before
+  the session or connection changes. `Ctrl+B` moves it to the background while it runs
+  and toggles the sidebar otherwise. `/shells` lists, shows and stops background
+  commands, which outlive a session switch but not the TUI. It also lists the
+  [agent's background commands](#background-commands-of-the-agent).
+- Commands run through `$SHELL -c` (PowerShell on Windows) without approval, stdin or
+  a controlling terminal, so interactive programs fail instead of drawing over the TUI.
+  Each command starts in the workspace; a `cd` does not carry over. Stopping sends
+  SIGTERM to the process group and SIGKILL after two seconds.
+  On SIGTERM and SIGHUP the TUI stops every command before it exits, because a command in
+  its own session would otherwise outlive a closed terminal. On Windows each command runs in
+  a job object, which ends the tree at once when stopped and when the TUI exits for any
+  reason. Children a finished command left behind (`server &`) are not tracked and keep
+  running.
+- The TUI keeps the last 256 KiB of output and shows the last ten lines until expanded.
+  The agent gets at most the first 10 kB and last 20 kB, with a marker in between.
+
 The shared `/fork` command (no arguments) sends native ACP `session/fork` on the
 open connection when the agent advertises `sessionCapabilities.fork`. When idle,
 it omits `cursorId` to fork the full session; when a turn is running and the
@@ -334,7 +372,8 @@ queued items survive a reconnect to the same session. The next `Ready`
 refreshes the session, workspace and agent capabilities after the client
 discards connection-scoped state, approvals and in-flight turns. The local
 queue holds both prompts (`QueuedEntry::Prompt`) and delayed slash commands
-(`QueuedEntry::Command`, including local commands, `/btw`, and nested `/queue`).
+(`QueuedEntry::Command`, including local commands, `/btw`, and nested `/queue`),
+as well as shell commands (`QueuedEntry::Shell`).
 Once the session is idle and no modal, picker, or async transition is active,
 the client drains the queue in FIFO order: non-blocking local commands run and
 draining continues, while turns, pending model/session changes, or interactive
@@ -382,6 +421,37 @@ error. A one-line result is shown in place of a count. Expanding shows the
 whole result. A finished edit shows its diff and leaves out the text the tool
 printed, which stays visible when the edit fails. Any other tool that reports a
 diff keeps its text.
+
+#### Background commands of the agent
+
+A `shell` command that outlives its tool call, because the model asked for that or the call
+timed out, is shown with plain ACP tool-call updates and no extension
+(`acp/runtime_shells.py`):
+
+- The call's result has `rawOutput` but stays `in_progress`. Further `tool_call_update`s replace
+  its content with the last 16 kB of output, and a final one sets `completed` or `failed`, also
+  after the turn has ended. The transcript records only the result and the final update; a client
+  that attaches gets the current output again. A subagent's command updates its child session.
+- `SessionShells` polls the Harness job of each command (`shell._jobs.Job`, which is private) at
+  growing intervals up to two seconds, and checks every ten seconds and before each model request
+  whether the process still exists. Values of `Shell.secret_env` are masked.
+- The end of a main agent's command is reported with the next model request (`ShellEndedPart`).
+  When the session is idle it starts a turn, under the same rules as a background subagent's
+  result: once per result, within the usage limits of the last prompt, and reported again if that
+  turn's history is dropped. HRNS does this itself instead of using Harness's `ShellJobWatcher`,
+  which would poll every job a second time and could not follow these rules. The end of a
+  subagent's command is only shown.
+- `/stop-shell <tool call or job ID>` is advertised like `/tell` and runs at once. The agent
+  learns about a stopped command with its next turn, because the user did not ask it to react.
+- Cancelling a turn leaves its background commands running. Closing the session or stopping the
+  server stops them (SIGTERM, then SIGKILL after two seconds). They keep the local daemon alive.
+  `hrns stop --force` and a crash leave them running: loading the session marks them as failed and
+  tells the agent that they are no longer followed. A fork does the same for its copy.
+- Workspaces that end with the run keep the old behavior: the call completes with the PID and log
+  path. So do commands of the `start_command` tool, which has its own tools to check and stop.
+- The TUI treats a `shell` call with a result that is still `in_progress` as a background command.
+  It counts them in the status bar and derives the `/shells` rows from the transcripts, so a replay
+  restores both.
 The transcript tracks
 the visible entry and byte offset through streaming, resize and expansion.
 The wheel scrolls by rows, Page Up and Page Down move by the viewport height,
@@ -541,7 +611,7 @@ untyped message type because the stable schema does not expose them.
 
 The built-in server supplies session titles through `session_info_update`, accepts
 client-set titles through `session/set_title` (`sessionCapabilities.title: {}`), and
-advertises built-in (`/btw`) and capability-declared slash commands through
+advertises built-in (`/btw`, `/tell`, `/stop-shell`) and capability-declared slash commands through
 `available_commands_update`.
 In the TUI, non-colliding agent-advertised commands are invocable and completed
 directly as `/<name>` with a dedicated `agent_command` theme color and `[agent]`
@@ -733,7 +803,7 @@ The launcher reads the normal configuration, checks the authenticated endpoint
 before reuse, and starts the runtime in a separate process on a cold launch.
 Endpoint discovery uses only the base Python package. The server owns
 the runs independently of terminal connections. The local daemon shuts down
-after five seconds without ACP clients or active or queued runs. `hrns stop`
+after five seconds without ACP clients, active or queued runs, or background work. `hrns stop`
 requests shutdown over authenticated loopback HTTP. Shutdown disconnects
 clients, cancels unfinished runs through the ACP server lifecycle, and releases
 the store lock. The daemon publishes its PID and creation time while holding
@@ -1757,8 +1827,60 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   `_DelegationController` runs each child inside its own task so cancelling one child
   aborts only that child (transitioning its `subagent_update` to `idle` with
   `stopReason: "cancelled"` and returning a cancellation note to the parent so sibling
-  subagents and the parent turn continue), while cancelling the parent cancels all active
-  children.
+  subagents and the parent turn continue), while cancelling the parent cancels the
+  children it waits for. Background children keep running.
+- Delegation runs in the background by default, and the model can pass
+  `background: false` to wait. `_DelegationController` waits regardless for calls with an
+  `output_schema`, calls from Code Mode scripts, workspaces that cannot outlive the run,
+  and clients without `clientCapabilities.subagents`. The last ones could neither see nor
+  approve what the child does. `SessionSubagentsController` (`runtime_background.py`) owns
+  the session's side of it. The rest of the design:
+  - Each live session owns one Harness `DelegationTasks`. Only background calls bind it, so
+    waiting calls keep their result and error behavior. A background call returns the
+    Harness receipt as its tool result.
+  - This needs no ACP extension. A child may send updates and requests after the parent's
+    `session/prompt` response, and the parent may work while no prompt is pending. A turn's
+    `SubagentSessionRegistry` lives until its last background child has finished. Updates
+    after the turn's commit go directly to the stored transcript, and the turn's own
+    registry keeps tool call IDs of different turns apart.
+  - `DelegationReports` puts a finished child's result into the running turn. Without one,
+    `Session` starts a turn that has no prompt, in the session's context and not the
+    child's. Each result starts at most one turn, so a failing model is not retried in a
+    loop. The user sees a notice, and the next prompt delivers the result. Harness counts a
+    result as delivered once it is in the run's messages, so a turn whose messages are
+    dropped marks it as undelivered again. A child the user cancelled starts no turn either.
+  - The number of turns that results may start has no limit of its own. Configured
+    `usage_limits` hold for a prompt, its background children and the turns their results
+    start (`SharedUsageLimits`). These runs keep separate `RunUsage` objects, and each limit
+    check adds the others' current usage. Once the limits are used up, results wait for the
+    next prompt, which starts with fresh limits, and the user sees a notice.
+  - The child counts its usage separately, because the parent run may end first. Its cost is
+    added to the session when it finishes.
+  - Running background children keep the local daemon alive after the last client leaves.
+    Their approvals wait for the next client.
+  - Closing a session stops its background children and stores their undelivered results in
+    the history. The TUI therefore refuses `/close` while subagents run. Children that a restored or forked transcript still shows as running are
+    marked as cancelled, and the agent is told that they will not report.
+- The user and the main agent can both message a background child. The Subagent Sessions RFD has
+  clients reach a child only through its parent, so this needs no ACP extension either:
+  - The user's way is the advertised command `/tell <subagent> <message>`, a prompt to the
+    parent session that any client can send. `AcpHost` handles it outside the prompt queue, so
+    it works during a turn, and it makes no request to the main model. The main agent's way is
+    the `message_subagent` tool. `SubagentMessages` (`runtime_messages.py`) serves both.
+  - A running child reads the message before its next model request (Harness
+    `DelegationTasks.steer`). A finished child continues with its history as a new background
+    run in the same ACP child session, and its new result is reported like the first one.
+    Continuing for the user needs an agent run to delegate from, so `_ContinueInstead`
+    starts the child in place of that run's only model request.
+  - The child's transcript shows the message as a `session_message`. The user's messages have
+    no `senderSessionId`, and the child gets them as a user prompt instead of an agent's
+    message. The report to the main agent quotes what the user told the child.
+  - `StoredSession.subagents` keeps the compressed histories of the 20 background children that
+    finished last, so they continue after a restart. A shutdown stores running children too, but
+    a crash loses what they did since they were started or last continued. Forks do not get
+    them, because a child session belongs to one parent.
+  - Children that the parent waits for, and children the user cancelled, take no messages. The
+    user gets a notice instead.
 - Dynamic model and reasoning effort routing binds the session's `ModelResolver` and
   current selection via `bind_subagent_model_context`. `_DelegationController` exposes
   read-only `list_models`, extends `delegate_task` with optional `model` and `effort`,
@@ -1791,15 +1913,20 @@ Subagent execution implements the stable ACP Subagent Sessions RFD across both A
   renders each child inline as an expandable card on its parent `delegate_task` tool call
   (with live state, structured steps, latest diff, and click-to-drill-in when expanded),
   provides a dedicated full-screen child transcript view (`/subagent [name]` or
-  `/subagents`, with `Esc` back to parent, `Tab` to cycle children, and `x` to cancel),
-  and labels child approval/question overlays with `[<child title>]`. The child transcript
+  `/subagents`, with `Esc` back to parent, `Tab` to cycle children, and `Ctrl+X` to cancel),
+  and labels child approval/question overlays with `[<child title>]`. The view has a message
+  input when the agent advertises `/tell`. Each child keeps its own draft, and a message whose
+  `session_message` has not arrived when the prompt ends goes back into it. The child transcript
   hides the completion `session_message` when it repeats the answer the child just
   streamed, since the server sends both; a reply that was never streamed, such as
-  structured output, is shown. The wire format is unchanged.
+  structured output, is shown. The wire format is unchanged. The status bar counts running
+  subagents. Agent text starts a new entry when its `messageId` changes, so the answer to a
+  background result does not continue the previous one.
 - The Python client (`HrnsAcpClient` / `hrns run`) advertises
   `clientCapabilities.subagents`, buffers child replay alongside parent `session/load`,
   routes child updates/interactions cleanly, and reports subagent sessions in stderr
-  progress and `--json` output.
+  progress and `--json` output. `hrns run` ends once no subagent runs and the agent has
+  used their results, and fails if a turn for a result failed.
 - A minimal, optional `_meta["hrns/subagents"]` payload (modeled on `hrns/skills`)
   remains on the server and Rust TUI to advertise the pre-run role catalog on
   `session/new` / `session/load` and carry `#name` mentions on `session/prompt`. It is
